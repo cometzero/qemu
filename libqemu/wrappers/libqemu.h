@@ -21,6 +21,7 @@
 #define _LIBQEMU_WRAPPERS_LIBQEMU_H
 
 #include <stdbool.h>
+#include <stdint.h>
 #include "libqemu/wrappers/memory.h"
 
 typedef struct QemuObject QemuObject;
@@ -31,6 +32,8 @@ typedef void (*LibQemuCpuKickFn)(QemuObject *cpu, void *opaque);
 
 void libqemu_set_cpu_end_of_loop_cb(LibQemuCpuEndOfLoopFn cb, void *opaque);
 void libqemu_set_cpu_pc_entry_cb(LibQemuCpuPcEntryFn cb, void *opaque);
+void libqemu_add_cpu_pc_entry_watch(uint64_t pc);
+void libqemu_clear_cpu_pc_entry_watches(void);
 void libqemu_set_cpu_kick_cb(LibQemuCpuKickFn cb, void *opaque);
 void libqemu_set_iommu_translate_cb(LibQemuIOMMUTranslateFn cb, void *opaque);
 void libqemu_set_iommu_attrs_to_index_cb(LibQemuIOMMUAttrsToIndexFn cb, void *opaque);
