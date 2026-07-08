@@ -24,3 +24,4 @@ build
 *.patch
 *.gcov
 compile_commands.json
+/oe-*
