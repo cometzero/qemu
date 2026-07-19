@@ -79,6 +79,7 @@ enum {
     VIRT_GICV5_ITS_TR_EL3,
     VIRT_GICV5_ITS_TR_REALM,
     VIRT_SMMU,
+    VIRT_NPU,
     VIRT_UART0,
     VIRT_MMIO,
     VIRT_RTC,
@@ -177,6 +178,7 @@ struct VirtMachineState {
     bool ras;
     bool mte;
     bool dtb_randomness;
+    bool npu_v01;
     bool second_ns_uart_present;
     OnOffAuto acpi;
     VirtGICType gic_version;
@@ -198,6 +200,7 @@ struct VirtMachineState {
     uint8_t virtio_transports;
     hwaddr highest_gpa;
     DeviceState *gic;
+    DeviceState *smmu;
     DeviceState *acpi_dev;
     Notifier powerdown_notifier;
     Notifier generic_error_notifier;

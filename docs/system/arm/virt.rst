@@ -39,6 +39,7 @@ The virt board supports:
 - A PL061 GPIO controller
 - An optional machine-wide SMMUv3 IOMMU
 - User-creatable SMMUv3 devices (see below for example)
+- An optional NPU v0.1 functional accelerator
 - An optional SBSA Generic Watchdog Timer (see below)
 - hotpluggable DIMMs
 - hotpluggable NVDIMMs
@@ -212,6 +213,14 @@ iommu
     Don't create an IOMMU (the default)
   ``smmuv3``
     Create a machine-wide SMMUv3.
+
+npu-v01
+  Set ``on``/``off`` to enable/disable the experimental NPU v0.1
+  functional accelerator. The default is ``off``. The device is available
+  only with an AArch64 CPU, and enabling it requires ``iommu=smmuv3`` and
+  ``acpi=off``. It is incompatible with
+  ``msi=gicv2m`` because the GICv2m SPI range overlaps the NPU interrupts.
+  See :doc:`../../specs/npu-v01` for the device interface and limitations.
 
 default-bus-bypass-iommu
   Set ``on``/``off`` to enable/disable `bypass_iommu

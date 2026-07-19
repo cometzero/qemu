@@ -76,6 +76,7 @@
 #include "qobject/qlist.h"
 #include "standard-headers/linux/input.h"
 #include "hw/arm/smmuv3.h"
+#include "hw/npu/npu-v01.h"
 #include "hw/acpi/acpi.h"
 #include "hw/acpi/pcihp.h"
 #include "target/arm/cpu-qom.h"
@@ -159,6 +160,8 @@ static void arm_virt_compat_default_set(MachineClass *mc)
 /* MMIO region size for SMMUv3 */
 #define SMMU_IO_LEN 0x20000
 
+#define VIRT_NPU_NUM_IRQS  2
+
 /* Addresses and sizes of our components.
  * 0..128MB is space for a flash device so we can run bootrom code such as UEFI.
  * 128MB..256MB is used for miscellaneous device I/O.
@@ -212,6 +215,7 @@ static const MemMapEntry base_memmap[] = {
     [VIRT_ACPI_PCIHP] =         { 0x090c0000, ACPI_PCIHP_SIZE },
     [VIRT_MMIO] =               { 0x0a000000, 0x00000200 },
     /* ...repeating for a total of NUM_VIRTIO_TRANSPORTS, each of that size */
+    [VIRT_NPU] =                { 0x0b000000, NPU_V01_MMIO_SIZE },
     [VIRT_PLATFORM_BUS] =       { 0x0c000000, 0x02000000 },
     [VIRT_SECURE_MEM] =         { 0x0e000000, 0x01000000 },
     [VIRT_GWDT_REFRESH] =       { 0x0f000000, 0x00001000 },
@@ -270,6 +274,7 @@ static const int a15irqmap[] = {
     [VIRT_MMIO] = 16, /* ...to 16 + NUM_VIRTIO_TRANSPORTS - 1 */
     [VIRT_GIC_V2M] = 48, /* ...to 48 + NUM_GICV2M_SPIS - 1 */
     [VIRT_SMMU] = 74,    /* ...to 74 + NUM_SMMU_IRQS - 1 */
+    [VIRT_NPU] = 80,     /* ...to 80 + VIRT_NPU_NUM_IRQS - 1 */
     [VIRT_PLATFORM_BUS] = 112, /* ...to 112 + PLATFORM_BUS_NUM_IRQS -1 */
 };
 
@@ -2065,7 +2070,7 @@ static void create_smmuv3_dev_dtb(VirtMachineState *vms, DeviceState *dev,
                            0x0, vms->iommu_phandle, 0x0, 0x10000);
 }
 
-static void create_smmu(const VirtMachineState *vms, PCIBus *bus)
+static void create_smmu(VirtMachineState *vms, PCIBus *bus)
 {
     VirtMachineClass *vmc = VIRT_MACHINE_GET_CLASS(vms);
     int irq =  vms->irqmap[VIRT_SMMU];
@@ -2090,12 +2095,58 @@ static void create_smmu(const VirtMachineState *vms, PCIBus *bus)
     object_property_set_link(OBJECT(dev), "secure-memory", OBJECT(vms->secure_sysmem),
                              &error_abort);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    vms->smmu = dev;
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base);
     for (i = 0; i < NUM_SMMU_IRQS; i++) {
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), i,
                            qdev_get_gpio_in(vms->gic, irq + i));
     }
     create_smmuv3_dt_bindings(vms, base, size, irq);
+}
+
+static void create_npu_v01(VirtMachineState *vms)
+{
+    static const char irq_names[] = "completion\0fault";
+    MachineState *ms = MACHINE(vms);
+    hwaddr base = vms->memmap[VIRT_NPU].base;
+    hwaddr size = vms->memmap[VIRT_NPU].size;
+    int irq = vms->irqmap[VIRT_NPU];
+    DeviceState *dev;
+    g_autofree char *node = NULL;
+    int i;
+
+    if (!vms->npu_v01) {
+        return;
+    }
+
+    g_assert(vms->smmu);
+    dev = qdev_new(TYPE_NPU_V01);
+    object_property_set_link(OBJECT(dev), "smmu", OBJECT(vms->smmu),
+                             &error_abort);
+    qdev_prop_set_uint32(dev, "stream-id", NPU_V01_DEFAULT_STREAM_ID);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base);
+    for (i = 0; i < VIRT_NPU_NUM_IRQS; i++) {
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), i,
+                           qdev_get_gpio_in(vms->gic, irq + i));
+    }
+
+    node = g_strdup_printf("/npu@%" PRIx64, base);
+    qemu_fdt_add_subnode(ms->fdt, node);
+    qemu_fdt_setprop_string(ms->fdt, node, "compatible",
+                            "qemu,npu-v0.1");
+    qemu_fdt_setprop_sized_cells(ms->fdt, node, "reg",
+                                 2, base, 2, size);
+    qemu_fdt_setprop_cells(ms->fdt, node, "interrupts",
+                           gic_fdt_irq_type_spi(vms), irq,
+                           GIC_FDT_IRQ_FLAGS_LEVEL_HI,
+                           gic_fdt_irq_type_spi(vms), irq + 1,
+                           GIC_FDT_IRQ_FLAGS_LEVEL_HI);
+    qemu_fdt_setprop(ms->fdt, node, "interrupt-names", irq_names,
+                     sizeof(irq_names));
+    qemu_fdt_setprop_cells(ms->fdt, node, "iommus",
+                           vms->iommu_phandle, NPU_V01_DEFAULT_STREAM_ID);
+    qemu_fdt_setprop(ms->fdt, node, "dma-coherent", NULL, 0);
 }
 
 static void create_gwdt_dt_bindings(VirtMachineState *vms)
@@ -2937,6 +2988,22 @@ static void machvirt_init(MachineState *machine)
     finalize_gic_version(vms);
     finalize_msi_controller(vms);
 
+    if (vms->npu_v01) {
+        if (vms->iommu != VIRT_IOMMU_SMMUV3) {
+            error_report("npu-v01=on requires iommu=smmuv3");
+            exit(1);
+        }
+        if (virt_is_acpi_enabled(vms)) {
+            error_report("npu-v01=on requires acpi=off");
+            exit(1);
+        }
+        if (vms->msi_controller == VIRT_MSI_CTRL_GICV2M) {
+            error_report("npu-v01=on is incompatible with msi=gicv2m: "
+                         "SPI 80-81 overlap the GICv2m range");
+            exit(1);
+        }
+    }
+
     if (vms->secure) {
         /*
          * The Secure view of the world is the same as the NonSecure,
@@ -3217,9 +3284,15 @@ static void machvirt_init(MachineState *machine)
 
     vms->highmem_ecam &= (!firmware_loaded || aarch64);
 
+    if (vms->npu_v01 && !aarch64) {
+        error_report("npu-v01=on requires an AArch64 CPU");
+        exit(1);
+    }
+
     create_rtc(vms);
 
     create_pcie(vms);
+    create_npu_v01(vms);
     create_cxl_host_reg_region(vms);
 
     if (aarch64 && firmware_loaded && virt_is_acpi_enabled(vms)) {
@@ -3690,6 +3763,20 @@ static void virt_set_iommu(Object *obj, const char *value, Error **errp)
         error_setg(errp, "Invalid iommu value");
         error_append_hint(errp, "Valid values are none, smmuv3.\n");
     }
+}
+
+static bool virt_get_npu_v01(Object *obj, Error **errp)
+{
+    VirtMachineState *vms = VIRT_MACHINE(obj);
+
+    return vms->npu_v01;
+}
+
+static void virt_set_npu_v01(Object *obj, bool value, Error **errp)
+{
+    VirtMachineState *vms = VIRT_MACHINE(obj);
+
+    vms->npu_v01 = value;
 }
 
 static bool virt_get_default_bus_bypass_iommu(Object *obj, Error **errp)
@@ -4303,6 +4390,11 @@ static void virt_machine_class_init(ObjectClass *oc, const void *data)
                                           "Set the IOMMU type. "
                                           "Valid values are none and smmuv3");
 
+    object_class_property_add_bool(oc, "npu-v01", virt_get_npu_v01,
+                                   virt_set_npu_v01);
+    object_class_property_set_description(oc, "npu-v01",
+                                          "Enable the NPU v0.1 device");
+
     object_class_property_add_bool(oc, "default-bus-bypass-iommu",
                                    virt_get_default_bus_bypass_iommu,
                                    virt_set_default_bus_bypass_iommu);
@@ -4396,6 +4488,9 @@ static void virt_instance_init(Object *obj)
 
     /* Default disallows iommu instantiation */
     vms->iommu = VIRT_IOMMU_NONE;
+
+    /* The experimental NPU is opt-in. */
+    vms->npu_v01 = false;
 
     /* The default root bus is attached to iommu by default */
     vms->default_bus_bypass_iommu = false;

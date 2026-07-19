@@ -303,6 +303,9 @@ qtests_aarch64 = \
   (config_all_devices.has_key('CONFIG_ARM_VIRT') and
    config_all_devices.has_key('CONFIG_ARM_SMMUV3') ?
    ['smmu-platform-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_ARM_VIRT') and
+   config_all_devices.has_key('CONFIG_NPU_V01') ?
+   ['npu-v01-test'] : []) + \
   qtests_cxl +                                                                                  \
   ['arm-cpu-features',
    'numa-test',

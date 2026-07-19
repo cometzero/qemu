@@ -1155,13 +1155,16 @@ M: Peter Maydell <peter.maydell@linaro.org>
 L: qemu-arm@nongnu.org
 S: Supported
 F: hw/arm/virt*
+F: hw/npu/
 F: include/hw/arm/virt.h
+F: include/hw/npu/
 F: docs/specs/npu-v01.rst
 F: docs/system/arm/virt.rst
 F: tests/functional/aarch64/test_*virt*.py
 F: tests/functional/aarch64/test_tuxrun.py
 F: tests/functional/arm/test_tuxrun.py
 F: tests/functional/arm/test_virt.py
+F: tests/qtest/npu-v01-test.c
 
 Xilinx Zynq
 M: Edgar E. Iglesias <edgar.iglesias@gmail.com>

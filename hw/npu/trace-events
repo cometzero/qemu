@@ -1,0 +1,12 @@
+# See docs/devel/tracing.rst for syntax documentation.
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# npu-v01.c
+npu_v01_mmio_read(uint64_t offset, uint64_t value, unsigned size) "offset=0x%"PRIx64" value=0x%"PRIx64" size=%u"
+npu_v01_mmio_write(uint64_t offset, uint64_t value, unsigned size) "offset=0x%"PRIx64" value=0x%"PRIx64" size=%u"
+npu_v01_launch(uint64_t kernel_iova, uint32_t kernel_bytes, uint64_t context_iova, uint32_t hart_mask) "kernel_iova=0x%"PRIx64" kernel_bytes=%"PRIu32" context_iova=0x%"PRIx64" hart_mask=0x%"PRIx32
+npu_v01_dma_read(uint64_t iova, uint64_t bytes, bool success) "iova=0x%"PRIx64" bytes=%"PRIu64" success=%d"
+npu_v01_dma_write(uint64_t iova, uint64_t bytes, bool success) "iova=0x%"PRIx64" bytes=%"PRIu64" success=%d"
+npu_v01_package(uint64_t iova, uint32_t total_bytes, uint32_t variant_count, uint32_t ops_bytes) "iova=0x%"PRIx64" total_bytes=%"PRIu32" variants=%"PRIu32" ops_bytes=%"PRIu32
+npu_v01_complete(uint64_t cycles, uint64_t dma_bytes, uint64_t ime_ops) "cycles=%"PRIu64" dma_bytes=%"PRIu64" ime_ops=%"PRIu64
+npu_v01_fault(uint32_t code, uint64_t iova, uint32_t status) "code=%"PRIu32" iova=0x%"PRIx64" status=0x%"PRIx32
