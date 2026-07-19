@@ -118,14 +118,25 @@ typedef struct SMMUTransCfg {
     struct SMMUS2Cfg s2cfg;
 } SMMUTransCfg;
 
+typedef enum SMMUStreamFault {
+    SMMU_STREAM_FAULT_NONE,
+    SMMU_STREAM_FAULT_TRANSLATION,
+    SMMU_STREAM_FAULT_PERMISSION,
+} SMMUStreamFault;
+
 typedef struct SMMUDevice {
     void               *smmu;
     PCIBus             *bus;
     int                devfn;
+    uint32_t           sid;
+    bool               platform_stream;
+    bool               notifier_registered;
     IOMMUMemoryRegion  iommu;
     AddressSpace       as;
     uint32_t           cfg_cache_hits;
     uint32_t           cfg_cache_misses;
+    SMMUStreamFault    last_fault;
+    uint64_t           last_fault_iova;
     QLIST_ENTRY(SMMUDevice) next;
 } SMMUDevice;
 
@@ -154,6 +165,7 @@ struct SMMUState {
     MemoryRegion iomem;
 
     GHashTable *smmu_pcibus_by_busptr;
+    GHashTable *streams_by_sid; /* explicit platform streams */
     GHashTable *configs; /* cache for configuration data */
     GHashTable *iotlb;
     SMMUPciBus *smmu_pcibus_by_bus_num[SMMU_PCI_BUS_MAX];
@@ -192,8 +204,12 @@ SMMUPciBus *smmu_get_sbus(SMMUState *s, PCIBus *bus);
 void smmu_init_sdev(SMMUState *s, SMMUDevice *sdev, PCIBus *bus, int devfn);
 
 /* Return the stream ID of an SMMU device */
-static inline uint16_t smmu_get_sid(SMMUDevice *sdev)
+static inline uint32_t smmu_get_sid(SMMUDevice *sdev)
 {
+    if (sdev->platform_stream) {
+        return sdev->sid;
+    }
+
     return PCI_BUILD_BDF(pci_bus_num(sdev->bus), sdev->devfn);
 }
 

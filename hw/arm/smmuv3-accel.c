@@ -296,6 +296,11 @@ bool smmuv3_accel_install_ste(SMMUv3State *s, SMMUDevice *sdev, int sid,
         return true;
     }
 
+    /* Platform streams are always handled by the software SMMU. */
+    if (sdev->platform_stream) {
+        return true;
+    }
+
     accel_dev = container_of(sdev, SMMUv3AccelDevice, sdev);
     if (!accel_dev->s_accel) {
         return true;
@@ -423,6 +428,11 @@ bool smmuv3_accel_issue_inv_cmd(SMMUv3State *bs, void *cmd, SMMUDevice *sdev,
      * invalidate.
      */
     if (!accel || !accel->viommu) {
+        return true;
+    }
+
+    /* Platform streams are always handled by the software SMMU. */
+    if (sdev && sdev->platform_stream) {
         return true;
     }
 

@@ -3942,9 +3942,14 @@ static void virt_machine_device_plug_cb(const HotplugHandler *hotplug_dev,
     if (object_dynamic_cast(OBJECT(dev), TYPE_ARM_SMMUV3)) {
         if (!vms->legacy_smmuv3_present && vms->platform_bus_dev) {
             PCIBus *bus;
+            Object *primary_bus;
 
-            bus = PCI_BUS(object_property_get_link(OBJECT(dev), "primary-bus",
-                                                   &error_abort));
+            primary_bus = object_property_get_link(OBJECT(dev), "primary-bus",
+                                                   NULL);
+            if (!primary_bus) {
+                return;
+            }
+            bus = PCI_BUS(primary_bus);
             if (pci_bus_bypass_iommu(bus)) {
                 error_setg(errp, "Bypass option cannot be set for SMMUv3 "
                            "associated PCIe RC");

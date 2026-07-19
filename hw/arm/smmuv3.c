@@ -373,7 +373,8 @@ static SMMUTranslationStatus smmuv3_do_translate(SMMUv3State *s, hwaddr addr,
                                                  SMMUEventInfo *event,
                                                  IOMMUAccessFlags flag,
                                                  SMMUTLBEntry **out_entry,
-                                                 SMMUTranslationClass class);
+                                                 SMMUTranslationClass class,
+                                                 SMMUStreamFault *fault);
 /* @ssid > 0 not supported yet */
 static int smmu_get_cd(SMMUv3State *s, STE *ste, SMMUTransCfg *cfg,
                        uint32_t ssid, CD *buf, SMMUEventInfo *event)
@@ -387,7 +388,7 @@ static int smmu_get_cd(SMMUv3State *s, STE *ste, SMMUTransCfg *cfg,
 
     if (cfg->stage == SMMU_NESTED) {
         status = smmuv3_do_translate(s, addr, cfg, event,
-                                     IOMMU_RO, &entry, SMMU_CLASS_CD);
+                                     IOMMU_RO, &entry, SMMU_CLASS_CD, NULL);
 
         /* Same PTW faults are reported but with CLASS = CD. */
         if (status != SMMU_TRANS_SUCCESS) {
@@ -828,7 +829,7 @@ static int decode_cd(SMMUv3State *s, SMMUTransCfg *cfg,
         /* Translate the TTBx, from IPA to PA if nesting is enabled. */
         if (cfg->stage == SMMU_NESTED) {
             status = smmuv3_do_translate(s, tt->ttb, cfg, event, IOMMU_RO,
-                                         &entry, SMMU_CLASS_TT);
+                                         &entry, SMMU_CLASS_TT, NULL);
             /*
              * Same PTW faults are reported but with CLASS = TT.
              * If TTBx is larger than the effective stage 1 output addres
@@ -942,13 +943,14 @@ static SMMUTransCfg *smmuv3_get_config(SMMUDevice *sdev, SMMUEventInfo *event)
     return cfg;
 }
 
-static void smmuv3_flush_config(SMMUDevice *sdev)
+static void smmuv3_flush_sid(SMMUState *s, uint32_t sid)
 {
-    SMMUv3State *s = sdev->smmu;
-    SMMUState *bc = &s->smmu_state;
+    SMMUSIDRange sid_range = {
+        .start = sid,
+        .end = sid,
+    };
 
-    trace_smmu_config_cache_inv(smmu_get_sid(sdev));
-    g_hash_table_remove(bc->configs, sdev);
+    smmu_configs_inv_sid_range(s, sid_range);
 }
 
 /* Do translation with TLB lookup. */
@@ -957,7 +959,8 @@ static SMMUTranslationStatus smmuv3_do_translate(SMMUv3State *s, hwaddr addr,
                                                  SMMUEventInfo *event,
                                                  IOMMUAccessFlags flag,
                                                  SMMUTLBEntry **out_entry,
-                                                 SMMUTranslationClass class)
+                                                 SMMUTranslationClass class,
+                                                 SMMUStreamFault *fault)
 {
     SMMUPTWEventInfo ptw_info = {};
     SMMUState *bs = ARM_SMMU(s);
@@ -991,6 +994,11 @@ static SMMUTranslationStatus smmuv3_do_translate(SMMUv3State *s, hwaddr addr,
     }
 
     if (!cached_entry) {
+        if (fault) {
+            *fault = ptw_info.type == SMMU_PTW_ERR_PERMISSION ?
+                     SMMU_STREAM_FAULT_PERMISSION :
+                     SMMU_STREAM_FAULT_TRANSLATION;
+        }
         /* All faults from PTW has S2 field. */
         event->u.f_walk_eabt.s2 = (ptw_info.stage == SMMU_STAGE_2);
         /*
@@ -1099,9 +1107,13 @@ static IOMMUTLBEntry smmuv3_translate(IOMMUMemoryRegion *mr, hwaddr addr,
     SMMUTLBEntry *cached_entry = NULL;
 
     qemu_mutex_lock(&s->mutex);
+    sdev->last_fault = SMMU_STREAM_FAULT_NONE;
+    sdev->last_fault_iova = 0;
 
     if (!smmu_enabled(s)) {
         if (FIELD_EX32(s->gbpa, GBPA, ABORT)) {
+            sdev->last_fault = SMMU_STREAM_FAULT_TRANSLATION;
+            sdev->last_fault_iova = addr;
             status = SMMU_TRANS_ABORT;
         } else {
             status = SMMU_TRANS_DISABLE;
@@ -1111,11 +1123,17 @@ static IOMMUTLBEntry smmuv3_translate(IOMMUMemoryRegion *mr, hwaddr addr,
 
     cfg = smmuv3_get_config(sdev, &event);
     if (!cfg) {
+        sdev->last_fault = event.type == SMMU_EVT_F_PERMISSION ?
+                           SMMU_STREAM_FAULT_PERMISSION :
+                           SMMU_STREAM_FAULT_TRANSLATION;
+        sdev->last_fault_iova = addr;
         status = SMMU_TRANS_ERROR;
         goto epilogue;
     }
 
     if (cfg->aborted) {
+        sdev->last_fault = SMMU_STREAM_FAULT_TRANSLATION;
+        sdev->last_fault_iova = addr;
         status = SMMU_TRANS_ABORT;
         goto epilogue;
     }
@@ -1126,7 +1144,11 @@ static IOMMUTLBEntry smmuv3_translate(IOMMUMemoryRegion *mr, hwaddr addr,
     }
 
     status = smmuv3_do_translate(s, addr, cfg, &event, flag,
-                                 &cached_entry, SMMU_CLASS_IN);
+                                 &cached_entry, SMMU_CLASS_IN,
+                                 &sdev->last_fault);
+    if (sdev->last_fault != SMMU_STREAM_FAULT_NONE) {
+        sdev->last_fault_iova = addr;
+    }
 
 epilogue:
     qemu_mutex_unlock(&s->mutex);
@@ -1387,7 +1409,8 @@ static int smmuv3_cmdq_consume(SMMUv3State *s, Error **errp)
                 cmd_error = SMMU_CERROR_ILL;
                 break;
             }
-            smmuv3_flush_config(sdev);
+            /* Flush all cached configurations for this SID. */
+            smmuv3_flush_sid(bs, sid);
 
             break;
         }
@@ -1439,7 +1462,8 @@ static int smmuv3_cmdq_consume(SMMUv3State *s, Error **errp)
             }
 
             trace_smmuv3_cmdq_cfgi_cd(sid);
-            smmuv3_flush_config(sdev);
+            /* Flush all cached configurations for this SID. */
+            smmuv3_flush_sid(bs, sid);
             if (!smmuv3_accel_issue_inv_cmd(s, &cmd, sdev, errp)) {
                 cmd_error = SMMU_CERROR_ILL;
                 break;
@@ -2240,18 +2264,22 @@ static int smmuv3_notify_flag_changed(IOMMUMemoryRegion *iommu,
 
     if (new & IOMMU_NOTIFIER_MAP) {
         error_setg(errp,
-                   "device %02x.%02x.%x requires iommu MAP notifier which is "
-                   "not currently supported", pci_bus_num(sdev->bus),
-                   PCI_SLOT(sdev->devfn), PCI_FUNC(sdev->devfn));
+                   "stream ID 0x%x requires iommu MAP notifier which is not "
+                   "currently supported", smmu_get_sid(sdev));
         return -EINVAL;
     }
 
-    if (old == IOMMU_NOTIFIER_NONE) {
+    if (old == IOMMU_NOTIFIER_NONE && new != IOMMU_NOTIFIER_NONE) {
         trace_smmuv3_notify_flag_add(iommu->parent_obj.name);
         QLIST_INSERT_HEAD(&s->devices_with_notifiers, sdev, next);
-    } else if (new == IOMMU_NOTIFIER_NONE) {
+        sdev->notifier_registered = true;
+    } else if (old != IOMMU_NOTIFIER_NONE &&
+               new == IOMMU_NOTIFIER_NONE) {
         trace_smmuv3_notify_flag_del(iommu->parent_obj.name);
-        QLIST_REMOVE(sdev, next);
+        if (sdev->notifier_registered) {
+            QLIST_REMOVE(sdev, next);
+            sdev->notifier_registered = false;
+        }
     }
     return 0;
 }

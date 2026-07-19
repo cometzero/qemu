@@ -25,9 +25,11 @@
 #include "qapi/error.h"
 #include "qemu/jhash.h"
 #include "qemu/module.h"
+#include "qemu/rcu.h"
 
 #include "qemu/error-report.h"
 #include "hw/arm/smmu-common.h"
+#include "hw/arm/smmu-stream.h"
 #include "smmu-internal.h"
 
 /* IOTLB Management */
@@ -881,9 +883,12 @@ static AddressSpace *smmu_find_add_as(PCIBus *bus, void *opaque, int devfn)
     SMMUState *s = opaque;
     SMMUPciBus *sbus = smmu_get_sbus(s, bus);
     SMMUDevice *sdev;
+    uint32_t sid = PCI_BUILD_BDF(pci_bus_num(bus), devfn);
 
     sdev = sbus->pbdev[devfn];
     if (!sdev) {
+        g_assert(!g_hash_table_lookup(s->streams_by_sid,
+                                      GUINT_TO_POINTER(sid)));
         sdev = sbus->pbdev[devfn] = g_new0(SMMUDevice, 1);
         smmu_init_sdev(s, sdev, bus, devfn);
     }
@@ -891,22 +896,43 @@ static AddressSpace *smmu_find_add_as(PCIBus *bus, void *opaque, int devfn)
     return &sdev->as;
 }
 
+static bool smmu_supports_as(PCIBus *bus, void *opaque, int devfn,
+                             Error **errp)
+{
+    SMMUState *s = opaque;
+    uint32_t sid = PCI_BUILD_BDF(pci_bus_num(bus), devfn);
+    SMMUDevice *sdev = arm_smmu_find_stream(s, sid);
+
+    if (sdev && sdev->platform_stream) {
+        error_setg(errp,
+                   "PCI requester %02x:%02x.%x conflicts with platform "
+                   "SMMU stream ID 0x%x",
+                   pci_bus_num(bus), PCI_SLOT(devfn), PCI_FUNC(devfn), sid);
+        return false;
+    }
+
+    return true;
+}
+
 static const PCIIOMMUOps smmu_ops = {
+    .supports_address_space = smmu_supports_as,
     .get_address_space = smmu_find_add_as,
 };
 
 SMMUDevice *smmu_find_sdev(SMMUState *s, uint32_t sid)
 {
-    uint8_t bus_n, devfn;
     SMMUPciBus *smmu_bus;
+    SMMUDevice *sdev;
 
-    bus_n = PCI_BUS_NUM(sid);
-    smmu_bus = smmu_find_smmu_pcibus(s, bus_n);
+    smmu_bus = smmu_find_smmu_pcibus(s, PCI_BUS_NUM(sid));
     if (smmu_bus) {
-        devfn = SMMU_PCI_DEVFN(sid);
-        return smmu_bus->pbdev[devfn];
+        sdev = smmu_bus->pbdev[SMMU_PCI_DEVFN(sid)];
+        if (sdev) {
+            return sdev;
+        }
     }
-    return NULL;
+
+    return g_hash_table_lookup(s->streams_by_sid, GUINT_TO_POINTER(sid));
 }
 
 /* Unmap all notifiers attached to @mr */
@@ -918,6 +944,128 @@ static void smmu_inv_notifiers_mr(IOMMUMemoryRegion *mr)
     IOMMU_NOTIFIER_FOREACH(n, mr) {
         memory_region_unmap_iommu_notifier_range(n);
     }
+}
+
+SMMUStream *arm_smmu_find_stream(SMMUState *s, uint32_t sid)
+{
+    SMMUDevice *sdev;
+    SMMUPciBus *smmu_bus;
+
+    if (!s->streams_by_sid || sid > UINT16_MAX) {
+        return NULL;
+    }
+
+    sdev = g_hash_table_lookup(s->streams_by_sid, GUINT_TO_POINTER(sid));
+    if (sdev) {
+        return sdev;
+    }
+
+    smmu_bus = smmu_find_smmu_pcibus(s, PCI_BUS_NUM(sid));
+    if (smmu_bus) {
+        return smmu_bus->pbdev[SMMU_PCI_DEVFN(sid)];
+    }
+
+    return NULL;
+}
+
+SMMUStream *arm_smmu_register_stream(SMMUState *s, Object *owner,
+                                     uint32_t sid, const char *name,
+                                     Error **errp)
+{
+    SMMUDevice *sdev;
+
+    if (!s->streams_by_sid) {
+        error_setg(errp, "SMMU must be realized before registering a stream");
+        return NULL;
+    }
+    if (!owner) {
+        error_setg(errp, "SMMU stream owner must be specified");
+        return NULL;
+    }
+    if (!name || !name[0]) {
+        error_setg(errp, "SMMU stream name must be specified");
+        return NULL;
+    }
+    if (sid > UINT16_MAX) {
+        error_setg(errp, "SMMU stream ID 0x%x exceeds 16-bit SIDSIZE", sid);
+        return NULL;
+    }
+    if (arm_smmu_find_stream(s, sid)) {
+        error_setg(errp, "SMMU stream ID 0x%x is already registered", sid);
+        return NULL;
+    }
+
+    sdev = g_new0(SMMUDevice, 1);
+    sdev->smmu = s;
+    sdev->sid = sid;
+    sdev->platform_stream = true;
+
+    memory_region_init_iommu(&sdev->iommu, sizeof(sdev->iommu),
+                             s->mrtypename, owner, name, UINT64_MAX);
+    address_space_init(&sdev->as, MEMORY_REGION(&sdev->iommu), name);
+    g_hash_table_insert(s->streams_by_sid, GUINT_TO_POINTER(sid), sdev);
+    trace_smmu_add_mr(name);
+    trace_smmu_platform_stream_register(sid, name);
+
+    return sdev;
+}
+
+typedef struct SMMUStreamRelease {
+    struct rcu_head rcu;
+    SMMUStream *stream;
+} SMMUStreamRelease;
+
+static void smmu_stream_release(SMMUStreamRelease *release)
+{
+    object_unparent(OBJECT(&release->stream->iommu));
+    g_free(release->stream);
+    g_free(release);
+}
+
+void arm_smmu_unregister_stream(SMMUStream *stream)
+{
+    SMMUState *s;
+    SMMUStreamRelease *release;
+
+    if (!stream) {
+        return;
+    }
+
+    g_assert(stream->platform_stream);
+    s = stream->smmu;
+    trace_smmu_platform_stream_unregister(
+        stream->sid, memory_region_name(MEMORY_REGION(&stream->iommu)));
+
+    /* The stream owner must detach all DMA clients before unregistering. */
+    g_assert(QLIST_EMPTY(&stream->iommu.iommu_notify));
+    g_assert(!stream->notifier_registered);
+
+    g_hash_table_remove(s->configs, stream);
+    smmu_iotlb_inv_all(s);
+    g_hash_table_remove(s->streams_by_sid, GUINT_TO_POINTER(stream->sid));
+
+    release = g_new0(SMMUStreamRelease, 1);
+    release->stream = stream;
+    address_space_destroy(&stream->as);
+    /*
+     * address_space_destroy() is RCU-deferred.  QEMU invokes RCU callbacks
+     * in registration order, so queue the enclosing stream release after it.
+     */
+    call_rcu(release, smmu_stream_release, rcu);
+}
+
+AddressSpace *arm_smmu_stream_address_space(SMMUStream *stream)
+{
+    return stream ? &stream->as : NULL;
+}
+
+SMMUStreamFault arm_smmu_stream_last_fault(SMMUStream *stream, uint64_t *iova)
+{
+    if (iova) {
+        *iova = stream ? stream->last_fault_iova : 0;
+    }
+
+    return stream ? stream->last_fault : SMMU_STREAM_FAULT_NONE;
 }
 
 /* Unmap all notifiers of all mr's */
@@ -942,17 +1090,18 @@ static void smmu_base_realize(DeviceState *dev, Error **errp)
         error_propagate(errp, local_err);
         return;
     }
+
+    if (!s->memory) {
+        error_setg(errp, "SMMU memory link must be set");
+        return;
+    }
+
     s->configs = g_hash_table_new_full(NULL, NULL, NULL, g_free);
     s->iotlb = g_hash_table_new_full(smmu_iotlb_key_hash, smmu_iotlb_key_equal,
                                      g_free, g_free);
     s->smmu_pcibus_by_busptr = g_hash_table_new(NULL, NULL);
+    s->streams_by_sid = g_hash_table_new(g_direct_hash, g_direct_equal);
 
-    if (!pci_bus) {
-        error_setg(errp, "SMMU is not attached to any PCI bus!");
-        return;
-    }
-
-    g_assert(s->memory);
     address_space_init(&s->memory_as, s->memory, "smmu-memory-view");
     if (s->secure_memory) {
         address_space_init(&s->secure_memory_as, s->secure_memory,
@@ -962,6 +1111,11 @@ static void smmu_base_realize(DeviceState *dev, Error **errp)
     if (!s->iommu_ops) {
         s->iommu_ops = &smmu_ops;
     }
+
+    if (!pci_bus) {
+        return;
+    }
+
     /*
      * We only allow default PCIe Root Complex(pcie.0) or pxb-pcie based extra
      * root complexes to be associated with SMMU.
