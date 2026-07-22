@@ -244,7 +244,7 @@ ExternalProject_Add(qemu
         --target-list=${target_list}
         ${QEMU_CONF_ARGS}
     BUILD_COMMAND ${_qemu_build_command}
-    INSTALL_COMMAND ${CMAKE_MAKE_PROGRAM} install
+    INSTALL_COMMAND ${_qemu_build_command} install
     BUILD_ALWAYS ${LIBQEMU_BUILD_ALWAYS}
 )
 
