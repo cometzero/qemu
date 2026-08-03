@@ -31,6 +31,8 @@ typedef bool (*LibQemuCpuPcEntryFn)(QemuObject *cpu, uint64_t pc, void *opaque);
 typedef void (*LibQemuCpuKickFn)(QemuObject *cpu, void *opaque);
 typedef void (*LibQemuVmStateFn)(bool running, void *opaque);
 
+void libqemu_shutdown(void);
+
 void libqemu_set_cpu_end_of_loop_cb(LibQemuCpuEndOfLoopFn cb, void *opaque);
 void libqemu_set_cpu_pc_entry_cb(LibQemuCpuPcEntryFn cb, void *opaque);
 void libqemu_add_cpu_pc_entry_watch(uint64_t pc);
