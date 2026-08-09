@@ -295,8 +295,8 @@ static bool npu_v01_parse_package(NPUV01State *s)
         (uint64_t)variant_count * NPU_V01_PACKAGE_VARIANT_SIZE;
 
     if (ldl_le_p(package) != NPU_V01_PACKAGE_MAGIC ||
-        lduw_le_p(package + 4) != NPU_V01_ABI_MAJOR ||
-        lduw_le_p(package + 6) > NPU_V01_ABI_MINOR ||
+        lduw_le_p(package + 4) != NPU_V01_PACKAGE_ABI_MAJOR ||
+        lduw_le_p(package + 6) > NPU_V01_PACKAGE_ABI_MINOR ||
         ldl_le_p(package + 8) || !variant_count ||
         variant_count > NPU_V01_MAX_VARIANTS ||
         total_bytes < NPU_V01_PACKAGE_HEADER_SIZE ||
@@ -367,8 +367,8 @@ static bool npu_v01_parse_context(NPUV01State *s)
     uint32_t context_flags = ldl_le_p(context + 36);
     uint64_t table_bytes;
 
-    if (abi_major != NPU_V01_ABI_MAJOR ||
-        abi_minor > NPU_V01_ABI_MINOR ||
+    if (abi_major != NPU_V01_CONTEXT_ABI_MAJOR ||
+        abi_minor > NPU_V01_CONTEXT_ABI_MINOR ||
         binding_count > NPU_V01_MAX_BINDINGS || scalar_count ||
         context_flags) {
         npu_v01_fail(s, NPU_V01_FAULT_BAD_CONTEXT,
@@ -401,10 +401,16 @@ static bool npu_v01_parse_bindings(NPUV01State *s)
 
         s->job_bindings[i].iova = npu_v01_ldq_pair(desc);
         s->job_bindings[i].bytes = ldl_le_p(desc + 8);
-        if (ldl_le_p(desc + 12) ||
-            (s->job_bindings[i].bytes &&
-             s->job_bindings[i].iova >
-             UINT64_MAX - (s->job_bindings[i].bytes - 1))) {
+        s->job_bindings[i].flags = ldl_le_p(desc + 12);
+        if (!s->job_bindings[i].flags ||
+            (s->job_bindings[i].flags & ~NPU_V01_BINDING_FLAGS)) {
+            npu_v01_fail(s, NPU_V01_FAULT_BAD_CONTEXT,
+                         s->job_bindings[i].iova);
+            return false;
+        }
+        if (s->job_bindings[i].bytes &&
+            s->job_bindings[i].iova >
+            UINT64_MAX - (s->job_bindings[i].bytes - 1)) {
             npu_v01_fail(s, NPU_V01_FAULT_BAD_CONTEXT,
                          s->job_bindings[i].iova);
             return false;

@@ -194,8 +194,18 @@ static NPUV01BindingDesc npu_test_binding(uint64_t iova, uint32_t bytes)
         .iova_lo = cpu_to_le32(iova),
         .iova_hi = cpu_to_le32(iova >> 32),
         .bytes = cpu_to_le32(bytes),
+        .flags = cpu_to_le32(NPU_V01_BINDING_FLAGS),
     };
 
+    return binding;
+}
+
+static NPUV01BindingDesc npu_test_binding_flags(uint64_t iova, uint32_t bytes,
+                                                uint32_t flags)
+{
+    NPUV01BindingDesc binding = npu_test_binding(iova, bytes);
+
+    binding.flags = cpu_to_le32(flags);
     return binding;
 }
 
@@ -212,8 +222,8 @@ static uint32_t npu_test_write_image(QTestState *qts,
     g_autofree uint8_t *package = g_malloc0(package_bytes);
     NPUV01PackageHeader header = {
         .magic = cpu_to_le32(NPU_V01_PACKAGE_MAGIC),
-        .abi_major = cpu_to_le16(NPU_V01_ABI_MAJOR),
-        .abi_minor = cpu_to_le16(NPU_V01_ABI_MINOR),
+        .abi_major = cpu_to_le16(NPU_V01_PACKAGE_ABI_MAJOR),
+        .abi_minor = cpu_to_le16(NPU_V01_PACKAGE_ABI_MINOR),
         .variant_count = cpu_to_le32(1),
         .variant_table_offset = cpu_to_le32(NPU_TEST_VARIANT_OFF),
         .total_bytes = cpu_to_le32(package_bytes),
@@ -225,8 +235,8 @@ static uint32_t npu_test_write_image(QTestState *qts,
         .bytes = cpu_to_le32(op_count * NPU_V01_FUNC_OP_SIZE),
     };
     NPUV01LaunchContext context = {
-        .abi_major = cpu_to_le16(NPU_V01_ABI_MAJOR),
-        .abi_minor = cpu_to_le16(NPU_V01_ABI_MINOR),
+        .abi_major = cpu_to_le16(NPU_V01_CONTEXT_ABI_MAJOR),
+        .abi_minor = cpu_to_le16(NPU_V01_CONTEXT_ABI_MINOR),
         .binding_count = cpu_to_le16(binding_count),
         .bindings_iova_lo = cpu_to_le32(npu_test_iova(bindings_offset)),
         .bindings_iova_hi = cpu_to_le32(npu_test_iova(bindings_offset) >> 32),
@@ -304,8 +314,7 @@ static uint32_t npu_test_wait_not_busy(QTestState *qts)
 static void npu_test_write_empty_context(QTestState *qts)
 {
     NPUV01LaunchContext context = {
-        .abi_major = cpu_to_le16(NPU_V01_ABI_MAJOR),
-        .abi_minor = cpu_to_le16(NPU_V01_ABI_MINOR),
+        .abi_major = cpu_to_le16(NPU_V01_CONTEXT_ABI_MAJOR),
     };
 
     qtest_memwrite(qts, npu_test_gpa(NPU_TEST_CONTEXT_OFF), &context,
@@ -318,8 +327,8 @@ static void npu_test_write_functional_image(QTestState *qts, int8_t *matrix_b)
     uint8_t matrix_a[NPU_TEST_MATRIX_BYTES] = { 0 };
     NPUV01PackageHeader header = {
         .magic = cpu_to_le32(NPU_V01_PACKAGE_MAGIC),
-        .abi_major = cpu_to_le16(NPU_V01_ABI_MAJOR),
-        .abi_minor = cpu_to_le16(NPU_V01_ABI_MINOR),
+        .abi_major = cpu_to_le16(NPU_V01_PACKAGE_ABI_MAJOR),
+        .abi_minor = cpu_to_le16(NPU_V01_PACKAGE_ABI_MINOR),
         .variant_count = cpu_to_le32(1),
         .variant_table_offset = cpu_to_le32(NPU_TEST_VARIANT_OFF),
         .total_bytes = cpu_to_le32(NPU_TEST_PACKAGE_BYTES),
@@ -344,8 +353,8 @@ static void npu_test_write_functional_image(QTestState *qts, int8_t *matrix_b)
     };
     NPUV01BindingDesc bindings[3] = { 0 };
     NPUV01LaunchContext context = {
-        .abi_major = cpu_to_le16(NPU_V01_ABI_MAJOR),
-        .abi_minor = cpu_to_le16(NPU_V01_ABI_MINOR),
+        .abi_major = cpu_to_le16(NPU_V01_CONTEXT_ABI_MAJOR),
+        .abi_minor = cpu_to_le16(NPU_V01_CONTEXT_ABI_MINOR),
         .binding_count = cpu_to_le16(ARRAY_SIZE(bindings)),
         .bindings_iova_lo = cpu_to_le32(npu_test_iova(
                                             NPU_TEST_BINDINGS_OFF)),
@@ -376,6 +385,9 @@ static void npu_test_write_functional_image(QTestState *qts, int8_t *matrix_b)
         bindings[i].iova_lo = cpu_to_le32(iova);
         bindings[i].iova_hi = cpu_to_le32(iova >> 32);
         bindings[i].bytes = cpu_to_le32(binding_bytes[i]);
+        bindings[i].flags = cpu_to_le32(
+            i == ARRAY_SIZE(bindings) - 1 ? NPU_V01_BINDING_WRITE :
+                                            NPU_V01_BINDING_READ);
     }
 
     for (unsigned int row = 0; row < NPU_TEST_MATRIX_DIM; row++) {
@@ -571,7 +583,7 @@ static void test_npu_bad_package(void)
     QTestState *qts = npu_test_start();
     NPUV01PackageHeader header = {
         .magic = cpu_to_le32(0xbad0c0de),
-        .abi_major = cpu_to_le16(NPU_V01_ABI_MAJOR),
+        .abi_major = cpu_to_le16(NPU_V01_PACKAGE_ABI_MAJOR),
         .total_bytes = cpu_to_le32(NPU_V01_PACKAGE_HEADER_SIZE),
     };
 
@@ -673,7 +685,7 @@ static void test_npu_unknown_package_abi(void)
     qtest_writew(qts,
                  npu_test_gpa(NPU_TEST_PACKAGE_OFF +
                               offsetof(NPUV01PackageHeader, abi_major)),
-                 NPU_V01_ABI_MAJOR + 1);
+                 NPU_V01_PACKAGE_ABI_MAJOR + 1);
     npu_test_launch(qts, npu_test_iova(NPU_TEST_PACKAGE_OFF),
                     NPU_TEST_MIN_PACKAGE_BYTES,
                     npu_test_iova(NPU_TEST_CONTEXT_OFF));
@@ -696,7 +708,76 @@ static void test_npu_unknown_context_abi(void)
     qtest_writew(qts,
                  npu_test_gpa(NPU_TEST_CONTEXT_OFF +
                               offsetof(NPUV01LaunchContext, abi_major)),
-                 NPU_V01_ABI_MAJOR + 1);
+                 NPU_V01_CONTEXT_ABI_MAJOR + 1);
+    npu_test_launch(qts, npu_test_iova(NPU_TEST_PACKAGE_OFF),
+                    NPU_TEST_MIN_PACKAGE_BYTES,
+                    npu_test_iova(NPU_TEST_CONTEXT_OFF));
+    npu_test_assert_fault(qts, NPU_V01_FAULT_BAD_CONTEXT,
+                          npu_test_iova(NPU_TEST_CONTEXT_OFF));
+
+    qtest_quit(qts);
+}
+
+static void test_npu_old_context_abi(void)
+{
+    QTestState *qts = npu_test_start();
+
+    if (!qts) {
+        return;
+    }
+
+    npu_test_setup_smmu(qts);
+    npu_test_write_minimal_image(qts);
+    qtest_writew(qts,
+                 npu_test_gpa(NPU_TEST_CONTEXT_OFF +
+                              offsetof(NPUV01LaunchContext, abi_major)),
+                 1);
+    npu_test_launch(qts, npu_test_iova(NPU_TEST_PACKAGE_OFF),
+                    NPU_TEST_MIN_PACKAGE_BYTES,
+                    npu_test_iova(NPU_TEST_CONTEXT_OFF));
+    npu_test_assert_fault(qts, NPU_V01_FAULT_BAD_CONTEXT,
+                          npu_test_iova(NPU_TEST_CONTEXT_OFF));
+
+    qtest_quit(qts);
+}
+
+static void test_npu_unknown_package_minor(void)
+{
+    QTestState *qts = npu_test_start();
+
+    if (!qts) {
+        return;
+    }
+
+    npu_test_setup_smmu(qts);
+    npu_test_write_minimal_image(qts);
+    qtest_writew(qts,
+                 npu_test_gpa(NPU_TEST_PACKAGE_OFF +
+                              offsetof(NPUV01PackageHeader, abi_minor)),
+                 NPU_V01_PACKAGE_ABI_MINOR + 1);
+    npu_test_launch(qts, npu_test_iova(NPU_TEST_PACKAGE_OFF),
+                    NPU_TEST_MIN_PACKAGE_BYTES,
+                    npu_test_iova(NPU_TEST_CONTEXT_OFF));
+    npu_test_assert_fault(qts, NPU_V01_FAULT_BAD_PACKAGE,
+                          npu_test_iova(NPU_TEST_PACKAGE_OFF));
+
+    qtest_quit(qts);
+}
+
+static void test_npu_unknown_context_minor(void)
+{
+    QTestState *qts = npu_test_start();
+
+    if (!qts) {
+        return;
+    }
+
+    npu_test_setup_smmu(qts);
+    npu_test_write_minimal_image(qts);
+    qtest_writew(qts,
+                 npu_test_gpa(NPU_TEST_CONTEXT_OFF +
+                              offsetof(NPUV01LaunchContext, abi_minor)),
+                 NPU_V01_CONTEXT_ABI_MINOR + 1);
     npu_test_launch(qts, npu_test_iova(NPU_TEST_PACKAGE_OFF),
                     NPU_TEST_MIN_PACKAGE_BYTES,
                     npu_test_iova(NPU_TEST_CONTEXT_OFF));
@@ -747,6 +828,124 @@ static void test_npu_unsupported_opcode(void)
                     NPU_TEST_MIN_PACKAGE_BYTES,
                     npu_test_iova(NPU_TEST_CONTEXT_OFF));
     npu_test_assert_fault(qts, NPU_V01_FAULT_BAD_OPCODE, 0);
+
+    qtest_quit(qts);
+}
+
+static void npu_test_binding_fault(uint16_t opcode, uint32_t flags,
+                                   uint32_t binding_bytes,
+                                   uint32_t operation_bytes,
+                                   NPUV01Fault expected_fault)
+{
+    QTestState *qts = npu_test_start();
+    uint64_t binding_iova = npu_test_iova(NPU_TEST_A_OFF);
+    NPUV01FuncOp ops[] = {
+        npu_test_op(opcode, 0, 0, 0, operation_bytes, 0, 0),
+        npu_test_op(NPU_V01_FUNC_END, 0, 0, 0, 0, 0, 0),
+    };
+    NPUV01BindingDesc binding = npu_test_binding_flags(
+        binding_iova, binding_bytes, flags);
+    uint32_t package_bytes;
+
+    if (!qts) {
+        return;
+    }
+
+    npu_test_setup_smmu(qts);
+    qtest_memset(qts, npu_test_gpa(0), 0, NPU_TEST_PAGE_BYTES);
+    package_bytes = npu_test_write_image(qts, ops, ARRAY_SIZE(ops),
+                                         &binding, 1,
+                                         NPU_TEST_CONTEXT_OFF,
+                                         NPU_TEST_BINDINGS_OFF);
+    npu_test_launch(qts, npu_test_iova(NPU_TEST_PACKAGE_OFF), package_bytes,
+                    npu_test_iova(NPU_TEST_CONTEXT_OFF));
+    npu_test_assert_fault(qts, expected_fault,
+                          expected_fault == NPU_V01_FAULT_BAD_CONTEXT ?
+                          binding_iova : 0);
+
+    qtest_quit(qts);
+}
+
+static void test_npu_binding_zero_flags(void)
+{
+    npu_test_binding_fault(NPU_V01_FUNC_DMA_LOAD, 0, 4, 4,
+                           NPU_V01_FAULT_BAD_CONTEXT);
+}
+
+static void test_npu_binding_unknown_flags(void)
+{
+    npu_test_binding_fault(NPU_V01_FUNC_DMA_LOAD,
+                           NPU_V01_BINDING_READ | BIT(31), 4, 4,
+                           NPU_V01_FAULT_BAD_CONTEXT);
+}
+
+static void test_npu_binding_load_write_only(void)
+{
+    npu_test_binding_fault(NPU_V01_FUNC_DMA_LOAD, NPU_V01_BINDING_WRITE,
+                           4, 4, NPU_V01_FAULT_BAD_OPCODE);
+}
+
+static void test_npu_binding_store_read_only(void)
+{
+    npu_test_binding_fault(NPU_V01_FUNC_DMA_STORE, NPU_V01_BINDING_READ,
+                           4, 4, NPU_V01_FAULT_BAD_OPCODE);
+}
+
+static void test_npu_binding_view_overrun(void)
+{
+    npu_test_binding_fault(NPU_V01_FUNC_DMA_LOAD, NPU_V01_BINDING_READ,
+                           4, 5, NPU_V01_FAULT_BAD_OPCODE);
+}
+
+static void test_npu_binding_views(void)
+{
+    QTestState *qts = npu_test_start();
+    uint32_t input = cpu_to_le32(UINT32_C(0x44332211));
+    uint32_t output[3] = {
+        cpu_to_le32(NPU_TEST_OUTPUT_SENTINEL),
+        cpu_to_le32(NPU_TEST_OUTPUT_SENTINEL),
+        cpu_to_le32(NPU_TEST_OUTPUT_SENTINEL),
+    };
+    NPUV01FuncOp ops[] = {
+        npu_test_op(NPU_V01_FUNC_DMA_LOAD, 0, 0, 0,
+                    sizeof(input), 0, 0),
+        npu_test_op(NPU_V01_FUNC_DMA_STORE, 1, 0, 0,
+                    sizeof(input), 0, 0),
+        npu_test_op(NPU_V01_FUNC_END, 0, 0, 0, 0, 0, 0),
+    };
+    NPUV01BindingDesc bindings[] = {
+        npu_test_binding_flags(npu_test_iova(NPU_TEST_A_OFF) + 4,
+                               sizeof(input), NPU_V01_BINDING_READ),
+        npu_test_binding_flags(npu_test_iova(NPU_TEST_OUTPUT_OFF) + 4,
+                               sizeof(input), NPU_V01_BINDING_WRITE),
+    };
+    uint32_t package_bytes;
+    uint32_t status;
+
+    if (!qts) {
+        return;
+    }
+
+    npu_test_setup_smmu(qts);
+    qtest_memset(qts, npu_test_gpa(0), 0, NPU_TEST_PAGE_BYTES);
+    package_bytes = npu_test_write_image(qts, ops, ARRAY_SIZE(ops),
+                                         bindings, ARRAY_SIZE(bindings),
+                                         NPU_TEST_CONTEXT_OFF,
+                                         NPU_TEST_BINDINGS_OFF);
+    qtest_memwrite(qts, npu_test_gpa(NPU_TEST_A_OFF) + 4, &input,
+                   sizeof(input));
+    qtest_memwrite(qts, npu_test_gpa(NPU_TEST_OUTPUT_OFF), output,
+                   sizeof(output));
+    npu_test_launch(qts, npu_test_iova(NPU_TEST_PACKAGE_OFF), package_bytes,
+                    npu_test_iova(NPU_TEST_CONTEXT_OFF));
+
+    status = npu_test_wait_terminal(qts);
+    g_assert_cmphex(status & NPU_V01_STATUS_FAULT, ==, 0);
+    qtest_memread(qts, npu_test_gpa(NPU_TEST_OUTPUT_OFF), output,
+                  sizeof(output));
+    g_assert_cmphex(le32_to_cpu(output[0]), ==, NPU_TEST_OUTPUT_SENTINEL);
+    g_assert_cmphex(le32_to_cpu(output[1]), ==, le32_to_cpu(input));
+    g_assert_cmphex(le32_to_cpu(output[2]), ==, NPU_TEST_OUTPUT_SENTINEL);
 
     qtest_quit(qts);
 }
@@ -1015,12 +1214,28 @@ int main(int argc, char **argv)
                    test_npu_variant_range_overflow);
     qtest_add_func("/npu-v01/fault/unknown-package-abi",
                    test_npu_unknown_package_abi);
+    qtest_add_func("/npu-v01/fault/unknown-package-minor",
+                   test_npu_unknown_package_minor);
     qtest_add_func("/npu-v01/fault/unknown-context-abi",
                    test_npu_unknown_context_abi);
+    qtest_add_func("/npu-v01/fault/old-context-abi",
+                   test_npu_old_context_abi);
+    qtest_add_func("/npu-v01/fault/unknown-context-minor",
+                   test_npu_unknown_context_minor);
     qtest_add_func("/npu-v01/fault/unsupported-variant",
                    test_npu_unsupported_variant);
     qtest_add_func("/npu-v01/fault/unsupported-opcode",
                    test_npu_unsupported_opcode);
+    qtest_add_func("/npu-v01/fault/binding-zero-flags",
+                   test_npu_binding_zero_flags);
+    qtest_add_func("/npu-v01/fault/binding-unknown-flags",
+                   test_npu_binding_unknown_flags);
+    qtest_add_func("/npu-v01/fault/binding-load-write-only",
+                   test_npu_binding_load_write_only);
+    qtest_add_func("/npu-v01/fault/binding-store-read-only",
+                   test_npu_binding_store_read_only);
+    qtest_add_func("/npu-v01/fault/binding-view-overrun",
+                   test_npu_binding_view_overrun);
     qtest_add_func("/npu-v01/fault/binding-iova-wrap",
                    test_npu_binding_iova_wrap);
     qtest_add_func("/npu-v01/fault/middle-page-unmapped",
@@ -1028,6 +1243,8 @@ int main(int argc, char **argv)
     qtest_add_func("/npu-v01/fault/write-permission",
                    test_npu_write_permission_fault);
     qtest_add_func("/npu-v01/fault/unmapped-iova", test_npu_unmapped_iova);
+    qtest_add_func("/npu-v01/functional/binding-views",
+                   test_npu_binding_views);
     qtest_add_func("/npu-v01/doorbell/busy-rejected",
                    test_npu_busy_doorbell);
     qtest_add_func("/npu-v01/control/abort-busy", test_npu_abort_busy);

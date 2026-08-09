@@ -95,8 +95,10 @@ typedef enum NPUV01Fault {
 } NPUV01Fault;
 
 #define NPU_V01_PACKAGE_MAGIC              0x474b504e
-#define NPU_V01_ABI_MAJOR                  1
-#define NPU_V01_ABI_MINOR                  0
+#define NPU_V01_PACKAGE_ABI_MAJOR          1
+#define NPU_V01_PACKAGE_ABI_MINOR          0
+#define NPU_V01_CONTEXT_ABI_MAJOR          2
+#define NPU_V01_CONTEXT_ABI_MINOR          0
 #define NPU_V01_MAX_PACKAGE_BYTES          MiB
 #define NPU_V01_MAX_VARIANTS               64
 #define NPU_V01_MAX_BINDINGS               256
@@ -105,6 +107,11 @@ typedef enum NPUV01Fault {
 #define NPU_V01_VARIANT_FUNC_OPS           1
 #define NPU_V01_VARIANT_RV32_ELF           2
 #define NPU_V01_VARIANT_RTL_METADATA       3
+
+#define NPU_V01_BINDING_READ               BIT(0)
+#define NPU_V01_BINDING_WRITE              BIT(1)
+#define NPU_V01_BINDING_FLAGS              (NPU_V01_BINDING_READ | \
+                                             NPU_V01_BINDING_WRITE)
 
 #define NPU_V01_FUNC_FEATURE_DMA           BIT(0)
 #define NPU_V01_FUNC_FEATURE_IME_I8        BIT(1)

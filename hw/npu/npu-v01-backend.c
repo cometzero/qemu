@@ -158,15 +158,18 @@ npu_v01_backend_start_mma(NPUV01Backend *backend, uint32_t dst,
 static NPUV01BackendFault npu_v01_backend_validate_dma(
     const NPUV01BackendBinding *bindings, uint16_t binding_count,
     uint32_t spm_offset, uint32_t binding_index, uint32_t binding_offset,
-    uint32_t bytes, uint64_t *pages_out)
+    uint32_t bytes, bool write, uint64_t *pages_out)
 {
     uint64_t iova;
+    uint32_t required_flag = write ? NPU_V01_BINDING_WRITE :
+                                     NPU_V01_BINDING_READ;
 
     if (!npu_v01_backend_range_valid(spm_offset, bytes,
                                      NPU_V01_SPM_BYTES)) {
         return NPU_V01_BACKEND_FAULT_SPM_RANGE;
     }
     if (binding_index >= binding_count ||
+        !(bindings[binding_index].flags & required_flag) ||
         !npu_v01_backend_range_valid(binding_offset, bytes,
                                      bindings[binding_index].bytes) ||
         !npu_v01_backend_add_u64(bindings[binding_index].iova,
@@ -221,14 +224,16 @@ static NPUV01BackendFault npu_v01_backend_preflight(
                 return NPU_V01_BACKEND_FAULT_BAD_OPCODE;
             }
             fault = npu_v01_backend_validate_dma(
-                bindings, binding_count, dst, src0, src1, arg0, &amount);
+                bindings, binding_count, dst, src0, src1, arg0, false,
+                &amount);
             break;
         case NPU_V01_FUNC_DMA_STORE:
             if (arg1 || arg2) {
                 return NPU_V01_BACKEND_FAULT_BAD_OPCODE;
             }
             fault = npu_v01_backend_validate_dma(
-                bindings, binding_count, src0, dst, src1, arg0, &amount);
+                bindings, binding_count, src0, dst, src1, arg0, true,
+                &amount);
             break;
         case NPU_V01_FUNC_IME_MMA_I8:
             fault = npu_v01_backend_validate_mma(dst, src0, src1, arg0,

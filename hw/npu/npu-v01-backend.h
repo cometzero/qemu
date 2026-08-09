@@ -33,6 +33,7 @@ typedef enum NPUV01BackendFault {
 typedef struct NPUV01BackendBinding {
     uint64_t iova;
     uint32_t bytes;
+    uint32_t flags;
 } NPUV01BackendBinding;
 
 typedef struct NPUV01BackendDMARequest {

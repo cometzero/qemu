@@ -297,7 +297,8 @@ The fixed 40-byte, little-endian launch context is:
    * - 0
      - 2
      - ``abi_major``
-     - Must be 1.
+     - Must be 2. Context ABI 1 is rejected because it did not define binding
+       access permissions.
    * - 2
      - 2
      - ``abi_minor``
@@ -329,8 +330,13 @@ The fixed 40-byte, little-endian launch context is:
 
 Each binding is a packed 16-byte descriptor containing a 64-bit IOVA at
 offset 0, a 32-bit byte extent at offset 8, and 32-bit flags at offset 12.
-Flags must be zero. DMA operations are checked against the binding extent
-before SMMUv3 translation.
+Bit 0 grants the NPU read access and bit 1 grants the NPU write access. At
+least one access bit must be set and all other bits must be zero. The IOVA is
+the first byte of the binding view and the byte extent is the size of that
+view; an operating-system driver may therefore expose a subrange of a larger
+buffer by adding the view offset to the buffer IOVA. DMA operations are
+checked against both the access flags and binding extent before SMMUv3
+translation. Invalid descriptor flags are a bad-context fault.
 
 Functional operation stream
 ---------------------------
@@ -353,12 +359,13 @@ by the seven 32-bit fields ``dst``, ``src0``, ``src1``, and ``arg0`` through
      - ``DMA_LOAD``
      - ``dst`` is an SPM byte offset, ``src0`` is a binding index,
        ``src1`` is a binding byte offset, and ``arg0`` is the byte count.
-       ``arg1`` and ``arg2`` must be zero.
+       ``arg1`` and ``arg2`` must be zero. The binding must grant read access.
    * - 2
      - ``DMA_STORE``
      - ``dst`` is a binding index, ``src0`` is an SPM byte offset,
        ``src1`` is a binding byte offset, and ``arg0`` is the byte count.
-       ``arg1`` and ``arg2`` must be zero.
+       ``arg1`` and ``arg2`` must be zero. The binding must grant write
+       access.
    * - 3
      - ``IME_MMA_I8``
      - ``dst``, ``src0``, and ``src1`` are SPM byte offsets. ``arg0``,
@@ -390,7 +397,7 @@ Functional-model limitations
   channels, barriers, RVV execution, or hart-level parallelism.
 * Only the functional operation variant and the four operations above are
   implemented. RV32 ELF and RTL metadata variants are not executed.
-* Scalar bindings and nonzero package, context, binding, or operation flags
-  are unsupported.
+* Scalar bindings and nonzero package, context, or operation flags are
+  unsupported. Binding flags only define read and write access.
 * QEMU does not provide a guest driver, compiler integration, or RTL/Verilator
   model for this experimental interface.
