@@ -36,3 +36,8 @@ bool libqemu_iothread_locked(void)
 {
     return bql_locked();
 }
+
+int libqemu_mutex_iothread_locked(void)
+{
+    return libqemu_iothread_locked();
+}
