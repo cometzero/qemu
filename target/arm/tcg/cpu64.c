@@ -1060,6 +1060,69 @@ static void aarch64_a710_initfn(Object *obj)
     aarch64_add_sve_properties(obj);
 }
 
+static void aarch64_a720ae_initfn(Object *obj)
+{
+    ARMCPU *cpu = ARM_CPU(obj);
+    ARMISARegisters *isar = &cpu->isar;
+
+    cpu->dtb_compatible = "arm,cortex-a720ae";
+    set_feature(&cpu->env, ARM_FEATURE_V8);
+    set_feature(&cpu->env, ARM_FEATURE_NEON);
+    set_feature(&cpu->env, ARM_FEATURE_NEON_TRAPS);
+    set_feature(&cpu->env, ARM_FEATURE_GENERIC_TIMER);
+    set_feature(&cpu->env, ARM_FEATURE_AARCH64);
+    set_feature(&cpu->env, ARM_FEATURE_EL2);
+    set_feature(&cpu->env, ARM_FEATURE_EL3);
+    set_feature(&cpu->env, ARM_FEATURE_PMU);
+
+    /* Ordered by Appendix A.2: AArch64 Identification registers summary */
+    SET_IDREG(isar, MIDR, 0x410fd890); /* r0p0 */
+    SET_IDREG(isar, REVIDR, 0);
+    SET_IDREG(isar, ID_AA64PFR0, 0x1201111120111111ull);
+    SET_IDREG(isar, ID_AA64PFR1, 0x0000000000000321ull);
+    SET_IDREG(isar, ID_AA64ZFR0, 0x0000110100110021ull); /* Crypto */
+    SET_IDREG(isar, ID_AA64DFR0, 0x100f11f310305719ull);
+    SET_IDREG(isar, ID_AA64DFR1, 0);
+    SET_IDREG(isar, ID_AA64AFR0, 0);
+    SET_IDREG(isar, ID_AA64AFR1, 0);
+    SET_IDREG(isar, ID_AA64ISAR0, 0x0221111110212120ull); /* Crypto */
+    SET_IDREG(isar, ID_AA64ISAR1, 0x0111111100211002ull);
+    SET_IDREG(isar, ID_AA64ISAR2, 0x0000000001005102ull);
+    SET_IDREG(isar, ID_AA64MMFR0, 0x2100022200101125ull);
+    SET_IDREG(isar, ID_AA64MMFR1, 0x1001111010312122ull);
+    SET_IDREG(isar, ID_AA64MMFR2, 0x1221011110101011ull);
+    SET_IDREG(isar, CLIDR, 0x0000001482000023ull);
+    cpu->gm_blocksize = 4;
+    cpu->ctr = 0x000000049444c004ull;
+    set_dczid_bs(cpu, 4);
+
+    /* TCG implements PMUv3p5, rather than the core's PMUv3p7. */
+    FIELD_DP64_IDREG(isar, ID_AA64DFR0, PMUVER, 6);
+
+    /* Appendix A.6.2 PMCR_EL0, with 20 event counters */
+    cpu->isar.reset_pmcr_el0 = 0xa000;
+
+    /* Appendix A.5.7 ICH_VTR_EL2 and A.5.8 ICC_CTLR_EL3 */
+    cpu->gic_num_lrs = 4;
+    cpu->gic_vpribits = 5;
+    cpu->gic_vprebits = 5;
+    cpu->gic_pribits = 5;
+
+    /* Section 14: Scalable Vector Extensions support */
+    cpu->sve_vq.supported = 1 << 0; /* 128-bit */
+
+    /* Select the largest cache configuration described by the TRM. */
+    SET_IDREG_DEMUX(isar, CCSIDR_EL1, 0, make_ccsidr(CCSIDR_FORMAT_CCIDX, 4, 64, 64 * KiB, 0));
+    SET_IDREG_DEMUX(isar, CCSIDR_EL1, 1, make_ccsidr(CCSIDR_FORMAT_CCIDX, 4, 64, 64 * KiB, 0));
+    SET_IDREG_DEMUX(isar, CCSIDR_EL1, 2, make_ccsidr(CCSIDR_FORMAT_CCIDX, 8, 64, 1 * MiB, 0));
+
+    /* SCTLR_EL3 is not documented; use the value used by Cortex-A710. */
+    cpu->reset_sctlr = 0x30c50838;
+
+    aarch64_add_pauth_properties(obj);
+    aarch64_add_sve_properties(obj);
+}
+
 /* Extra IMPDEF regs in the N2 beyond those in the A710 */
 static const ARMCPRegInfo neoverse_n2_cp_reginfo[] = {
     { .name = "CPURNDBR_EL3", .state = ARM_CP_STATE_AA64,
@@ -1547,6 +1610,7 @@ static const ARMCPUInfo aarch64_cpus[] = {
      */
     { .name = "cortex-a78ae",       .initfn = aarch64_a78ae_initfn },
     { .name = "cortex-a710",        .initfn = aarch64_a710_initfn },
+    { .name = "cortex-a720ae",      .initfn = aarch64_a720ae_initfn },
     { .name = "a64fx",              .initfn = aarch64_a64fx_initfn },
     { .name = "neoverse-n1",        .initfn = aarch64_neoverse_n1_initfn },
     { .name = "neoverse-v1",        .initfn = aarch64_neoverse_v1_initfn },
