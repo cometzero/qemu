@@ -1518,6 +1518,17 @@ void HELPER(probe_access)(CPUARMState *env, vaddr ptr,
     }
 }
 
+void HELPER(esb)(CPUARMState *env)
+{
+    ARMCPU *cpu = env_archcpu(env);
+
+    /* Masked synchronizable physical errors are consumed into DISR_EL1. */
+    if (env->serror.pending && !arm_cpu_serror_is_unmasked(cpu)) {
+        env->cp15.disr_el1 = (1ULL << 31) | env->serror.esr;
+        arm_cpu_clear_serror(cpu);
+    }
+}
+
 /*
  * This function corresponds to AArch64.vESBOperation().
  * Note that the AArch32 version is not functionally different.

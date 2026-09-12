@@ -2251,9 +2251,8 @@ static bool trans_ESB(DisasContext *s, arg_ESB *a)
 {
     /* Without RAS, we must implement this as NOP. */
     if (dc_isar_feature(aa64_ras, s)) {
+        gen_helper_esb(tcg_env);
         /*
-         * QEMU does not have a source of physical SErrors,
-         * so we are only concerned with virtual SErrors.
          * The pseudocode in the ARM for this case is
          *   if PSTATE.EL IN {EL0, EL1} && EL2Enabled() then
          *      AArch64.vESBOperation();
@@ -2263,6 +2262,8 @@ static bool trans_ESB(DisasContext *s, arg_ESB *a)
         if (s->current_el <= 1 && arm_dc_feature(s, ARM_FEATURE_EL2)) {
             gen_helper_vesb(tcg_env);
         }
+        /* Deliver an unmasked pending physical SError before continuing. */
+        s->base.is_jmp = DISAS_UPDATE_EXIT;
     }
     return true;
 }

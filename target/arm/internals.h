@@ -1302,6 +1302,12 @@ void arm_cpu_update_vfnmi(ARMCPU *cpu);
  */
 void arm_cpu_update_vserr(ARMCPU *cpu);
 
+/* Physical SError state and interrupt request, called with the BQL held. */
+void arm_cpu_update_serror(ARMCPU *cpu);
+void arm_cpu_inject_serror(ARMCPU *cpu, uint64_t iss);
+void arm_cpu_clear_serror(ARMCPU *cpu);
+bool arm_cpu_serror_is_unmasked(ARMCPU *cpu);
+
 /**
  * arm_mmu_idx_el:
  * @env: The cpu environment

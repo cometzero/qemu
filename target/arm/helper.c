@@ -9150,6 +9150,7 @@ void arm_do_plugin_vcpu_discon_cb(CPUState *cs, uint64_t from)
     case EXCP_VFIQ:
     case EXCP_VFNMI:
     case EXCP_VSERR:
+    case EXCP_SERROR:
         qemu_plugin_vcpu_interrupt_cb(cs, from);
         break;
     default:
@@ -9717,9 +9718,11 @@ static void arm_cpu_do_interrupt_aarch64(CPUState *cs)
         addr += 0x100;
         break;
     case EXCP_VSERR:
-        addr += 0x180;
         /* Construct the SError syndrome from IDS and ISS fields. */
         env->exception.syndrome = syn_serror(env->cp15.vsesr_el2 & 0x1ffffff);
+        /* fall through */
+    case EXCP_SERROR:
+        addr += 0x180;
         env->cp15.esr_el[new_el] = env->exception.syndrome;
         break;
     default:
@@ -9952,6 +9955,7 @@ const char *arm_exception_name(int excp)
         [EXCP_UNALIGNED] = "v7M UNALIGNED UsageFault",
         [EXCP_DIVBYZERO] = "v7M DIVBYZERO UsageFault",
         [EXCP_VSERR] = "Virtual SERR",
+        [EXCP_SERROR] = "Physical SError",
         [EXCP_GPC] = "Granule Protection Check",
         [EXCP_NMI] = "NMI",
         [EXCP_VINMI] = "Virtual IRQ NMI",
