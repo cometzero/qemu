@@ -105,6 +105,24 @@ tests += {
   }
 }
 
+# PMU controls are exercised at EL3 with deterministic events.
+el3_machine = 'virt,virtualization=on,secure=on,gic-version=3'
+el3_args = ['-semihosting-config', 'enable=on,arg=3',
+            '-icount', 'shift=0', qemu_base_args]
+tests += {'pmuv3p7.c': {
+  'cflags': cflags,
+  'qemu_args': ['-M', el3_machine, '-cpu', 'max', el3_args],
+}}
+tests += {'pmuv3p7.c': {
+  'test_name': 'pmuv3p7-a720ae',
+  'qemu_args': ['-M', el3_machine, '-cpu', 'cortex-a720ae', el3_args],
+}}
+tests += {'pmuv3p7.c': {
+  'exe_name': 'pmuv3p5-compat',
+  'cflags': [cflags, '-DPMUV3P5_COMPAT', '-Wno-unused-function'],
+  'qemu_args': ['-M', el3_machine, '-cpu', 'cortex-a710', el3_args],
+}}
+
 if 'qemu-system-aarch64' in emulators
   tcg_tests += {
     'aarch64-softmmu': {

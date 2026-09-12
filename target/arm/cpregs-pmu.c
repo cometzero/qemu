@@ -329,6 +329,28 @@ static CPAccessResult pmreg_access_ccntr(CPUARMState *env,
     return pmreg_access(env, ri, isread);
 }
 
+/* FZO/HPMFZO use the stored HPMN even when EL2 is disabled. */
+static bool pmu_counter_frozen(CPUARMState *env, unsigned counter)
+{
+    unsigned hpmn = arm_feature(env, ARM_FEATURE_EL2) ?
+        env->cp15.mdcr_el2 & MDCR_HPMN : pmu_num_counters(env);
+    uint32_t lower = (1U << hpmn) - 1;
+    uint32_t events = pmu_counter_mask(env) & ~(1U << 31);
+
+    if (!cpu_isar_feature(any_pmuv3p7, env_archcpu(env))) {
+        return false;
+    }
+    if (counter == 31 && !(env->cp15.c9_pmcr & PMCRDP)) {
+        return false;
+    }
+    if (counter < hpmn || counter == 31) {
+        return (env->cp15.c9_pmcr & PMCRFZO) &&
+            (env->cp15.c9_pmovsr & lower & events);
+    }
+    return (env->cp15.mdcr_el2 & MDCR_HPMFZO) &&
+        (env->cp15.c9_pmovsr & ~lower & events);
+}
+
 /*
  * Returns true if the counter (pass 31 for PMCCNTR) should count events using
  * the current EL, security state, and register configuration.
@@ -342,6 +364,9 @@ static bool pmu_counter_enabled(CPUARMState *env, uint8_t counter)
     int el = arm_current_el(env);
     uint64_t mdcr_el2;
     uint8_t hpmn;
+    bool pmuv3p7 = cpu_isar_feature(any_pmuv3p7, env_archcpu(env));
+    bool mpmx = pmuv3p7 && arm_el_is_aa64(env, 3) &&
+        (env->cp15.mdcr_el3 & MDCR_MPMX);
 
     /*
      * We might be called for M-profile cores where MDCR_EL2 doesn't
@@ -353,13 +378,14 @@ static bool pmu_counter_enabled(CPUARMState *env, uint8_t counter)
     }
 
     mdcr_el2 = arm_mdcr_el2_eff(env);
-    hpmn = mdcr_el2 & MDCR_HPMN;
+    /* HPMN/HPME apply even when EL2 is disabled in this Security state. */
+    hpmn = env->cp15.mdcr_el2 & MDCR_HPMN;
 
     if (!arm_feature(env, ARM_FEATURE_EL2) ||
             (counter < hpmn || counter == 31)) {
         e = env->cp15.c9_pmcr & PMCRE;
     } else {
-        e = mdcr_el2 & MDCR_HPME;
+        e = env->cp15.mdcr_el2 & MDCR_HPME;
     }
     enabled = e && (env->cp15.c9_pmcnten & (1 << counter));
 
@@ -367,7 +393,11 @@ static bool pmu_counter_enabled(CPUARMState *env, uint8_t counter)
     if (el == 2 && (counter < hpmn || counter == 31)) {
         prohibited = mdcr_el2 & MDCR_HPMD;
     }
-    if (secure) {
+    if (mpmx && el == 3) {
+        prohibited = !arm_feature(env, ARM_FEATURE_EL2) ||
+            !(env->cp15.mdcr_el3 & MDCR_SPME) ||
+            counter < hpmn || counter == 31;
+    } else if (secure && !mpmx) {
         prohibited = prohibited || !(env->cp15.mdcr_el3 & MDCR_SPME);
     }
 
@@ -384,6 +414,9 @@ static bool pmu_counter_enabled(CPUARMState *env, uint8_t counter)
             }
             if (el == 2) {
                 prohibited = prohibited || (mdcr_el2 & MDCR_HCCD);
+            }
+            if (pmuv3p7 && el == 3) {
+                prohibited = prohibited || (env->cp15.mdcr_el3 & MDCR_MCCD);
             }
         }
     }
@@ -423,7 +456,8 @@ static bool pmu_counter_enabled(CPUARMState *env, uint8_t counter)
         }
     }
 
-    return enabled && !prohibited && !filtered;
+    return enabled && !prohibited && !filtered &&
+        !pmu_counter_frozen(env, counter);
 }
 
 static void pmu_update_irq(CPUARMState *env)
@@ -481,9 +515,10 @@ static bool pmevcntr_is_64_bit(CPUARMState *env, int counter)
  * etc. can be done logically. This is essentially a no-op if the counter is
  * not enabled at the time of the call.
  */
-static void pmccntr_op_start(CPUARMState *env)
+static uint32_t pmccntr_op_start(CPUARMState *env)
 {
     uint64_t cycles = cycles_get_count(env);
+    uint32_t overflow = 0;
 
     if (pmu_counter_enabled(env, 31)) {
         uint64_t eff_cycles = cycles;
@@ -496,13 +531,13 @@ static void pmccntr_op_start(CPUARMState *env)
         uint64_t overflow_mask = env->cp15.c9_pmcr & PMCRLC ? \
                                  1ull << 63 : 1ull << 31;
         if (env->cp15.c15_ccnt & ~new_pmccntr & overflow_mask) {
-            env->cp15.c9_pmovsr |= (1ULL << 31);
-            pmu_update_irq(env);
+            overflow = 1U << 31;
         }
 
         env->cp15.c15_ccnt = new_pmccntr;
     }
     env->cp15.c15_ccnt_delta = cycles;
+    return overflow;
 }
 
 /*
@@ -540,11 +575,12 @@ static void pmccntr_op_finish(CPUARMState *env)
     }
 }
 
-static void pmevcntr_op_start(CPUARMState *env, uint8_t counter)
+static uint32_t pmevcntr_op_start(CPUARMState *env, uint8_t counter)
 {
 
     uint16_t event = env->cp15.c14_pmevtyper[counter] & PMXEVTYPER_EVTCOUNT;
     uint64_t count = 0;
+    uint32_t overflow = 0;
     if (event_supported(event)) {
         uint16_t event_idx = supported_event_map[event];
         count = pm_events[event_idx].get_count(env);
@@ -556,12 +592,12 @@ static void pmevcntr_op_start(CPUARMState *env, uint8_t counter)
             1ULL << 63 : 1ULL << 31;
 
         if (env->cp15.c14_pmevcntr[counter] & ~new_pmevcntr & overflow_mask) {
-            env->cp15.c9_pmovsr |= (1 << counter);
-            pmu_update_irq(env);
+            overflow = 1U << counter;
         }
         env->cp15.c14_pmevcntr[counter] = new_pmevcntr;
     }
     env->cp15.c14_pmevcntr_delta[counter] = count;
+    return overflow;
 }
 
 static void pmevcntr_op_finish(CPUARMState *env, uint8_t counter)
@@ -570,11 +606,11 @@ static void pmevcntr_op_finish(CPUARMState *env, uint8_t counter)
 #ifndef CONFIG_USER_ONLY
         uint16_t event = env->cp15.c14_pmevtyper[counter] & PMXEVTYPER_EVTCOUNT;
         uint16_t event_idx = supported_event_map[event];
-        uint64_t delta = -(env->cp15.c14_pmevcntr[counter] + 1);
+        uint64_t delta = -env->cp15.c14_pmevcntr[counter];
         int64_t overflow_in;
 
         if (!pmevcntr_is_64_bit(env, counter)) {
-            delta = (uint32_t)delta;
+            delta = (1ULL << 32) - (uint32_t)env->cp15.c14_pmevcntr[counter];
         }
         overflow_in = pm_events[event_idx].ns_per_count(delta);
 
@@ -597,19 +633,32 @@ static void pmevcntr_op_finish(CPUARMState *env, uint8_t counter)
 void pmu_op_start(CPUARMState *env)
 {
     unsigned int i;
-    pmccntr_op_start(env);
+    uint32_t overflow = pmccntr_op_start(env);
+
+    /* Sample all counters before an overflow can freeze their group. */
     for (i = 0; i < pmu_num_counters(env); i++) {
-        pmevcntr_op_start(env, i);
+        overflow |= pmevcntr_op_start(env, i);
     }
+    env->cp15.c9_pmovsr |= overflow;
+    pmu_update_irq(env);
 }
 
 void pmu_op_finish(CPUARMState *env)
 {
     unsigned int i;
+#ifndef CONFIG_USER_ONLY
+    ARMCPU *cpu = env_archcpu(env);
+
+    if (cpu->pmu_timer) {
+        timer_del(cpu->pmu_timer);
+    }
+#endif
+
     pmccntr_op_finish(env);
     for (i = 0; i < pmu_num_counters(env); i++) {
         pmevcntr_op_finish(env, i);
     }
+    pmu_update_irq(env);
 }
 
 void pmu_pre_el_change(ARMCPU *cpu, void *ignored)
@@ -639,6 +688,11 @@ void arm_pmu_timer_cb(void *opaque)
 static void pmcr_write(CPUARMState *env, const ARMCPRegInfo *ri,
                        uint64_t value)
 {
+    uint64_t writable = PMCR_WRITABLE_MASK;
+
+    if (cpu_isar_feature(any_pmuv3p7, env_archcpu(env))) {
+        writable |= PMCRFZO;
+    }
     pmu_op_start(env);
 
     if (value & PMCRC) {
@@ -653,8 +707,8 @@ static void pmcr_write(CPUARMState *env, const ARMCPRegInfo *ri,
         }
     }
 
-    env->cp15.c9_pmcr &= ~PMCR_WRITABLE_MASK;
-    env->cp15.c9_pmcr |= (value & PMCR_WRITABLE_MASK);
+    env->cp15.c9_pmcr &= ~writable;
+    env->cp15.c9_pmcr |= value & writable;
 
     pmu_op_finish(env);
 }
@@ -680,7 +734,9 @@ static void pmswinc_write(CPUARMState *env, const ARMCPRegInfo *ri,
 {
     unsigned int i;
     uint64_t overflow_mask, new_pmswinc;
+    uint32_t overflow = 0;
 
+    pmu_op_start(env);
     for (i = 0; i < pmu_num_counters(env); i++) {
         /* Increment a counter's count iff: */
         if ((value & (1 << i)) && /* counter's bit is set */
@@ -688,8 +744,6 @@ static void pmswinc_write(CPUARMState *env, const ARMCPRegInfo *ri,
                 pmu_counter_enabled(env, i) &&
                 /* counter is SW_INCR */
                 (env->cp15.c14_pmevtyper[i] & PMXEVTYPER_EVTCOUNT) == 0x0) {
-            pmevcntr_op_start(env, i);
-
             /*
              * Detect if this write causes an overflow since we can't predict
              * PMSWINC overflows like we can for other events
@@ -700,23 +754,22 @@ static void pmswinc_write(CPUARMState *env, const ARMCPRegInfo *ri,
                 1ULL << 63 : 1ULL << 31;
 
             if (env->cp15.c14_pmevcntr[i] & ~new_pmswinc & overflow_mask) {
-                env->cp15.c9_pmovsr |= (1 << i);
-                pmu_update_irq(env);
+                overflow |= 1U << i;
             }
 
             env->cp15.c14_pmevcntr[i] = new_pmswinc;
-
-            pmevcntr_op_finish(env, i);
         }
     }
+    env->cp15.c9_pmovsr |= overflow;
+    pmu_op_finish(env);
 }
 
 static uint64_t pmccntr_read(CPUARMState *env, const ARMCPRegInfo *ri)
 {
     uint64_t ret;
-    pmccntr_op_start(env);
+    pmu_op_start(env);
     ret = env->cp15.c15_ccnt;
-    pmccntr_op_finish(env);
+    pmu_op_finish(env);
     return ret;
 }
 
@@ -735,9 +788,9 @@ static void pmselr_write(CPUARMState *env, const ARMCPRegInfo *ri,
 static void pmccntr_write(CPUARMState *env, const ARMCPRegInfo *ri,
                         uint64_t value)
 {
-    pmccntr_op_start(env);
+    pmu_op_start(env);
     env->cp15.c15_ccnt = value;
-    pmccntr_op_finish(env);
+    pmu_op_finish(env);
 }
 
 static void pmccntr_write32(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -751,19 +804,19 @@ static void pmccntr_write32(CPUARMState *env, const ARMCPRegInfo *ri,
 static void pmccfiltr_write(CPUARMState *env, const ARMCPRegInfo *ri,
                             uint64_t value)
 {
-    pmccntr_op_start(env);
+    pmu_op_start(env);
     env->cp15.pmccfiltr_el0 = value & PMCCFILTR_EL0;
-    pmccntr_op_finish(env);
+    pmu_op_finish(env);
 }
 
 static void pmccfiltr_write_a32(CPUARMState *env, const ARMCPRegInfo *ri,
                             uint64_t value)
 {
-    pmccntr_op_start(env);
+    pmu_op_start(env);
     /* M is not accessible from AArch32 */
     env->cp15.pmccfiltr_el0 = (env->cp15.pmccfiltr_el0 & PMCCFILTR_M) |
         (value & PMCCFILTR);
-    pmccntr_op_finish(env);
+    pmu_op_finish(env);
 }
 
 static uint64_t pmccfiltr_read_a32(CPUARMState *env, const ARMCPRegInfo *ri)
@@ -793,17 +846,19 @@ static void pmcntenclr_write(CPUARMState *env, const ARMCPRegInfo *ri,
 static void pmovsr_write(CPUARMState *env, const ARMCPRegInfo *ri,
                          uint64_t value)
 {
+    pmu_op_start(env);
     value &= pmu_counter_mask(env);
     env->cp15.c9_pmovsr &= ~value;
-    pmu_update_irq(env);
+    pmu_op_finish(env);
 }
 
 static void pmovsset_write(CPUARMState *env, const ARMCPRegInfo *ri,
                          uint64_t value)
 {
+    pmu_op_start(env);
     value &= pmu_counter_mask(env);
     env->cp15.c9_pmovsr |= value;
-    pmu_update_irq(env);
+    pmu_op_finish(env);
 }
 
 static void pmevtyper_write(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -812,7 +867,7 @@ static void pmevtyper_write(CPUARMState *env, const ARMCPRegInfo *ri,
     if (counter == 31) {
         pmccfiltr_write(env, ri, value);
     } else if (counter < pmu_num_counters(env)) {
-        pmevcntr_op_start(env, counter);
+        pmu_op_start(env);
 
         /*
          * If this counter's event type is changing, store the current
@@ -833,7 +888,7 @@ static void pmevtyper_write(CPUARMState *env, const ARMCPRegInfo *ri,
         }
 
         env->cp15.c14_pmevtyper[counter] = value & PMXEVTYPER_MASK;
-        pmevcntr_op_finish(env, counter);
+        pmu_op_finish(env);
     }
     /*
      * Attempts to access PMXEVTYPER are CONSTRAINED UNPREDICTABLE when
@@ -913,9 +968,9 @@ static void pmevcntr_write(CPUARMState *env, const ARMCPRegInfo *ri,
         value &= MAKE_64BIT_MASK(0, 32);
     }
     if (counter < pmu_num_counters(env)) {
-        pmevcntr_op_start(env, counter);
+        pmu_op_start(env);
         env->cp15.c14_pmevcntr[counter] = value;
-        pmevcntr_op_finish(env, counter);
+        pmu_op_finish(env);
     }
     /*
      * We opt to behave as a RAZ/WI when attempts to access PM[X]EVCNTR
@@ -928,9 +983,9 @@ static uint64_t pmevcntr_read(CPUARMState *env, const ARMCPRegInfo *ri,
 {
     if (counter < pmu_num_counters(env)) {
         uint64_t ret;
-        pmevcntr_op_start(env, counter);
+        pmu_op_start(env);
         ret = env->cp15.c14_pmevcntr[counter];
-        pmevcntr_op_finish(env, counter);
+        pmu_op_finish(env);
         if (!cpu_isar_feature(any_pmuv3p5, env_archcpu(env))) {
             /* Before FEAT_PMUv3p5, top 32 bits of event counters are RES0 */
             ret &= MAKE_64BIT_MASK(0, 32);
@@ -964,7 +1019,6 @@ static void pmevcntr_rawwrite(CPUARMState *env, const ARMCPRegInfo *ri,
     uint8_t counter = ((ri->crm & 3) << 3) | (ri->opc2 & 7);
     assert(counter < pmu_num_counters(env));
     env->cp15.c14_pmevcntr[counter] = value;
-    pmevcntr_write(env, ri, value, counter);
 }
 
 static uint64_t pmevcntr_rawread(CPUARMState *env, const ARMCPRegInfo *ri)

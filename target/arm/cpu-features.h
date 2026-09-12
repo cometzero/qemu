@@ -777,6 +777,12 @@ static inline bool isar_feature_aa32_pmuv3p5(const ARMISARegisters *id)
         FIELD_EX32_IDREG(id, ID_DFR0, PERFMON) != 0xf;
 }
 
+static inline bool isar_feature_aa32_pmuv3p7(const ARMISARegisters *id)
+{
+    return FIELD_EX32_IDREG(id, ID_DFR0, PERFMON) >= 7 &&
+        FIELD_EX32_IDREG(id, ID_DFR0, PERFMON) != 0xf;
+}
+
 static inline bool isar_feature_aa32_hpd(const ARMISARegisters *id)
 {
     return FIELD_EX32_IDREG(id, ID_MMFR4, HPDS) != 0;
@@ -1528,6 +1534,12 @@ static inline bool isar_feature_aa64_pmuv3p5(const ARMISARegisters *id)
         FIELD_EX64_IDREG(id, ID_AA64DFR0, PMUVER) != 0xf;
 }
 
+static inline bool isar_feature_aa64_pmuv3p7(const ARMISARegisters *id)
+{
+    return FIELD_EX64_IDREG(id, ID_AA64DFR0, PMUVER) >= 7 &&
+        FIELD_EX64_IDREG(id, ID_AA64DFR0, PMUVER) != 0xf;
+}
+
 static inline bool isar_feature_aa64_debugv8p2(const ARMISARegisters *id)
 {
     return FIELD_EX64_IDREG(id, ID_AA64DFR0, DEBUGVER) >= 8;
@@ -1937,6 +1949,11 @@ static inline bool isar_feature_any_pmuv3p4(const ARMISARegisters *id)
 static inline bool isar_feature_any_pmuv3p5(const ARMISARegisters *id)
 {
     return isar_feature_aa64_pmuv3p5(id) || isar_feature_aa32_pmuv3p5(id);
+}
+
+static inline bool isar_feature_any_pmuv3p7(const ARMISARegisters *id)
+{
+    return isar_feature_aa64_pmuv3p7(id) || isar_feature_aa32_pmuv3p7(id);
 }
 
 static inline bool isar_feature_any_ccidx(const ARMISARegisters *id)

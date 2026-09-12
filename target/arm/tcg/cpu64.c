@@ -1093,9 +1093,6 @@ static void aarch64_a720ae_initfn(Object *obj)
     cpu->ctr = 0x000000049444c004ull;
     set_dczid_bs(cpu, 4);
 
-    /* TCG implements PMUv3p5, rather than the core's PMUv3p7. */
-    FIELD_DP64_IDREG(isar, ID_AA64DFR0, PMUVER, 6);
-
     /* Appendix A.6.2 PMCR_EL0, with 20 event counters */
     cpu->isar.reset_pmcr_el0 = 0xa000;
 
@@ -1435,9 +1432,10 @@ void aarch64_max_v8_tcg_initfn(Object *obj)
 
     t = GET_IDREG(isar, ID_AA64DFR0);
     t = FIELD_DP64(t, ID_AA64DFR0, DEBUGVER, 10); /* v8.7: FEAT_Debugv8p8 */
-    t = FIELD_DP64(t, ID_AA64DFR0, PMUVER, 6);    /* v8.4: FEAT_PMUv3p5 */
+    t = FIELD_DP64(t, ID_AA64DFR0, PMUVER, 7);    /* v8.7: FEAT_PMUv3p7 */
     t = FIELD_DP64(t, ID_AA64DFR0, HPMN0, 1);     /* v8.5: FEAT_HPMN0 */
     SET_IDREG(isar, ID_AA64DFR0, t);
+    FIELD_DP32_IDREG(isar, ID_DFR0, PERFMON, 7);
 
     /* Replicate the same data to the 32-bit id registers.  */
     aa32_max_features(cpu);

@@ -171,6 +171,9 @@ FIELD(CPTR_EL3, TTA, 20, 1)
 FIELD(CPTR_EL3, TAM, 30, 1)
 FIELD(CPTR_EL3, TCPAC, 31, 1)
 
+#define MDCR_MPMX     (1ULL << 35) /* MDCR_EL3 */
+#define MDCR_MCCD     (1ULL << 34) /* MDCR_EL3 */
+#define MDCR_HPMFZO   (1U << 29)   /* MDCR_EL2 */
 #define MDCR_MTPME    (1U << 28)
 #define MDCR_TDCC     (1U << 27)
 #define MDCR_HLP      (1U << 26)  /* MDCR_EL2 */
@@ -1750,6 +1753,7 @@ enum MVEECIState {
 /* Definitions for the PMU registers */
 #define PMCRN_MASK  0xf800
 #define PMCRN_SHIFT 11
+#define PMCRFZO 0x200
 #define PMCRLP  0x80
 #define PMCRLC  0x40
 #define PMCRDP  0x20

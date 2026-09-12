@@ -861,8 +861,9 @@ static const ARMCPRegInfo v6_cp_reginfo[] = {
  * or MDCR_EL3 in pmu_op_start()/pmu_op_finish() calls.
  */
 #define MDCR_EL2_PMU_ENABLE_BITS \
-    (MDCR_HPME | MDCR_HPMD | MDCR_HPMN | MDCR_HCCD | MDCR_HLP)
-#define MDCR_EL3_PMU_ENABLE_BITS (MDCR_SPME | MDCR_SCCD)
+    (MDCR_HPME | MDCR_HPMD | MDCR_HPMN | MDCR_HCCD | MDCR_HLP | MDCR_HPMFZO)
+#define MDCR_EL3_PMU_ENABLE_BITS \
+    (MDCR_SPME | MDCR_SCCD | MDCR_MPMX | MDCR_MCCD)
 
 static void vbar_write(CPUARMState *env, const ARMCPRegInfo *ri,
                        uint64_t value)
@@ -3504,6 +3505,9 @@ static void sctlr_write(CPUARMState *env, const ARMCPRegInfo *ri,
 static void mdcr_el3_write(CPUARMState *env, const ARMCPRegInfo *ri,
                            uint64_t value)
 {
+    if (!cpu_isar_feature(any_pmuv3p7, env_archcpu(env))) {
+        value &= ~(MDCR_MPMX | MDCR_MCCD);
+    }
     /*
      * Some MDCR_EL3 bits affect whether PMU counters are running:
      * if we are trying to change any of those then we must
@@ -3530,6 +3534,9 @@ static void sdcr_write(CPUARMState *env, const ARMCPRegInfo *ri,
 static void mdcr_el2_write(CPUARMState *env, const ARMCPRegInfo *ri,
                            uint64_t value)
 {
+    if (!cpu_isar_feature(any_pmuv3p7, env_archcpu(env))) {
+        value &= ~(uint64_t)MDCR_HPMFZO;
+    }
     /*
      * Some MDCR_EL2 bits affect whether PMU counters are running:
      * if we are trying to change any of those then we must
