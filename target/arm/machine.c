@@ -1320,10 +1320,33 @@ static int cpu_post_load(void *opaque, int version_id)
     if (tcg_enabled()) {
         arm_rebuild_hflags(env);
         arm_cpu_update_serror(cpu);
+        if (cpu->has_ras_records && cpu->ras_dsu) {
+            arm_cpu_ras_update_irq(cpu);
+        }
     }
 
     return 0;
 }
+
+static bool ras_core_needed(void *opaque)
+{
+    ARMCPU *cpu = opaque;
+
+    return cpu->has_ras_records && cpu->ras_dsu;
+}
+
+static const VMStateDescription vmstate_ras_core = {
+    .name = "cpu/ras-core",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ras_core_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT(env.ras_core, ARMCPU, 0,
+                       vmstate_arm_ras_record, ARMRASErrorRecord),
+        VMSTATE_TIMER_PTR(ras_timer, ARMCPU),
+        VMSTATE_END_OF_LIST()
+    },
+};
 
 const VMStateDescription vmstate_arm_cpu = {
     .name = "cpu",
@@ -1403,6 +1426,7 @@ const VMStateDescription vmstate_arm_cpu = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_vfp,
+        &vmstate_ras_core,
         &vmstate_m,
         &vmstate_thumb2ee,
         /* pmsav7_rnr must come before pmsav7 so that we have the

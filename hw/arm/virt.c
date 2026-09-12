@@ -37,6 +37,7 @@
 #include "hw/core/sysbus.h"
 #include "hw/arm/boot.h"
 #include "hw/arm/virt.h"
+#include "hw/misc/arm-dsu-ae.h"
 #include "hw/block/flash.h"
 #include "hw/display/ramfb.h"
 #include "net/net.h"
@@ -216,6 +217,7 @@ static const MemMapEntry base_memmap[] = {
     [VIRT_MMIO] =               { 0x0a000000, 0x00000200 },
     /* ...repeating for a total of NUM_VIRTIO_TRANSPORTS, each of that size */
     [VIRT_NPU] =                { 0x0b000000, NPU_V01_MMIO_SIZE },
+    [VIRT_RAS_UTILITY] =        { 0x0b100000, 0x00f00000 },
     [VIRT_PLATFORM_BUS] =       { 0x0c000000, 0x02000000 },
     [VIRT_SECURE_MEM] =         { 0x0e000000, 0x01000000 },
     [VIRT_GWDT_REFRESH] =       { 0x0f000000, 0x00001000 },
@@ -1340,6 +1342,12 @@ static void gic_connect_ppis(VirtMachineState *vms)
         qdev_connect_gpio_out_named(cpudev, "pmu-interrupt", 0,
                                     qdev_get_gpio_in(vms->gic, intidbase
                                                      + VIRTUAL_PMU_IRQ));
+        if (ARM_CPU(cpudev)->has_ras_records) {
+            /* Match the RD-Aspen core Fault Handling Interrupt PPI. */
+            qdev_connect_gpio_out_named(cpudev, "ras-fhi", 0,
+                                        qdev_get_gpio_in(vms->gic,
+                                                         intidbase + 17));
+        }
 
         sysbus_connect_irq(gicbusdev, i, qdev_get_gpio_in(cpudev, ARM_CPU_IRQ));
         sysbus_connect_irq(gicbusdev, i + smp_cpus,
@@ -2939,6 +2947,28 @@ static void virt_post_cpus_gic_realized(VirtMachineState *vms,
     }
 }
 
+static void virt_map_ras_utility(VirtMachineState *vms, SysBusDevice *dev,
+                                 hwaddr *next, const char *name)
+{
+    MachineState *ms = MACHINE(vms);
+    hwaddr end = vms->memmap[VIRT_RAS_UTILITY].base +
+        vms->memmap[VIRT_RAS_UTILITY].size;
+    g_autofree char *node = g_strdup_printf("/%s@%" PRIx64, name, *next);
+
+    if (*next + 0x1000 > end) {
+        error_report("RAS utility address space exhausted");
+        exit(1);
+    }
+    sysbus_mmio_map(dev, 0, *next);
+    qemu_fdt_add_subnode(ms->fdt, node);
+    qemu_fdt_setprop_string(ms->fdt, node, "compatible",
+                            "qemu,arm-ras-registers");
+    qemu_fdt_setprop_string(ms->fdt, node, "status", "disabled");
+    qemu_fdt_setprop_string(ms->fdt, node, "secure-status", "okay");
+    qemu_fdt_setprop_cells(ms->fdt, node, "reg", 0, *next, 0, 0x1000);
+    *next += 0x1000;
+}
+
 static void machvirt_init(MachineState *machine)
 {
     VirtMachineState *vms = VIRT_MACHINE(machine);
@@ -2956,6 +2986,21 @@ static void machvirt_init(MachineState *machine)
     unsigned int max_cpus = machine->smp.max_cpus;
 
     possible_cpus = mc->possible_cpu_arch_ids(machine);
+
+    if (vms->a720ae_mode) {
+        if (strcmp(machine->cpu_type, ARM_CPU_TYPE_NAME("cortex-a720ae")) ||
+            (!tcg_enabled() && !qtest_enabled())) {
+            error_report("a720ae-mode requires Cortex-A720AE with TCG");
+            exit(1);
+        }
+        if (machine->smp.threads != 1 || machine->smp.cores < 2 ||
+            machine->smp.cores > 14 || (machine->smp.cores & 1) ||
+            smp_cpus != max_cpus) {
+            error_report("a720ae-mode requires 2..14 even physical cores per "
+                         "cluster, one thread per core and no CPU hotplug");
+            exit(1);
+        }
+    }
 
     /*
      * In accelerated mode, the memory map is computed earlier in kvm_type()
@@ -3107,6 +3152,10 @@ static void machvirt_init(MachineState *machine)
 
     create_fdt(vms);
 
+    g_autoptr(GHashTable) ras_clusters =
+        g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    hwaddr ras_next = vms->memmap[VIRT_RAS_UTILITY].base;
+
     assert(possible_cpus->len == max_cpus);
     for (n = 0; n < possible_cpus->len; n++) {
         Object *cpuobj;
@@ -3117,6 +3166,57 @@ static void machvirt_init(MachineState *machine)
         }
 
         cpuobj = object_new(possible_cpus->cpus[n].type);
+        if (vms->a720ae_mode == ARM_DSU_AE_LOCK &&
+            (possible_cpus->cpus[n].props.core_id & 1)) {
+            ARM_CPU(cpuobj)->dcls_redundant = true;
+            object_property_set_bool(cpuobj, "start-powered-off", true,
+                                     &error_abort);
+        }
+        if (ARM_CPU(cpuobj)->has_ras_records) {
+            const CpuInstanceProperties *props = &possible_cpus->cpus[n].props;
+            g_autofree char *key = g_strdup_printf("%" PRId64 "-%" PRId64,
+                                                   props->socket_id,
+                                                   props->cluster_id);
+            DeviceState *dsu = g_hash_table_lookup(ras_clusters, key);
+
+            if (!dsu) {
+                g_autofree char *name = g_strdup_printf("ras-dsu-%s", key);
+
+                dsu = qdev_new(TYPE_ARM_DSU_RAS);
+                qdev_prop_set_uint64(dsu, "affinity",
+                                     possible_cpus->cpus[n].arch_id & ~0xffULL);
+                object_property_add_child(OBJECT(machine), name, OBJECT(dsu));
+                sysbus_realize(SYS_BUS_DEVICE(dsu), &error_fatal);
+                if (vms->ras_utility) {
+                    virt_map_ras_utility(vms, SYS_BUS_DEVICE(dsu), &ras_next,
+                                         "dsu-ras");
+                }
+                g_hash_table_insert(ras_clusters, g_strdup(key), dsu);
+                object_unref(OBJECT(dsu));
+                if (vms->a720ae_mode) {
+                    DeviceState *ae = qdev_new(TYPE_ARM_DSU_AE);
+                    hwaddr address = ras_next;
+                    g_autofree char *ae_name =
+                        g_strdup_printf("ae-dsu-%s", key);
+                    g_autofree char *node =
+                        g_strdup_printf("/dsu-ae@%" PRIx64, address);
+
+                    qdev_prop_set_uint32(ae, "mode", vms->a720ae_mode);
+                    qdev_prop_set_uint32(ae, "first-cpu", n);
+                    qdev_prop_set_uint32(ae, "num-cpus", machine->smp.cores);
+                    object_property_add_child(OBJECT(machine), ae_name,
+                                              OBJECT(ae));
+                    sysbus_realize(SYS_BUS_DEVICE(ae), &error_fatal);
+                    virt_map_ras_utility(vms, SYS_BUS_DEVICE(ae), &ras_next,
+                                         "dsu-ae");
+                    qemu_fdt_setprop_string(machine->fdt, node, "compatible",
+                                           "qemu,arm-dsu-ae");
+                    object_unref(OBJECT(ae));
+                }
+            }
+            object_property_set_link(cpuobj, "ras-dsu", OBJECT(dsu),
+                                     &error_fatal);
+        }
         object_property_set_int(cpuobj, "mp-affinity",
                                 possible_cpus->cpus[n].arch_id, NULL);
 
@@ -3216,6 +3316,15 @@ static void machvirt_init(MachineState *machine)
         }
 
         qdev_realize(DEVICE(cpuobj), NULL, &error_fatal);
+        if (vms->ras_utility && ARM_CPU(cpuobj)->has_ras_records) {
+            DeviceState *view = qdev_new("arm-core-ras-mmio");
+
+            object_property_set_link(OBJECT(view), "cpu", cpuobj, &error_fatal);
+            sysbus_realize(SYS_BUS_DEVICE(view), &error_fatal);
+            virt_map_ras_utility(vms, SYS_BUS_DEVICE(view), &ras_next,
+                                 "core-ras");
+            object_unref(OBJECT(view));
+        }
         object_unref(cpuobj);
     }
 
@@ -3670,6 +3779,38 @@ static bool virt_get_ras(Object *obj, Error **errp)
     VirtMachineState *vms = VIRT_MACHINE(obj);
 
     return vms->ras;
+}
+
+static bool virt_get_ras_utility(Object *obj, Error **errp)
+{
+    return VIRT_MACHINE(obj)->ras_utility;
+}
+
+static const char *const a720ae_mode_names[] = {
+    "off", "split", "hybrid", "lock",
+};
+
+static char *virt_get_a720ae_mode(Object *obj, Error **errp)
+{
+    return g_strdup(a720ae_mode_names[VIRT_MACHINE(obj)->a720ae_mode]);
+}
+
+static void virt_set_a720ae_mode(Object *obj, const char *value, Error **errp)
+{
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(a720ae_mode_names); i++) {
+        if (!strcmp(value, a720ae_mode_names[i])) {
+            VIRT_MACHINE(obj)->a720ae_mode = i;
+            return;
+        }
+    }
+    error_setg(errp, "a720ae-mode must be off, split, hybrid or lock");
+}
+
+static void virt_set_ras_utility(Object *obj, bool value, Error **errp)
+{
+    VIRT_MACHINE(obj)->ras_utility = value;
 }
 
 static void virt_set_ras(Object *obj, bool value, Error **errp)
@@ -4405,6 +4546,14 @@ static void virt_machine_class_init(ObjectClass *oc, const void *data)
 
     object_class_property_add_bool(oc, "ras", virt_get_ras,
                                    virt_set_ras);
+    object_class_property_add_bool(oc, "ras-utility", virt_get_ras_utility,
+                                   virt_set_ras_utility);
+    object_class_property_add_str(oc, "a720ae-mode", virt_get_a720ae_mode,
+                                  virt_set_a720ae_mode);
+    object_class_property_set_description(oc, "a720ae-mode",
+        "Reset-time AE mode: off (default), split, hybrid, lock; no DCLS simulation");
+    object_class_property_set_description(oc, "ras-utility",
+        "Map Secure A720AE RAS register views for firmware/debug (default off)");
     object_class_property_set_description(oc, "ras",
                                           "Set on/off to enable/disable reporting host memory errors "
                                           "to a KVM guest using ACPI and guest external abort exceptions");

@@ -674,7 +674,8 @@ static void arm_cpu_reset_hold(Object *obj, ResetType type)
     arm_set_ah_fp_behaviours(&env->vfp.fp_status[FPST_AH_F16]);
 
 #ifndef CONFIG_USER_ONLY
-    arm_set_cpu_power_state(cpu, cs->start_powered_off ? PSCI_OFF : PSCI_ON);
+    arm_set_cpu_power_state(cpu, cs->start_powered_off || cpu->dcls_redundant ?
+                           PSCI_OFF : PSCI_ON);
 
     if (kvm_enabled()) {
         kvm_arm_reset_vcpu(cpu);
@@ -1582,6 +1583,13 @@ static void arm_cpu_post_init(Object *obj)
                                         "execution state ");
     }
 #ifndef CONFIG_USER_ONLY
+    if (cpu->has_ras_records) {
+        arm_cpu_ras_init(cpu);
+        object_property_add_link(obj, "ras-dsu", TYPE_ARM_DSU_RAS,
+                                 (Object **)&cpu->ras_dsu,
+                                 object_property_allow_set_link,
+                                 OBJ_PROP_LINK_STRONG);
+    }
     if (arm_feature(&cpu->env, ARM_FEATURE_CBAR) ||
         arm_feature(&cpu->env, ARM_FEATURE_CBAR_RO)) {
         qdev_property_add_static(DEVICE(obj), &arm_cpu_reset_cbar_property);
@@ -1777,6 +1785,9 @@ static void arm_cpu_finalizefn(Object *obj)
     }
     if (cpu->wfxt_timer) {
         timer_free(cpu->wfxt_timer);
+    }
+    if (cpu->ras_timer) {
+        timer_free(cpu->ras_timer);
     }
 #endif
 }

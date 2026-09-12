@@ -900,6 +900,9 @@ static void scr_write(CPUARMState *env, const ARMCPRegInfo *ri, uint64_t value)
         }
         if (cpu_isar_feature(aa64_ras, cpu)) {
             valid_mask |= SCR_TERR;
+            if (cpu->has_ras_records) {
+                valid_mask |= SCR_FIEN;
+            }
         }
         if (cpu_isar_feature(aa64_lor, cpu)) {
             valid_mask |= SCR_TLOR;
@@ -3909,6 +3912,9 @@ static void do_hcr_write(CPUARMState *env, uint64_t value, uint64_t valid_mask)
         }
         if (cpu_isar_feature(aa64_ras, cpu)) {
             valid_mask |= HCR_TERR | HCR_TEA;
+            if (cpu->has_ras_records) {
+                valid_mask |= HCR_FIEN;
+            }
         }
         if (cpu_isar_feature(aa64_lor, cpu)) {
             valid_mask |= HCR_TLOR;
@@ -7767,6 +7773,12 @@ void register_cp_regs_for_features(ARMCPU *cpu)
     }
     if (cpu_isar_feature(any_ras, cpu)) {
         define_arm_cp_regs(cpu, minimal_ras_reginfo);
+#ifndef CONFIG_USER_ONLY
+        arm_register_ras_regs(cpu);
+        if (cpu->has_ras_records) {
+            arm_register_a720ae_cp_regs(cpu);
+        }
+#endif
     }
 
     if (cpu_isar_feature(aa64_vh, cpu) ||

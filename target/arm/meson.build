@@ -29,6 +29,12 @@ arm_common_user_system_ss.add(when: 'TARGET_AARCH64', if_true: files(
 ))
 
 arm_common_system_ss.add(files(
+  '../../hw/misc/arm-dsu-ras.c',
+  '../../hw/misc/arm-ras-poison.c',
+  '../../hw/misc/arm-core-ras-mmio.c',
+  '../../hw/misc/arm-dsu-ae.c',
+  'cpregs-a720ae.c',
+  'cpregs-ras.c',
   'arm-qmp-cmds.c',
 ))
 arm_system_ss.add(when: 'CONFIG_KVM', if_true: files('hyp_gdbstub.c', 'kvm.c'))

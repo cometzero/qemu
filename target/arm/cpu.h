@@ -36,6 +36,15 @@
 #include "target/arm/mmuidx.h"
 #include "hw/intc/arm_gicv5_types.h"
 #include "target/arm/vector-type.h"
+#include "hw/misc/arm-dsu-ras.h"
+
+void arm_register_ras_regs(ARMCPU *cpu);
+void arm_cpu_ras_init(ARMCPU *cpu);
+void arm_cpu_ras_update_irq(ARMCPU *cpu);
+uint64_t arm_cpu_ras_read(ARMCPU *cpu, enum ARMRASErrorRegister reg);
+void arm_cpu_ras_write(ARMCPU *cpu, enum ARMRASErrorRegister reg,
+                       uint64_t value);
+void arm_register_a720ae_cp_regs(ARMCPU *cpu);
 
 #define EXCP_UDEF            1   /* undefined instruction */
 #define EXCP_SWI             2   /* software interrupt */
@@ -773,6 +782,13 @@ typedef struct CPUArchState {
      */
     bool event_register;
 
+    ARMRASErrorRecord ras_core;
+    uint64_t ras_errselr;
+
+    uint64_t cll[4];
+    uint64_t cll_ctlr;
+    uint64_t cll_actlr[2];
+
     /* Fields up to this point are cleared by a CPU reset */
     struct {} end_reset_fields;
 
@@ -951,6 +967,14 @@ struct ArchCPU {
     CPUState parent_obj;
 
     CPUARMState env;
+
+    bool has_ras_records;
+    /* Board-selected DCLS redundant core, permanently powered off. */
+    bool dcls_redundant;
+    ARMDSURASState *ras_dsu;
+    QEMUTimer *ras_timer;
+    qemu_irq ras_fhi;
+    qemu_irq ras_eri;
 
     /* Coprocessor information */
     GHashTable *cp_regs;

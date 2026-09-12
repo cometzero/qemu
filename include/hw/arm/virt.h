@@ -80,6 +80,7 @@ enum {
     VIRT_GICV5_ITS_TR_REALM,
     VIRT_SMMU,
     VIRT_NPU,
+    VIRT_RAS_UTILITY,
     VIRT_UART0,
     VIRT_MMIO,
     VIRT_RTC,
@@ -176,6 +177,8 @@ struct VirtMachineState {
     bool tcg_its;
     bool virt;
     bool ras;
+    bool ras_utility;
+    unsigned int a720ae_mode;
     bool mte;
     bool dtb_randomness;
     bool npu_v01;

@@ -123,6 +123,25 @@ tests += {'pmuv3p7.c': {
   'qemu_args': ['-M', el3_machine, '-cpu', 'cortex-a710', el3_args],
 }}
 
+foreach src: ['a720ae-ras.c', 'a720ae-cll.c', 'a720ae-ras-inject.c']
+  tests += {src: {
+    'cflags': cflags,
+    'qemu_args': ['-M', el3_machine, '-cpu', 'cortex-a720ae', el3_args],
+  }}
+endforeach
+tests += {'a720ae-ras.c': {
+  'exe_name': 'ras-compat',
+  'cflags': [cflags, '-DRAS_COMPAT'],
+  'qemu_args': ['-M', el3_machine, '-cpu', 'cortex-a710', el3_args],
+}}
+
+# Build host-driven guests, but do not run them without their QOM/GDB setup.
+host_driven_wrapper = ['sh', '-c',
+                      'echo "Requires the host-driven test runner"; exit 77', '--']
+foreach src: ['a720ae-poison.c', 'a720ae-mode.c', 'a720ae-ras-mmio.c']
+  tests += {src: {'cflags': cflags, 'wrapper': host_driven_wrapper}}
+endforeach
+
 if 'qemu-system-aarch64' in emulators
   tcg_tests += {
     'aarch64-softmmu': {

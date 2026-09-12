@@ -120,6 +120,9 @@ int arm_set_cpu_on(uint64_t cpuid, uint64_t entry, uint64_t context_id,
     }
 
     target_cpu = ARM_CPU(target_cpu_state);
+    if (target_cpu->dcls_redundant) {
+        return QEMU_ARM_POWERCTL_IS_OFF;
+    }
     if (target_cpu->power_state == PSCI_ON) {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "[ARM]%s: CPU %" PRId64 " is already on\n",
@@ -213,6 +216,9 @@ int arm_set_cpu_on_and_reset(uint64_t cpuid)
     }
 
     target_cpu = ARM_CPU(target_cpu_state);
+    if (target_cpu->dcls_redundant) {
+        return QEMU_ARM_POWERCTL_IS_OFF;
+    }
     if (target_cpu->power_state == PSCI_ON) {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "[ARM]%s: CPU %" PRId64 " is already on\n",
