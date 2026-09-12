@@ -33,6 +33,7 @@ arm_common_system_ss.add(files(
   '../../hw/misc/arm-ras-poison.c',
   '../../hw/misc/arm-core-ras-mmio.c',
   '../../hw/misc/arm-dsu-ae.c',
+  '../../hw/misc/arm-dsu120ae-pmu.c',
   'cpregs-a720ae.c',
   'cpregs-ras.c',
   'arm-qmp-cmds.c',
