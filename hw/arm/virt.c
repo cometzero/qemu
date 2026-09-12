@@ -38,6 +38,7 @@
 #include "hw/arm/boot.h"
 #include "hw/arm/virt.h"
 #include "hw/misc/arm-dsu-ae.h"
+#include "hw/misc/arm-dsu120ae.h"
 #include "hw/block/flash.h"
 #include "hw/display/ramfb.h"
 #include "net/net.h"
@@ -162,6 +163,8 @@ static void arm_virt_compat_default_set(MachineClass *mc)
 #define SMMU_IO_LEN 0x20000
 
 #define VIRT_NPU_NUM_IRQS  2
+/* Follow the platform-bus SPI range (112..175). One PMU IRQ per DSU. */
+#define VIRT_DSU_PMU_IRQ_BASE 176
 
 /* Addresses and sizes of our components.
  * 0..128MB is space for a flash device so we can run bootrom code such as UEFI.
@@ -2948,6 +2951,7 @@ static void virt_post_cpus_gic_realized(VirtMachineState *vms,
 }
 
 static void virt_map_ras_utility(VirtMachineState *vms, SysBusDevice *dev,
+                                 unsigned region,
                                  hwaddr *next, const char *name)
 {
     MachineState *ms = MACHINE(vms);
@@ -2959,7 +2963,7 @@ static void virt_map_ras_utility(VirtMachineState *vms, SysBusDevice *dev,
         error_report("RAS utility address space exhausted");
         exit(1);
     }
-    sysbus_mmio_map(dev, 0, *next);
+    sysbus_mmio_map(dev, region, *next);
     qemu_fdt_add_subnode(ms->fdt, node);
     qemu_fdt_setprop_string(ms->fdt, node, "compatible",
                             "qemu,arm-ras-registers");
@@ -2986,6 +2990,17 @@ static void machvirt_init(MachineState *machine)
     unsigned int max_cpus = machine->smp.max_cpus;
 
     possible_cpus = mc->possible_cpu_arch_ids(machine);
+
+    if (vms->dsu120ae &&
+        (strcmp(machine->cpu_type, ARM_CPU_TYPE_NAME("cortex-a720ae")) ||
+         !tcg_enabled() || machine->smp.threads != 1 ||
+         machine->smp.cores > 14 || smp_cpus != max_cpus ||
+         smp_cpus / machine->smp.cores > NUM_IRQS - VIRT_DSU_PMU_IRQ_BASE)) {
+        error_report("dsu-120ae requires Cortex-A720AE TCG, 1..14 cores per "
+                     "cluster, one thread per core, at most 80 clusters "
+                     "and no CPU hotplug");
+        exit(1);
+    }
 
     if (vms->a720ae_mode) {
         if (strcmp(machine->cpu_type, ARM_CPU_TYPE_NAME("cortex-a720ae")) ||
@@ -3182,14 +3197,43 @@ static void machvirt_init(MachineState *machine)
             if (!dsu) {
                 g_autofree char *name = g_strdup_printf("ras-dsu-%s", key);
 
-                dsu = qdev_new(TYPE_ARM_DSU_RAS);
+                dsu = qdev_new(vms->dsu120ae ? TYPE_ARM_DSU120AE :
+                                             TYPE_ARM_DSU_RAS);
+                if (vms->dsu120ae) {
+                    qdev_prop_set_uint32(dsu, "num-cores", machine->smp.cores);
+                }
                 qdev_prop_set_uint64(dsu, "affinity",
-                                     possible_cpus->cpus[n].arch_id & ~0xffULL);
+                    vms->dsu120ae ? possible_cpus->cpus[n].arch_id :
+                                   possible_cpus->cpus[n].arch_id & ~0xffULL);
                 object_property_add_child(OBJECT(machine), name, OBJECT(dsu));
                 sysbus_realize(SYS_BUS_DEVICE(dsu), &error_fatal);
                 if (vms->ras_utility) {
-                    virt_map_ras_utility(vms, SYS_BUS_DEVICE(dsu), &ras_next,
+                    virt_map_ras_utility(vms, SYS_BUS_DEVICE(dsu), 0, &ras_next,
                                          "dsu-ras");
+                    if (vms->dsu120ae) {
+                        ARMDSU120AEState *s = ARM_DSU120AE(dsu);
+                        g_autofree char *control_node =
+                            g_strdup_printf("/dsu-control@%" PRIx64, ras_next);
+                        g_autofree char *pmu_node = NULL;
+
+                        virt_map_ras_utility(vms, SYS_BUS_DEVICE(dsu), 1,
+                                             &ras_next, "dsu-control");
+                        qemu_fdt_setprop_string(machine->fdt, control_node,
+                            "compatible", "qemu,arm-dsu-120ae-control");
+                        pmu_node = g_strdup_printf("/dsu-pmu@%" PRIx64,
+                                                    ras_next);
+                        virt_map_ras_utility(vms, SYS_BUS_DEVICE(s->pmu), 0,
+                                             &ras_next, "dsu-pmu");
+                        qemu_fdt_setprop_string(machine->fdt, pmu_node,
+                            "compatible", "qemu,arm-dsu-120ae-pmu");
+                        qemu_fdt_setprop_string(machine->fdt, pmu_node,
+                                               "status", "okay");
+                        qemu_fdt_setprop_cells(machine->fdt, pmu_node,
+                            "interrupts", GIC_FDT_IRQ_TYPE_SPI,
+                            VIRT_DSU_PMU_IRQ_BASE +
+                            g_hash_table_size(ras_clusters),
+                            GIC_FDT_IRQ_FLAGS_LEVEL_HI);
+                    }
                 }
                 g_hash_table_insert(ras_clusters, g_strdup(key), dsu);
                 object_unref(OBJECT(dsu));
@@ -3207,7 +3251,7 @@ static void machvirt_init(MachineState *machine)
                     object_property_add_child(OBJECT(machine), ae_name,
                                               OBJECT(ae));
                     sysbus_realize(SYS_BUS_DEVICE(ae), &error_fatal);
-                    virt_map_ras_utility(vms, SYS_BUS_DEVICE(ae), &ras_next,
+                    virt_map_ras_utility(vms, SYS_BUS_DEVICE(ae), 0, &ras_next,
                                          "dsu-ae");
                     qemu_fdt_setprop_string(machine->fdt, node, "compatible",
                                            "qemu,arm-dsu-ae");
@@ -3321,7 +3365,7 @@ static void machvirt_init(MachineState *machine)
 
             object_property_set_link(OBJECT(view), "cpu", cpuobj, &error_fatal);
             sysbus_realize(SYS_BUS_DEVICE(view), &error_fatal);
-            virt_map_ras_utility(vms, SYS_BUS_DEVICE(view), &ras_next,
+            virt_map_ras_utility(vms, SYS_BUS_DEVICE(view), 0, &ras_next,
                                  "core-ras");
             object_unref(OBJECT(view));
         }
@@ -3343,6 +3387,19 @@ static void machvirt_init(MachineState *machine)
     virt_flash_fdt(vms, sysmem, secure_sysmem ?: sysmem);
 
     create_gic(vms, sysmem);
+    if (vms->dsu120ae) {
+        unsigned irq = VIRT_DSU_PMU_IRQ_BASE;
+
+        for (n = 0; n < smp_cpus; n++) {
+            if (possible_cpus->cpus[n].props.core_id == 0) {
+                ARMCPU *cpu = ARM_CPU(qemu_get_cpu(n));
+                ARMDSU120AEState *s = ARM_DSU120AE(cpu->ras_dsu);
+
+                sysbus_connect_irq(SYS_BUS_DEVICE(s->pmu), 0,
+                                   qdev_get_gpio_in(vms->gic, irq++));
+            }
+        }
+    }
     create_msi_controller(vms);
 
     virt_post_cpus_gic_realized(vms, sysmem);
@@ -3784,6 +3841,16 @@ static bool virt_get_ras(Object *obj, Error **errp)
 static bool virt_get_ras_utility(Object *obj, Error **errp)
 {
     return VIRT_MACHINE(obj)->ras_utility;
+}
+
+static bool virt_get_dsu120ae(Object *obj, Error **errp)
+{
+    return VIRT_MACHINE(obj)->dsu120ae;
+}
+
+static void virt_set_dsu120ae(Object *obj, bool value, Error **errp)
+{
+    VIRT_MACHINE(obj)->dsu120ae = value;
 }
 
 static const char *const a720ae_mode_names[] = {
@@ -4548,6 +4615,10 @@ static void virt_machine_class_init(ObjectClass *oc, const void *data)
                                    virt_set_ras);
     object_class_property_add_bool(oc, "ras-utility", virt_get_ras_utility,
                                    virt_set_ras_utility);
+    object_class_property_add_bool(oc, "dsu-120ae", virt_get_dsu120ae,
+                                   virt_set_dsu120ae);
+    object_class_property_set_description(oc, "dsu-120ae",
+        "Use the DSU-120AE r0p1 functional cluster model (default off)");
     object_class_property_add_str(oc, "a720ae-mode", virt_get_a720ae_mode,
                                   virt_set_a720ae_mode);
     object_class_property_set_description(oc, "a720ae-mode",

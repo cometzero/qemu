@@ -41,8 +41,14 @@ static void cll_write(CPUARMState *env, const ARMCPRegInfo *ri, uint64_t value)
 static void cll_actlr_write(CPUARMState *env, const ARMCPRegInfo *ri,
                             uint64_t value)
 {
-    /* Only CLLEN has a modeled implementation-defined function. */
-    env->cll_actlr[ri->opc1 == 6] = value & (1U << 6);
+    ARMCPU *cpu = env_archcpu(env);
+    uint64_t mask = 1U << 6; /* CLLEN */
+
+    if (cpu->ras_dsu && cpu->ras_dsu->dsu120ae) {
+        /* ACTLREN, ECTLREN, PWREN, QOSEN and CLUSTERPMUEN. */
+        mask |= 0x1883;
+    }
+    env->cll_actlr[ri->opc1 == 6] = value & mask;
 }
 
 void arm_register_a720ae_cp_regs(ARMCPU *cpu)

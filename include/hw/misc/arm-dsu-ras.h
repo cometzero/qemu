@@ -27,6 +27,8 @@ struct ARMDSURASState {
     qemu_irq eri;
     qemu_irq crit;
     uint64_t affinity;
+    /* Immutable profile selected by the DSU-120AE subtype. */
+    bool dsu120ae;
     MemoryRegion poison_overlay;
     MemoryRegion *poison_ram;
     AddressSpace poison_ram_as;
@@ -43,6 +45,7 @@ enum ARMRASErrorRegister {
 };
 
 extern const VMStateDescription vmstate_arm_ras_record;
+extern const VMStateDescription vmstate_arm_dsu_ras;
 /* Callers serialize access with the BQL, including the system-register view. */
 uint64_t arm_ras_record_read(ARMRASErrorRecord *r, bool dsu,
                              enum ARMRASErrorRegister reg);

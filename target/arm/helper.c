@@ -7777,6 +7777,7 @@ void register_cp_regs_for_features(ARMCPU *cpu)
         arm_register_ras_regs(cpu);
         if (cpu->has_ras_records) {
             arm_register_a720ae_cp_regs(cpu);
+            arm_register_dsu120ae_cp_regs(cpu);
         }
 #endif
     }

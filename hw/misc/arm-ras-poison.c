@@ -140,9 +140,14 @@ static void inject_poison(Object *obj, Visitor *v, const char *name,
         return;
     }
     s->poison_rewritten = 0;
-    s->record.addr = pa;
-    /* Functional deferred RAM error: AV, V, DE and SERR=2. */
-    s->record.status = BIT_ULL(31) | BIT(30) | BIT(23) | 2;
+    if (!s->dsu120ae) {
+        s->record.addr = pa;
+        /* Legacy functional deferred RAM error: AV, V, DE and SERR=2. */
+        s->record.status = BIT_ULL(31) | BIT(30) | BIT(23) | 2;
+    } else if (s->record.ctlr & 1) {
+        /* DSU-120AE has no address syndrome; the host PA stays private. */
+        s->record.status = BIT(30) | BIT(23) | 2;
+    }
     arm_dsu_ras_update_irq(s);
 }
 

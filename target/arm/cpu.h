@@ -45,6 +45,7 @@ uint64_t arm_cpu_ras_read(ARMCPU *cpu, enum ARMRASErrorRegister reg);
 void arm_cpu_ras_write(ARMCPU *cpu, enum ARMRASErrorRegister reg,
                        uint64_t value);
 void arm_register_a720ae_cp_regs(ARMCPU *cpu);
+void arm_register_dsu120ae_cp_regs(ARMCPU *cpu);
 
 #define EXCP_UDEF            1   /* undefined instruction */
 #define EXCP_SWI             2   /* software interrupt */

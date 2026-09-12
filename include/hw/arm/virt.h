@@ -178,6 +178,7 @@ struct VirtMachineState {
     bool virt;
     bool ras;
     bool ras_utility;
+    bool dsu120ae;
     unsigned int a720ae_mode;
     bool mte;
     bool dtb_randomness;

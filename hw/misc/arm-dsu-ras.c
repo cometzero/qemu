@@ -155,7 +155,8 @@ void arm_ras_record_write(ARMRASErrorRecord *r, bool dsu,
 void arm_dsu_ras_update_irq(ARMDSURASState *s)
 {
     ARMRASErrorRecord *r = &s->record;
-    bool valid = r->status & BIT(30);
+    bool valid = (r->status & BIT(30)) &&
+                 (!s->dsu120ae || (r->ctlr & 1));
     bool critical = (r->status & BIT(19)) && (r->ctlr & BIT(13));
 
     /* Follow the CFI/FI field definitions in TRM Table B-70. */
@@ -192,17 +193,18 @@ static void arm_dsu_ras_expired(void *opaque)
     unsigned old = !valid ? 0 : (r->status & BIT(29)) ? 3 :
                    (r->status & BIT(23)) ? 2 : 1;
     unsigned priority = uc ? 3 : de ? 2 : ce ? 1 : 0;
-    uint64_t syndrome = ci ? 0x207 : 2;
+    uint64_t syndrome = s->dsu120ae ? r->status & 0xffff : ci ? 0x207 : 2;
 
     if ((r->ctlr & 1) && priority) {
         if (!valid) {
-            r->status = 0;
+            /* DSU-120AE PFGF.SYN preserves the software-seeded syndrome. */
+            r->status = s->dsu120ae ? syndrome : 0;
         }
         if (ce) {
             bool repeat = !valid ||
                 ((r->status & BIT(26)) &&
                  (r->status & 0xffff) == syndrome &&
-                 !(r->misc[0] & 0xf0ffffc0ULL));
+                 (s->dsu120ae || !(r->misc[0] & 0xf0ffffc0ULL)));
             unsigned shift = repeat ? 32 : 40;
             unsigned count = (extract64(r->misc[0], shift, 7) + 1) & 127;
 
@@ -218,7 +220,9 @@ static void arm_dsu_ras_expired(void *opaque)
             r->status |= syndrome;
             if (r->pfgctl & BIT(12)) {
                 r->status |= BIT(26);
-                r->misc[0] = (r->misc[0] & 0xffff00000000ULL) | 4;
+                if (!s->dsu120ae) {
+                    r->misc[0] = (r->misc[0] & 0xffff00000000ULL) | 4;
+                }
             }
         }
         r->status |= BIT(30) | (uc ? BIT(29) : 0) | (de ? BIT(23) : 0);
@@ -240,13 +244,21 @@ static void arm_dsu_ras_expired(void *opaque)
 
 uint64_t arm_dsu_ras_read(ARMDSURASState *s, enum ARMRASErrorRegister reg)
 {
+    if (s->dsu120ae && reg == ARM_RAS_ADDR) {
+        return 0;
+    }
     return arm_ras_record_read(&s->record, true, reg);
 }
 
 void arm_dsu_ras_write(ARMDSURASState *s, enum ARMRASErrorRegister reg,
                        uint64_t value)
 {
-    arm_ras_record_write(&s->record, true, reg, value);
+    if (s->dsu120ae && reg == ARM_RAS_CTLR) {
+        /* DSU-120AE ERR0CTLR: ED is RW and bits [63:14] are RES0. */
+        s->record.ctlr = value & 0x210d;
+    } else if (!(s->dsu120ae && reg == ARM_RAS_ADDR)) {
+        arm_ras_record_write(&s->record, true, reg, value);
+    }
     if (reg == ARM_RAS_PFGCTL) {
         arm_dsu_ras_schedule(s);
     }
@@ -401,7 +413,7 @@ static int arm_dsu_ras_post_load(void *opaque, int version_id)
     return 0;
 }
 
-static const VMStateDescription vmstate_arm_dsu_ras = {
+const VMStateDescription vmstate_arm_dsu_ras = {
     .name = "arm-dsu-ras",
     .version_id = 1,
     .minimum_version_id = 1,

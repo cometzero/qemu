@@ -138,7 +138,8 @@ tests += {'a720ae-ras.c': {
 # Build host-driven guests, but do not run them without their QOM/GDB setup.
 host_driven_wrapper = ['sh', '-c',
                       'echo "Requires the host-driven test runner"; exit 77', '--']
-foreach src: ['a720ae-poison.c', 'a720ae-mode.c', 'a720ae-ras-mmio.c']
+foreach src: ['a720ae-poison.c', 'a720ae-mode.c', 'a720ae-ras-mmio.c',
+              'dsu120ae.c']
   tests += {src: {'cflags': cflags, 'wrapper': host_driven_wrapper}}
 endforeach
 
