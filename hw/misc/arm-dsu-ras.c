@@ -383,9 +383,9 @@ static const MemoryRegionOps arm_dsu_ras_ops = {
     .impl = { .min_access_size = 4, .max_access_size = 8 },
 };
 
-static void arm_dsu_ras_reset(DeviceState *dev)
+static void arm_dsu_ras_reset_hold(Object *obj, ResetType type)
 {
-    ARMDSURASState *s = ARM_DSU_RAS(dev);
+    ARMDSURASState *s = ARM_DSU_RAS(obj);
 
     arm_ras_poison_reset(s);
     memset(&s->record, 0, sizeof(s->record));
@@ -445,11 +445,12 @@ static void arm_dsu_ras_finalize(Object *obj)
 static void arm_dsu_ras_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
+    ResettableClass *rc = RESETTABLE_CLASS(klass);
 
     dc->user_creatable = false;
     dc->vmsd = &vmstate_arm_dsu_ras;
     device_class_set_props(dc, arm_dsu_ras_properties);
-    device_class_set_legacy_reset(dc, arm_dsu_ras_reset);
+    rc->phases.hold = arm_dsu_ras_reset_hold;
 }
 
 static const TypeInfo arm_dsu_ras_type = {
