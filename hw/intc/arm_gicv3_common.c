@@ -87,6 +87,11 @@ static int gicv3_post_load(void *opaque, int version_id)
     GICv3State *s = (GICv3State *)opaque;
     ARMGICv3CommonClass *c = ARM_GICV3_COMMON_GET_CLASS(s);
 
+    if (s->gic720ae != s->gic720ae_migrated) {
+        error_report("GIC implementation differs between migration endpoints");
+        return -EINVAL;
+    }
+
     gicv3_gicd_no_migration_shift_bug_post_load(s);
 
     if (c->post_load) {
@@ -224,6 +229,25 @@ static const VMStateDescription vmstate_gicv3_cpu_nmi = {
     }
 };
 
+static bool gic720ae_cpu_needed(void *opaque)
+{
+    GICv3CPUState *cs = opaque;
+
+    return cs->gic->gic720ae;
+}
+
+static const VMStateDescription vmstate_gic720ae_cpu = {
+    .name = "arm_gicv3_cpu/gic720ae",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = gic720ae_cpu_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(gicr_pwrr, GICv3CPUState),
+        VMSTATE_UINT32(gicr_fctlr, GICv3CPUState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_gicv3_cpu = {
     .name = "arm_gicv3_cpu",
     .version_id = 1,
@@ -259,6 +283,7 @@ static const VMStateDescription vmstate_gicv3_cpu = {
         &vmstate_gicv3_gicv4,
         &vmstate_gicv41,
         &vmstate_gicv3_cpu_nmi,
+        &vmstate_gic720ae_cpu,
         NULL
     }
 };
@@ -266,6 +291,8 @@ static const VMStateDescription vmstate_gicv3_cpu = {
 static int gicv3_pre_load(void *opaque)
 {
     GICv3State *cs = opaque;
+
+    cs->gic720ae_migrated = false;
 
    /*
     * The gicd_no_migration_shift_bug flag is used for migration compatibility
@@ -319,6 +346,32 @@ const VMStateDescription vmstate_gicv3_gicd_nmi = {
     }
 };
 
+static bool gic720ae_needed(void *opaque)
+{
+    return ((GICv3State *)opaque)->gic720ae;
+}
+
+static int gic720ae_post_load(void *opaque, int version_id)
+{
+    GICv3State *s = opaque;
+
+    s->gic720ae_migrated = true;
+    return s->gic720ae ? 0 : -EINVAL;
+}
+
+static const VMStateDescription vmstate_gic720ae = {
+    .name = "arm_gicv3/gic720ae",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = gic720ae_needed,
+    .post_load = gic720ae_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(gicd_sac, GICv3State),
+        VMSTATE_UINT32_ARRAY(mspi_level, GICv3State, GICV3_BMP_SIZE),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_gicv3 = {
     .name = "arm_gicv3",
     .version_id = 1,
@@ -348,6 +401,7 @@ static const VMStateDescription vmstate_gicv3 = {
     .subsections = (const VMStateDescription * const []) {
         &vmstate_gicv3_gicd_no_migration_shift_bug,
         &vmstate_gicv3_gicd_nmi,
+        &vmstate_gic720ae,
         &vmstate_gicv3_hvf,
         NULL
     }
@@ -415,6 +469,15 @@ static void arm_gicv3_common_realize(DeviceState *dev, Error **errp)
 {
     GICv3State *s = ARM_GICV3_COMMON(dev);
     int i, rdist_capacity, cpuidx;
+
+    if (s->gic720ae &&
+        ((s->revision != 3 && !gicv3_has_v4_1(s)) ||
+         s->num_irq > 992 || s->num_cpu > 64 || s->force_8bit_prio ||
+         kvm_enabled() || hvf_enabled() || whpx_enabled())) {
+        error_setg(errp, "GIC-720AE requires software GICv3 or GICv4.1, "
+                   "at most 960 SPIs and 64 CPUs, and native priority bits");
+        return;
+    }
 
     /*
      * This GIC device supports only revisions 3 and 4. The GICv1/v2
@@ -512,6 +575,10 @@ static void arm_gicv3_common_realize(DeviceState *dev, Error **errp)
          */
         cpu_affid = ((cpu_affid & 0xFF00000000ULL) >> 8) |
                      (cpu_affid & 0xFFFFFF);
+        if (s->gic720ae && (cpu_affid >> 24)) {
+            error_setg(errp, "GIC-720AE single-chip profile requires Aff3=0");
+            return;
+        }
         s->cpu[i].gicr_typer = (cpu_affid << 32) |
             (1 << 24) |
             (i << 8);
@@ -528,6 +595,15 @@ static void arm_gicv3_common_realize(DeviceState *dev, Error **errp)
             /* Pending-table parsing is synchronous, so Dirty reads zero. */
             s->cpu[i].gicr_typer |= (1U << 26) | (1U << 7) | (1U << 2) |
                                   GICR_TYPER_DIRECTLPI;
+        }
+        if (s->gic720ae) {
+            s->cpu[i].gicr_typer &= ~(uint64_t)(GICR_TYPER_COMMONLPIAFF |
+                                               GICR_TYPER_DIRECTLPI);
+            s->cpu[i].gicr_typer |= GICR_TYPER_DPGS;
+            if (s->lpi_enable) {
+                /* MPAM fields have zero width in this configuration. */
+                s->cpu[i].gicr_typer |= 1U << 6;
+            }
         }
     }
 
@@ -561,6 +637,8 @@ static void arm_gicv3_common_reset_hold(Object *obj, ResetType type)
         cs->gicr_statusr[GICV3_S] = 0;
         cs->gicr_statusr[GICV3_NS] = 0;
         cs->gicr_waker = GICR_WAKER_ProcessorSleep | GICR_WAKER_ChildrenAsleep;
+        cs->gicr_pwrr = s->gic720ae && !s->irq_reset_nonsecure ? 0xd : 0;
+        cs->gicr_fctlr = 0;
         cs->gicr_propbaser = 0;
         cs->gicr_pendbaser = 0;
         cs->gicr_vpropbaser = 0;
@@ -576,6 +654,10 @@ static void arm_gicv3_common_reset_hold(Object *obj, ResetType type)
          */
         if (s->irq_reset_nonsecure) {
             cs->gicr_igroupr0 = 0xffffffff;
+            if (s->gic720ae) {
+                /* Linux cannot clear this product's Secure-only WAKER. */
+                cs->gicr_waker = 0;
+            }
         } else {
             cs->gicr_igroupr0 = 0;
         }
@@ -616,6 +698,8 @@ static void arm_gicv3_common_reset_hold(Object *obj, ResetType type)
     memset(s->pending, 0, sizeof(s->pending));
     memset(s->active, 0, sizeof(s->active));
     memset(s->level, 0, sizeof(s->level));
+    memset(s->mspi_level, 0, sizeof(s->mspi_level));
+    s->gicd_sac = 0;
     memset(s->edge_trigger, 0, sizeof(s->edge_trigger));
     memset(s->gicd_ipriority, 0, sizeof(s->gicd_ipriority));
     memset(s->gicd_irouter, 0, sizeof(s->gicd_irouter));

@@ -23,9 +23,12 @@
 /* GICv4.1 additions to the virtual ITS command set. */
 #define GITS_CMD_VSGI 0x23
 #define GITS_CMD_INVDB 0x2e
+#define GITS_MPIDR 0x18
 FIELD(GITS_TYPER, VSGI, 39, 1)
 FIELD(GITS_TYPER, VMAPP, 40, 1)
 FIELD(GITS_TYPER, NID, 43, 1)
+FIELD(GITS_TYPER, SVPET, 41, 2)
+FIELD(GITS_TYPER, INV, 46, 1)
 FIELD(VSGI_0, ENABLE, 8, 1)
 FIELD(VSGI_0, CLEAR, 9, 1)
 FIELD(VSGI_0, GROUP, 10, 1)
@@ -72,6 +75,19 @@ typedef struct ITEntry {
     uint32_t icid;
     uint32_t vpeid;
 } ITEntry;
+
+/* GIC-720AE's compact table formats are implementation defined. */
+FIELD(ITE_720AE, INTID, 0, 16)
+FIELD(ITE_720AE, ID, 16, 14)
+FIELD(ITE_720AE, VIRTUAL, 30, 1)
+FIELD(ITE_720AE, VALID, 31, 1)
+FIELD(CTE_720AE, RDBASE, 0, 15)
+FIELD(CTE_720AE, VALID, 15, 1)
+
+static unsigned its_itt_entry_size(GICv3ITSState *s)
+{
+    return s->gicv3->gic720ae ? 4 : ITS_ITT_ENTRY_SIZE;
+}
 
 typedef struct VTEntry {
     bool valid;
@@ -167,7 +183,8 @@ static uint64_t table_entry_addr(GICv3ITSState *s, TableDesc *td,
     }
 
     /* Two level table */
-    l2idx = idx / (td->page_sz / L1TABLE_ENTRY_SIZE);
+    num_l2_entries = td->page_sz / td->entry_sz;
+    l2idx = idx / num_l2_entries;
 
     l2 = address_space_ldq_le(as,
                               td->base_addr + (l2idx * L1TABLE_ENTRY_SIZE),
@@ -179,7 +196,6 @@ static uint64_t table_entry_addr(GICv3ITSState *s, TableDesc *td,
         return -1;
     }
 
-    num_l2_entries = td->page_sz / td->entry_sz;
     return (l2 & ((1ULL << 51) - 1)) + (idx % num_l2_entries) * td->entry_sz;
 }
 
@@ -202,6 +218,13 @@ static MemTxResult get_cte(GICv3ITSState *s, uint16_t icid, CTEntry *cte)
         goto out;
     }
 
+    if (s->gicv3->gic720ae) {
+        cteval = address_space_lduw_le(as, entry_addr,
+                                     MEMTXATTRS_UNSPECIFIED, &res);
+        cte->valid = FIELD_EX32(cteval, CTE_720AE, VALID);
+        cte->rdbase = FIELD_EX32(cteval, CTE_720AE, RDBASE);
+        goto out;
+    }
     cteval = address_space_ldq_le(as, entry_addr, MEMTXATTRS_UNSPECIFIED, &res);
     if (res != MEMTX_OK) {
         goto out;
@@ -227,13 +250,29 @@ static bool update_ite(GICv3ITSState *s, uint32_t eventid, const DTEntry *dte,
 {
     AddressSpace *as = &s->gicv3->dma_as;
     MemTxResult res = MEMTX_OK;
-    hwaddr iteaddr = dte->ittaddr + eventid * ITS_ITT_ENTRY_SIZE;
+    hwaddr iteaddr = dte->ittaddr + (hwaddr)eventid * its_itt_entry_size(s);
     uint64_t itel = 0;
     uint32_t iteh = 0;
 
     trace_gicv3_its_ite_write(dte->ittaddr, eventid, ite->valid,
                               ite->inttype, ite->intid, ite->icid,
                               ite->vpeid, ite->doorbell);
+
+    if (s->gicv3->gic720ae) {
+        uint32_t value = 0;
+        bool virt = ite->inttype == ITE_INTTYPE_VIRTUAL;
+
+        if (ite->valid) {
+            value = FIELD_DP32(value, ITE_720AE, VALID, 1);
+            value = FIELD_DP32(value, ITE_720AE, VIRTUAL, virt);
+            value = FIELD_DP32(value, ITE_720AE, INTID, ite->intid);
+            value = FIELD_DP32(value, ITE_720AE, ID,
+                               virt ? ite->vpeid : ite->icid);
+        }
+        address_space_stl_le(as, iteaddr, value, MEMTXATTRS_UNSPECIFIED,
+                             &res);
+        return res == MEMTX_OK;
+    }
 
     if (ite->valid) {
         itel = FIELD_DP64(itel, ITE_L, VALID, 1);
@@ -265,7 +304,29 @@ static MemTxResult get_ite(GICv3ITSState *s, uint32_t eventid,
     MemTxResult res = MEMTX_OK;
     uint64_t itel;
     uint32_t iteh;
-    hwaddr iteaddr = dte->ittaddr + eventid * ITS_ITT_ENTRY_SIZE;
+    hwaddr iteaddr = dte->ittaddr + (hwaddr)eventid * its_itt_entry_size(s);
+
+    if (s->gicv3->gic720ae) {
+        uint32_t value = address_space_ldl_le(as, iteaddr,
+                                              MEMTXATTRS_UNSPECIFIED, &res);
+        bool virt = FIELD_EX32(value, ITE_720AE, VIRTUAL);
+        uint32_t id = FIELD_EX32(value, ITE_720AE, ID);
+
+        if (res != MEMTX_OK) {
+            trace_gicv3_its_ite_read_fault(dte->ittaddr, eventid);
+            return res;
+        }
+        ite->valid = FIELD_EX32(value, ITE_720AE, VALID);
+        ite->inttype = virt ? ITE_INTTYPE_VIRTUAL : ITE_INTTYPE_PHYSICAL;
+        ite->intid = FIELD_EX32(value, ITE_720AE, INTID);
+        ite->icid = virt ? 0 : id;
+        ite->vpeid = virt ? id : 0;
+        ite->doorbell = INTID_SPURIOUS;
+        trace_gicv3_its_ite_read(dte->ittaddr, eventid, ite->valid,
+                               ite->inttype, ite->intid, ite->icid,
+                               ite->vpeid, ite->doorbell);
+        return MEMTX_OK;
+    }
 
     itel = address_space_ldq_le(as, iteaddr, MEMTXATTRS_UNSPECIFIED, &res);
     if (res != MEMTX_OK) {
@@ -336,9 +397,23 @@ static MemTxResult get_vte(GICv3ITSState *s, uint32_t vpeid, VTEntry *vte)
 {
     MemTxResult res = MEMTX_OK;
     AddressSpace *as = &s->gicv3->dma_as;
-    uint64_t entry_addr = table_entry_addr(s, &s->vpet, vpeid, &res);
+    uint64_t entry_addr;
     uint64_t vteval;
 
+    if (s->gicv3->gic720ae && gicv3_has_v4_1(s->gicv3)) {
+        GICv41VPE v;
+
+        if (vpeid >= BIT(14) ||
+            !gicv4_1_vpe_read(&s->gicv3->cpu[0], vpeid, &v)) {
+            return MEMTX_ERROR;
+        }
+        vte->valid = v.valid;
+        vte->vptsize = v.vptsize;
+        vte->vptaddr = v.vptaddr >> 16;
+        vte->rdbase = v.rdbase;
+        return MEMTX_OK;
+    }
+    entry_addr = table_entry_addr(s, &s->vpet, vpeid, &res);
     if (entry_addr == -1) {
         /* No L2 table entry, i.e. no valid VTE, or a memory error */
         vte->valid = false;
@@ -785,7 +860,19 @@ static bool update_cte(GICv3ITSState *s, uint16_t icid, const CTEntry *cte)
         return true;
     }
 
-    address_space_stq_le(as, entry_addr, cteval, MEMTXATTRS_UNSPECIFIED, &res);
+    if (s->gicv3->gic720ae) {
+        uint32_t value = 0;
+
+        if (cte->valid) {
+            value = FIELD_DP32(value, CTE_720AE, VALID, 1);
+            value = FIELD_DP32(value, CTE_720AE, RDBASE, cte->rdbase);
+        }
+        address_space_stw_le(as, entry_addr, value, MEMTXATTRS_UNSPECIFIED,
+                             &res);
+    } else {
+        address_space_stq_le(as, entry_addr, cteval, MEMTXATTRS_UNSPECIFIED,
+                             &res);
+    }
     return res == MEMTX_OK;
 }
 
@@ -975,6 +1062,20 @@ static bool update_vte(GICv3ITSState *s, uint32_t vpeid, const VTEntry *vte)
     trace_gicv3_its_vte_write(vpeid, vte->valid, vte->vptsize, vte->vptaddr,
                               vte->rdbase);
 
+    if (s->gicv3->gic720ae && gicv3_has_v4_1(s->gicv3)) {
+        GICv41VPE v;
+
+        if (vpeid >= BIT(14) ||
+            !gicv4_1_vpe_read(&s->gicv3->cpu[0], vpeid, &v)) {
+            return false;
+        }
+        v.valid = vte->valid;
+        v.rdbase = vte->rdbase;
+        v.vptaddr = vte->vptaddr << 16;
+        v.vptsize = vte->vptsize;
+        return gicv4_1_vpe_write(&s->gicv3->cpu[0], vpeid, &v);
+    }
+
     if (vte->valid) {
         vteval = FIELD_DP64(vteval, VTE, VALID, 1);
         vteval = FIELD_DP64(vteval, VTE, VPTSIZE, vte->vptsize);
@@ -1056,6 +1157,10 @@ static ItsCmdResult process_vmapp(GICv3ITSState *s, const uint64_t *cmdpkt)
             return CMD_STALL;
         }
         gicv4_1_refresh(s->gicv3, vpeid);
+        if (s->gicv3->gic720ae) {
+            /* The RD VPCT is the ITS vPE table: never write a private VTE. */
+            return CMD_CONTINUE_OK;
+        }
     }
     return update_vte(s, vpeid, &vte) ? CMD_CONTINUE_OK : CMD_STALL;
 }
@@ -1621,7 +1726,7 @@ static void extract_table_params(GICv3ITSState *s)
              * implementation to implement fewer bits and report this
              * via GICD_TYPER2.)
              */
-            idbits = 16;
+            idbits = s->gicv3->gic720ae ? 14 : 16;
             break;
         default:
             /*
@@ -1820,6 +1925,9 @@ static bool its_writel(GICv3ITSState *s, hwaddr offset,
                       "%s: invalid guest write to RO register at offset "
                       HWADDR_FMT_plx "\n", __func__, offset);
         break;
+    case GITS_MPIDR:
+        result = s->gicv3->gic720ae;
+        break;
     default:
         result = false;
         break;
@@ -1838,7 +1946,12 @@ static bool its_readl(GICv3ITSState *s, hwaddr offset,
         *data = s->ctlr;
         break;
     case GITS_IIDR:
-        *data = gicv3_iidr();
+        *data = gicv3_iidr(s->gicv3);
+        break;
+    case GITS_MPIDR:
+        /* Single chip: all Redistributors share affinity level 3 == 0. */
+        *data = 0;
+        result = s->gicv3->gic720ae;
         break;
     case GITS_IDREGS ... GITS_IDREGS + 0x2f:
         /* ID registers */
@@ -2127,11 +2240,20 @@ static void gicv3_arm_its_realize(DeviceState *dev, Error **errp)
     /* set the ITS default features supported */
     s->typer = FIELD_DP64(s->typer, GITS_TYPER, PHYSICAL, 1);
     s->typer = FIELD_DP64(s->typer, GITS_TYPER, ITT_ENTRY_SIZE,
-                          ITS_ITT_ENTRY_SIZE - 1);
+                          its_itt_entry_size(s) - 1);
     s->typer = FIELD_DP64(s->typer, GITS_TYPER, IDBITS, ITS_IDBITS);
     s->typer = FIELD_DP64(s->typer, GITS_TYPER, DEVBITS, ITS_DEVBITS);
     s->typer = FIELD_DP64(s->typer, GITS_TYPER, CIL, 1);
     s->typer = FIELD_DP64(s->typer, GITS_TYPER, CIDBITS, ITS_CIDBITS);
+    if (s->gicv3->gic720ae) {
+        s->typer = FIELD_DP64(s->typer, GITS_TYPER, CIDBITS, 13);
+        s->typer = FIELD_DP64(s->typer, GITS_TYPER, NID, 1);
+        /* No translation caches, so BASER writes invalidate immediately. */
+        s->typer = FIELD_DP64(s->typer, GITS_TYPER, INV, 1);
+        if (gicv3_has_v4_1(s->gicv3)) {
+            s->typer = FIELD_DP64(s->typer, GITS_TYPER, SVPET, 1);
+        }
+    }
     if (s->gicv3->revision >= 4) {
         /* Our VMOVP handles cross-ITS synchronization itself */
         s->typer = FIELD_DP64(s->typer, GITS_TYPER, VMOVP, 1);
@@ -2176,7 +2298,7 @@ static void gicv3_its_reset_hold(Object *obj, ResetType type)
     s->baser[1] = FIELD_DP64(s->baser[1], GITS_BASER, PAGESIZE,
                              GITS_BASER_PAGESIZE_64K);
     s->baser[1] = FIELD_DP64(s->baser[1], GITS_BASER, ENTRYSIZE,
-                             GITS_CTE_SIZE - 1);
+                             s->gicv3->gic720ae ? 1 : GITS_CTE_SIZE - 1);
 
     if (its_feature_virtual(s)) {
         s->baser[2] = FIELD_DP64(s->baser[2], GITS_BASER, TYPE,
@@ -2184,7 +2306,7 @@ static void gicv3_its_reset_hold(Object *obj, ResetType type)
         s->baser[2] = FIELD_DP64(s->baser[2], GITS_BASER, PAGESIZE,
                                  GITS_BASER_PAGESIZE_64K);
         s->baser[2] = FIELD_DP64(s->baser[2], GITS_BASER, ENTRYSIZE,
-                                 GITS_VPE_SIZE - 1);
+                                 s->gicv3->gic720ae ? 31 : GITS_VPE_SIZE - 1);
     }
 }
 

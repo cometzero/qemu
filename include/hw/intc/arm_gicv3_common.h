@@ -141,6 +141,8 @@ struct GICv3CPUState {
     uint64_t gicr_typer;
     uint32_t gicr_statusr[2];
     uint32_t gicr_waker;
+    uint32_t gicr_pwrr;
+    uint32_t gicr_fctlr;
     uint64_t gicr_propbaser;
     uint64_t gicr_pendbaser;
     /* SGI_base page registers */
@@ -230,6 +232,7 @@ struct GICv3State {
     /*< public >*/
 
     MemoryRegion iomem_dist; /* Distributor */
+    MemoryRegion iomem_mspi; /* GIC-720AE message-based SPI frame */
     GICv3RedistRegion *redist_regions; /* Redistributor Regions */
     uint32_t *redist_region_count; /* redistributor count within each region */
     uint32_t nb_redist_regions; /* number of redist regions */
@@ -246,6 +249,8 @@ struct GICv3State {
     bool force_8bit_prio;
     bool irq_reset_nonsecure;
     bool gicd_no_migration_shift_bug;
+    bool gic720ae; /* Immutable implementation profile, selected by QOM type */
+    bool gic720ae_migrated; /* Incoming profile subsection was present */
 
     int dev_fd; /* kvm device fd if backed by kvm vgic support */
     Error *migration_blocker;
@@ -259,6 +264,7 @@ struct GICv3State {
      * register is just an alias of bit 1 of the S banked version.
      */
     uint32_t gicd_ctlr;
+    uint32_t gicd_sac;
     uint32_t gicd_statusr[2];
     GIC_DECLARE_BITMAP(group);        /* GICD_IGROUPR */
     GIC_DECLARE_BITMAP(grpmod);       /* GICD_IGRPMODR */
@@ -266,6 +272,7 @@ struct GICv3State {
     GIC_DECLARE_BITMAP(pending);      /* GICD_ISPENDR */
     GIC_DECLARE_BITMAP(active);       /* GICD_ISACTIVER */
     GIC_DECLARE_BITMAP(level);        /* Current level */
+    GIC_DECLARE_BITMAP(mspi_level);   /* Message SPI level, not input pins */
     GIC_DECLARE_BITMAP(edge_trigger); /* GICD_ICFGR even bits */
     GIC_DECLARE_BITMAP(nmi);          /* GICD_INMIR */
     uint8_t gicd_ipriority[GICV3_MAXIRQ];

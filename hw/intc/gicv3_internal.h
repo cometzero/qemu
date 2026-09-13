@@ -34,6 +34,15 @@
 #define GICD_TYPER2          0x000C
 #define GICD_STATUSR         0x0010
 #define GICD_SETSPI_NSR      0x0040
+#define GIC720AE_SAC        0x0024
+#define GIC720AE_CFGID      0xf000
+#define GIC720AE_R_FCTLR    0x0020
+#define GIC720AE_R_PWRR     0x0024
+#define GIC720AE_R_CFGID0   0x1f000
+#define GIC720AE_R_CFGID1   0x1f004
+#define GIC720AE_RDPD      (1U << 0)
+
+extern const MemoryRegionOps gic720ae_mspi_ops;
 #define GICD_CLRSPI_NSR      0x0048
 #define GICD_SETSPI_SR       0x0050
 #define GICD_CLRSPI_SR       0x0058
@@ -124,6 +133,11 @@
 static inline bool gicv3_has_v4_1(const GICv3State *s)
 {
     return s->revision == 4 && s->minor_revision == 1;
+}
+
+static inline uint16_t gicv3_vpeid_mask(const GICv3State *s)
+{
+    return s->gic720ae ? 0x3fff : 0xffff;
 }
 
 typedef struct GICv41VPE {
@@ -773,7 +787,7 @@ void gicv3_cpuif_update(GICv3CPUState *cs);
  */
 void gicv3_cpuif_virt_irq_fiq_update(GICv3CPUState *cs);
 
-static inline uint32_t gicv3_iidr(void)
+static inline uint32_t gicv3_iidr(GICv3State *s)
 {
     /* Return the Implementer Identification Register value
      * for the emulated GICv3, as reported in GICD_IIDR and GICR_IIDR.
@@ -781,7 +795,7 @@ static inline uint32_t gicv3_iidr(void)
      * We claim to be an ARM r0p0 with a zero ProductID.
      * This is the same as an r0p0 GIC-500.
      */
-    return 0x43b;
+    return s->gic720ae ? 0x0702143b : 0x43b;
 }
 
 /* CoreSight PIDR0 values for ARM GICv3 implementations */

@@ -75,6 +75,9 @@ static uint32_t gicd_int_pending(GICv3State *s, int irq)
     uint32_t enable = *gic_bmp_ptr32(s->enabled, irq);
     uint32_t active = *gic_bmp_ptr32(s->active, irq);
 
+    if (s->gic720ae) {
+        level |= *gic_bmp_ptr32(s->mspi_level, irq);
+    }
     pend = pending | (~edge_trigger & level);
     pend &= enable;
     pend &= ~active;
@@ -186,6 +189,11 @@ static void gicv3_redist_update_noirqset(GICv3CPUState *cs)
     uint32_t pend;
     bool nmi = false;
 
+    if (cs->gic->gic720ae && (cs->gicr_pwrr & GIC720AE_RDPD)) {
+        cs->hppi.prio = 0xff;
+        return;
+    }
+
     /* Find out which redistributor interrupts are eligible to be
      * signaled to the CPU interface.
      */
@@ -285,6 +293,9 @@ static void gicv3_update_noirqset(GICv3State *s, int start, int len)
             /* Interrupts targeting no implemented CPU should remain pending
              * and not be forwarded to any CPU.
              */
+            continue;
+        }
+        if (s->gic720ae && (cs->gicr_pwrr & GIC720AE_RDPD)) {
             continue;
         }
         nmi = gicv3_get_priority(cs, false, i, &prio);
@@ -452,6 +463,11 @@ static void arm_gic_realize(DeviceState *dev, Error **errp)
 
     gicv3_init_irqs_and_mmio(s, gicv3_set_irq, gic_ops);
 
+    if (s->gic720ae) {
+        memory_region_init_io(&s->iomem_mspi, OBJECT(s), &gic720ae_mspi_ops,
+                              s, "gic720ae-mspi", 0x10000);
+    }
+
     gicv3_init_cpuif(s, errp);
 }
 
@@ -473,9 +489,21 @@ static const TypeInfo arm_gicv3_info = {
     .class_size = sizeof(ARMGICv3Class),
 };
 
+static void arm_gic720ae_init(Object *obj)
+{
+    ARM_GICV3(obj)->gic720ae = true;
+}
+
+static const TypeInfo arm_gic720ae_info = {
+    .name = TYPE_ARM_GIC720AE,
+    .parent = TYPE_ARM_GICV3,
+    .instance_init = arm_gic720ae_init,
+};
+
 static void arm_gicv3_register_types(void)
 {
     type_register_static(&arm_gicv3_info);
+    type_register_static(&arm_gic720ae_info);
 }
 
 type_init(arm_gicv3_register_types)

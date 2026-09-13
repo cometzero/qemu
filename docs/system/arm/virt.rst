@@ -194,6 +194,16 @@ gic-version
     with TCG this is currently ``3`` if ``virtualization`` is ``off`` and
     ``4`` if ``virtualization`` is ``on``, but this may change in future)
 
+gic-720ae
+  Enable the single-chip GIC-720AE functional profile. Requires TCG, an ITS,
+  at most 64 CPUs, and ``gic-version=3`` or ``gic-version=4.1``. The default
+  is ``off``. The message-SPI frame is at ``0x08010000``; the Secure FMU
+  frame is at ``0x090d0000`` with CRI/ERI on SPI 82/83.
+
+  The profile implements product register views, compact ITS tables and
+  software FMU error injection. It does not model physical lockstep, ECC,
+  stream timing, multi-chip routing, GICT diagnostics or GICP counters.
+
 msi
   Specify the MSI and MSI-X controller (GIC) to provide.
   Valid values are:

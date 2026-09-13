@@ -16,6 +16,7 @@
 #include "qom/object.h"
 
 #define TYPE_ARM_GICV3 "arm-gicv3"
+#define TYPE_ARM_GIC720AE "arm-gic-720ae"
 typedef struct ARMGICv3Class ARMGICv3Class;
 /* This is reusing the GICState typedef from TYPE_ARM_GICV3_COMMON */
 DECLARE_OBJ_CHECKERS(GICv3State, ARMGICv3Class,

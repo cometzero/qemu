@@ -81,6 +81,7 @@ enum {
     VIRT_SMMU,
     VIRT_NPU,
     VIRT_RAS_UTILITY,
+    VIRT_GIC720_FMU,
     VIRT_UART0,
     VIRT_MMIO,
     VIRT_RTC,
@@ -179,6 +180,7 @@ struct VirtMachineState {
     bool ras;
     bool ras_utility;
     bool dsu120ae;
+    bool gic720ae;
     unsigned int a720ae_mode;
     bool mte;
     bool dtb_randomness;

@@ -67,6 +67,8 @@
 #include "hw/arm/fdt.h"
 #include "hw/intc/arm_gic.h"
 #include "hw/intc/arm_gicv3_common.h"
+#include "hw/intc/arm_gicv3.h"
+#include "hw/intc/arm-gic720ae-fmu.h"
 #include "hw/intc/arm_gicv3_its_common.h"
 #include "hw/intc/arm_gicv5_common.h"
 #include "hw/core/irq.h"
@@ -217,6 +219,7 @@ static const MemMapEntry base_memmap[] = {
     [VIRT_PVTIME] =             { 0x090a0000, 0x00010000 },
     [VIRT_SECURE_GPIO] =        { 0x090b0000, 0x00001000 },
     [VIRT_ACPI_PCIHP] =         { 0x090c0000, ACPI_PCIHP_SIZE },
+    [VIRT_GIC720_FMU] =        { 0x090d0000, 0x00001000 },
     [VIRT_MMIO] =               { 0x0a000000, 0x00000200 },
     /* ...repeating for a total of NUM_VIRTIO_TRANSPORTS, each of that size */
     [VIRT_NPU] =                { 0x0b000000, NPU_V01_MMIO_SIZE },
@@ -280,6 +283,7 @@ static const int a15irqmap[] = {
     [VIRT_GIC_V2M] = 48, /* ...to 48 + NUM_GICV2M_SPIS - 1 */
     [VIRT_SMMU] = 74,    /* ...to 74 + NUM_SMMU_IRQS - 1 */
     [VIRT_NPU] = 80,     /* ...to 80 + VIRT_NPU_NUM_IRQS - 1 */
+    [VIRT_GIC720_FMU] = 82, /* critical and non-critical fault interrupts */
     [VIRT_PLATFORM_BUS] = 112, /* ...to 112 + PLATFORM_BUS_NUM_IRQS -1 */
 };
 
@@ -1437,7 +1441,7 @@ static void create_gicv3(VirtMachineState *vms, MemoryRegion *mem)
         exit(1);
     }
 
-    vms->gic = qdev_new(gicv3_class_name());
+    vms->gic = qdev_new(vms->gic720ae ? TYPE_ARM_GIC720AE : gicv3_class_name());
     qdev_prop_set_uint32(vms->gic, "revision", revision);
     qdev_prop_set_uint32(vms->gic, "minor-revision", vms->gic_minor_revision);
     qdev_prop_set_uint32(vms->gic, "num-cpu", smp_cpus);
@@ -1485,6 +1489,11 @@ static void create_gicv3(VirtMachineState *vms, MemoryRegion *mem)
     sysbus_mmio_map(gicbusdev, 1, vms->memmap[VIRT_GIC_REDIST].base);
     if (nb_redist_regions == 2) {
         sysbus_mmio_map(gicbusdev, 2, vms->memmap[VIRT_HIGH_GIC_REDIST2].base);
+    }
+    if (vms->gic720ae) {
+        /* The GICv2 CPU-interface window is unused with GICv3/v4.1. */
+        memory_region_add_subregion(mem, vms->memmap[VIRT_GIC_CPU].base,
+                                    &ARM_GICV3_COMMON(vms->gic)->iomem_mspi);
     }
 
     gic_connect_ppis(vms);
@@ -3054,6 +3063,16 @@ static void machvirt_init(MachineState *machine)
      */
     finalize_gic_version(vms);
     finalize_msi_controller(vms);
+    if (vms->gic720ae &&
+        (!tcg_enabled() || smp_cpus > 64 ||
+         vms->msi_controller != VIRT_MSI_CTRL_ITS ||
+         !(vms->gic_version == VIRT_GIC_VERSION_3 ||
+           (vms->gic_version == VIRT_GIC_VERSION_4 &&
+            vms->gic_minor_revision == 1)))) {
+        error_report("gic-720ae requires TCG, ITS, at most 64 CPUs, "
+                     "and gic-version=3 or 4.1");
+        exit(1);
+    }
     if (vms->gic_minor_revision &&
         (!tcg_enabled() || vms->gic_version != VIRT_GIC_VERSION_4 ||
          vms->msi_controller != VIRT_MSI_CTRL_ITS || !vms->tcg_its)) {
@@ -3416,6 +3435,32 @@ static void machvirt_init(MachineState *machine)
     create_msi_controller(vms);
 
     virt_post_cpus_gic_realized(vms, sysmem);
+    if (vms->gic720ae) {
+        DeviceState *fmu = qdev_new(TYPE_ARM_GIC720AE_FMU);
+        hwaddr base = vms->memmap[VIRT_GIC720_FMU].base;
+        unsigned irq = vms->irqmap[VIRT_GIC720_FMU];
+        g_autofree char *node = g_strdup_printf("/gic-fmu@%" PRIx64, base);
+
+        object_property_add_child(OBJECT(machine), "gic-fmu", OBJECT(fmu));
+        qdev_prop_set_uint32(fmu, "present-mask", 0x3f);
+        qdev_prop_set_uint32(fmu, "gci-count", 1);
+        sysbus_realize(SYS_BUS_DEVICE(fmu), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(fmu), 0, base);
+        sysbus_connect_irq(SYS_BUS_DEVICE(fmu), 0,
+                           qdev_get_gpio_in(vms->gic, irq));
+        sysbus_connect_irq(SYS_BUS_DEVICE(fmu), 1,
+                           qdev_get_gpio_in(vms->gic, irq + 1));
+        object_unref(OBJECT(fmu));
+        qemu_fdt_add_subnode(machine->fdt, node);
+        qemu_fdt_setprop_string(machine->fdt, node, "compatible",
+                                "qemu,arm-gic-720ae-fmu");
+        qemu_fdt_setprop_cells(machine->fdt, node, "reg", 0, base, 0, 0x1000);
+        qemu_fdt_setprop_string(machine->fdt, node, "status", "disabled");
+        qemu_fdt_setprop_string(machine->fdt, node, "secure-status", "okay");
+        qemu_fdt_setprop_cells(machine->fdt, node, "interrupts",
+                              GIC_FDT_IRQ_TYPE_SPI, irq, 4,
+                              GIC_FDT_IRQ_TYPE_SPI, irq + 1, 4);
+    }
 
     fdt_add_pmu_nodes(vms);
 
@@ -3861,6 +3906,16 @@ static bool virt_get_dsu120ae(Object *obj, Error **errp)
     return VIRT_MACHINE(obj)->dsu120ae;
 }
 
+static bool virt_get_gic720ae(Object *obj, Error **errp)
+{
+    return VIRT_MACHINE(obj)->gic720ae;
+}
+
+static void virt_set_gic720ae(Object *obj, bool value, Error **errp)
+{
+    VIRT_MACHINE(obj)->gic720ae = value;
+}
+
 static void virt_set_dsu120ae(Object *obj, bool value, Error **errp)
 {
     VIRT_MACHINE(obj)->dsu120ae = value;
@@ -3958,7 +4013,8 @@ static void virt_set_gic_version(Object *obj, const char *value, Error **errp)
         vms->gic_version = VIRT_GIC_VERSION_MAX; /* Will probe later */
     } else {
         error_setg(errp, "Invalid gic-version value");
-        error_append_hint(errp, "Valid values are 2, 3, 4, 4.1, x-5, host, and max.\n");
+        error_append_hint(errp,
+                          "Valid values are 2, 3, 4, 4.1, x-5, host, and max.\n");
     }
 }
 
@@ -4634,6 +4690,10 @@ static void virt_machine_class_init(ObjectClass *oc, const void *data)
                                    virt_set_ras_utility);
     object_class_property_add_bool(oc, "dsu-120ae", virt_get_dsu120ae,
                                    virt_set_dsu120ae);
+    object_class_property_add_bool(oc, "gic-720ae", virt_get_gic720ae,
+                                   virt_set_gic720ae);
+    object_class_property_set_description(oc, "gic-720ae",
+        "Use the single-chip GIC-720AE functional profile and FMU");
     object_class_property_set_description(oc, "dsu-120ae",
         "Use the DSU-120AE r0p1 functional cluster model (default off)");
     object_class_property_add_str(oc, "a720ae-mode", virt_get_a720ae_mode,

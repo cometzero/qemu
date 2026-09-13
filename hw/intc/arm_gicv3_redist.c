@@ -14,6 +14,8 @@
 #include "trace.h"
 #include "gicv3_internal.h"
 
+static void gicv3_redist_update_vlpi(GICv3CPUState *cs);
+
 static uint32_t mask_group(GICv3CPUState *cs, MemTxAttrs attrs)
 {
     /* Return a 32-bit mask which should be applied for this set of 32
@@ -114,6 +116,9 @@ static void update_for_one_lpi(GICv3CPUState *cs, int irq,
         prio = lpite & LPI_PRIORITY_MASK;
     } else {
         prio = ((lpite & LPI_PRIORITY_MASK) >> 1) | 0x80;
+    }
+    if (cs->gic->gic720ae) {
+        prio &= 0xf8;
     }
 
     if ((prio < hpp->prio) ||
@@ -234,7 +239,60 @@ static void gicr_write_ipriorityr(GICv3CPUState *cs, MemTxAttrs attrs, int irq,
         /* NS view of the interrupt priority */
         value = 0x80 | (value >> 1);
     }
-    cs->gicr_ipriorityr[irq] = value;
+    cs->gicr_ipriorityr[irq] = cs->gic->gic720ae ? value & 0xf8 : value;
+}
+
+static bool gic720ae_secure(GICv3CPUState *cs, MemTxAttrs attrs)
+{
+    return attrs.secure || (cs->gic->gicd_ctlr & GICD_CTLR_DS);
+}
+
+static void gic720ae_pwrr_write(GICv3CPUState *cs, uint32_t value)
+{
+    GICv3State *s = cs->gic;
+    bool down = value & GIC720AE_RDPD;
+    bool all = value & 2;
+    bool group_down = true;
+    int i;
+
+    /* ponytail: one GCI; split groups when a board models multiple GCIs. */
+    for (i = 0; i < s->num_cpu; i++) {
+        GICv3CPUState *target = &s->cpu[i];
+
+        if ((all || target == cs) && down &&
+            !(target->gicr_waker & GICR_WAKER_ProcessorSleep)) {
+            return;
+        }
+    }
+    for (i = 0; i < s->num_cpu; i++) {
+        GICv3CPUState *target = &s->cpu[i];
+
+        if (all || target == cs) {
+            target->gicr_pwrr = down;
+        }
+        group_down &= target->gicr_pwrr & GIC720AE_RDPD;
+    }
+    for (i = 0; i < s->num_cpu; i++) {
+        s->cpu[i].gicr_pwrr = (s->cpu[i].gicr_pwrr & GIC720AE_RDPD) |
+            (group_down ? 0xc : 0);
+        gicv3_redist_update_vlpi(&s->cpu[i]);
+    }
+    /* No asynchronous power controller is modeled. */
+    gicv3_full_update(s);
+}
+
+static void gicr_write_propbaser(GICv3CPUState *cs, uint64_t value)
+{
+    if (cs->gic->gic720ae) {
+        int i;
+
+        /* One chip-wide configuration table, aliased at every PE. */
+        for (i = 0; i < cs->gic->num_cpu; i++) {
+            cs->gic->cpu[i].gicr_propbaser = value;
+        }
+    } else {
+        cs->gicr_propbaser = value;
+    }
 }
 
 /*
@@ -251,7 +309,7 @@ static bool vpe_address(GICv3CPUState *cs, uint16_t id, uint64_t *addr)
     uint64_t off = (uint64_t)id * 32;
     MemTxResult result;
 
-    if (!gicv3_has_v4_1(cs->gic)) {
+    if (!gicv3_has_v4_1(cs->gic) || id > gicv3_vpeid_mask(cs->gic)) {
         return false;
     }
     /* All RDs share one CommonLPIAff group and one configuration table. */
@@ -531,6 +589,11 @@ void gicv3_redist_update_vlpi_only(GICv3CPUState *cs)
 {
     uint64_t ptbase, ctbase, idbits;
 
+    if (cs->gic->gic720ae && (cs->gicr_pwrr & GIC720AE_RDPD)) {
+        cs->hppvlpi.prio = 0xff;
+        return;
+    }
+
     if (!FIELD_EX64(cs->gicr_vpendbaser, GICR_VPENDBASER, VALID)) {
         cs->hppvlpi.prio = 0xff;
         cs->hppvlpi.nmi = false;
@@ -576,13 +639,15 @@ static void gicr_write_vpendbaser(GICv3CPUState *cs, uint64_t newval)
 
     if (gicv3_has_v4_1(cs->gic)) {
         GICv41VPE v;
-        uint16_t id = oldvalid ? cs->gicr_vpendbaser : newval;
+        uint16_t id = (oldvalid ? cs->gicr_vpendbaser : newval) &
+                      gicv3_vpeid_mask(cs->gic);
         bool mapped = gicv4_1_vpe_read(cs, id, &v) && v.valid &&
                       v.rdbase < cs->gic->num_cpu;
         if (oldvalid && newvalid) {
             return;
         }
-        newval &= MAKE_64BIT_MASK(58, 2) | MAKE_64BIT_MASK(61, 3) | 0xffff;
+        newval &= MAKE_64BIT_MASK(58, 2) | MAKE_64BIT_MASK(61, 3) |
+            gicv3_vpeid_mask(cs->gic);
         if (newvalid) {
             if (!mapped || vpe_resident(cs->gic, id)) {
                 newval &= ~BIT_ULL(63);
@@ -682,6 +747,8 @@ static void gicr_write_vpropbaser(GICv3CPUState *cs, uint64_t value)
 static void gicr_vsgi_query(GICv3CPUState *cs, uint16_t id)
 {
     GICv41VPE v;
+
+    id &= gicv3_vpeid_mask(cs->gic);
     cs->gicr_vsgipendr = 0;
     if (gicv4_1_vpe_read(cs, id, &v) && v.valid) {
         cs->gicr_vsgipendr = address_space_lduw_le(&cs->gic->dma_as,
@@ -691,12 +758,16 @@ static void gicr_vsgi_query(GICv3CPUState *cs, uint16_t id)
 
 static void gicr_invalidate(GICv3CPUState *cs, hwaddr offset, uint64_t value)
 {
-    if (!gicv3_has_v4_1(cs->gic)) {
+    if (!gicv3_has_v4_1(cs->gic) && !cs->gic->gic720ae) {
         return;
     }
     if (value & BIT_ULL(63)) {
         GICv41VPE v;
-        uint16_t id = extract64(value, 32, 16);
+        uint16_t id = extract64(value, 32, 16) & gicv3_vpeid_mask(cs->gic);
+
+        if (!gicv3_has_v4_1(cs->gic)) {
+            return;
+        }
         if (!gicv4_1_vpe_read(cs, id, &v) || !v.valid) {
             return;
         }
@@ -749,9 +820,12 @@ static MemTxResult gicr_readl(GICv3CPUState *cs, hwaddr offset,
     switch (offset) {
     case GICR_CTLR:
         *data = cs->gicr_ctlr;
+        if (cs->gic->gic720ae && !gic720ae_secure(cs, attrs)) {
+            *data &= ~(GICR_CTLR_DPG0 | GICR_CTLR_DPG1S);
+        }
         return MEMTX_OK;
     case GICR_IIDR:
-        *data = gicv3_iidr();
+        *data = gicv3_iidr(cs->gic);
         return MEMTX_OK;
     case GICR_TYPER:
         *data = extract64(cs->gicr_typer, 0, 32);
@@ -766,7 +840,40 @@ static MemTxResult gicr_readl(GICv3CPUState *cs, hwaddr offset,
         *data = 0;
         return MEMTX_OK;
     case GICR_WAKER:
+        if (cs->gic->gic720ae && !gic720ae_secure(cs, attrs)) {
+            *data = 0;
+            return MEMTX_OK;
+        }
         *data = cs->gicr_waker;
+        return MEMTX_OK;
+    case 0x18: /* MPAMIDR: this configuration has zero-width PARTID/PMG. */
+    case 0x1c: /* PARTIDR */
+        *data = 0;
+        return cs->gic->gic720ae ? MEMTX_OK : MEMTX_ERROR;
+    case GIC720AE_R_PWRR:
+        if (!cs->gic->gic720ae) {
+            return MEMTX_ERROR;
+        }
+        *data = gic720ae_secure(cs, attrs) ?
+            cs->gicr_pwrr | ((cs - cs->gic->cpu) << 8) : 0;
+        return MEMTX_OK;
+    case GIC720AE_R_FCTLR:
+        if (!cs->gic->gic720ae) {
+            return MEMTX_ERROR;
+        }
+        *data = gic720ae_secure(cs, attrs) ? cs->gicr_fctlr : 0;
+        return MEMTX_OK;
+    case GIC720AE_R_CFGID0:
+        if (!cs->gic->gic720ae) {
+            return MEMTX_ERROR;
+        }
+        *data = cs - cs->gic->cpu;
+        return MEMTX_OK;
+    case GIC720AE_R_CFGID1:
+        if (!cs->gic->gic720ae) {
+            return MEMTX_ERROR;
+        }
+        *data = 0x40100000 | ((cs->gic->num_cpu - 1) << 4);
         return MEMTX_OK;
     case GICR_PROPBASER:
         *data = extract64(cs->gicr_propbaser, 0, 32);
@@ -892,7 +999,7 @@ static MemTxResult gicr_writel(GICv3CPUState *cs, hwaddr offset,
     switch (offset) {
     case GICR_SETLPIR:
     case GICR_CLRLPIR:
-        if (gicv3_has_v4_1(cs->gic)) {
+        if (gicv3_has_v4_1(cs->gic) && !cs->gic->gic720ae) {
             gicv3_redist_process_lpi(cs, (uint32_t)value,
                                      offset == GICR_SETLPIR);
         }
@@ -906,6 +1013,15 @@ static MemTxResult gicr_writel(GICv3CPUState *cs, hwaddr offset,
          * so UWP and RWP are RAZ/WI. GICR_TYPER.LPIS is 1 (we
          * implement LPIs) so Enable_LPIs is programmable.
          */
+        if (cs->gic->gic720ae) {
+            uint32_t mask = GICR_CTLR_DPG1NS;
+
+            if (gic720ae_secure(cs, attrs)) {
+                mask |= GICR_CTLR_DPG0 | GICR_CTLR_DPG1S;
+            }
+            /* DPG only affects 1-of-N selection, which is configured off. */
+            cs->gicr_ctlr = (cs->gicr_ctlr & ~mask) | (value & mask);
+        }
         if (cs->gicr_typer & GICR_TYPER_PLPIS) {
             if (value & GICR_CTLR_ENABLE_LPIS) {
                 cs->gicr_ctlr |= GICR_CTLR_ENABLE_LPIS;
@@ -922,6 +1038,18 @@ static MemTxResult gicr_writel(GICv3CPUState *cs, hwaddr offset,
         /* RAZ/WI for our implementation */
         return MEMTX_OK;
     case GICR_WAKER:
+        if (cs->gic->gic720ae) {
+            if (gic720ae_secure(cs, attrs)) {
+                cs->gicr_waker = value & 3;
+                if (value & 1) {
+                    cs->gicr_waker |= 1U << 31;
+                }
+                if (value & GICR_WAKER_ProcessorSleep) {
+                    cs->gicr_waker |= GICR_WAKER_ChildrenAsleep;
+                }
+            }
+            return MEMTX_OK;
+        }
         /* Only the ProcessorSleep bit is writable. When the guest sets
          * it, it requests that we transition the channel between the
          * redistributor and the cpu interface to quiescent, and that
@@ -940,11 +1068,33 @@ static MemTxResult gicr_writel(GICv3CPUState *cs, hwaddr offset,
         cs->gicr_waker = value;
         return MEMTX_OK;
     case GICR_PROPBASER:
-        cs->gicr_propbaser = deposit64(cs->gicr_propbaser, 0, 32, value);
+        gicr_write_propbaser(cs, deposit64(cs->gicr_propbaser, 0, 32, value));
         return MEMTX_OK;
     case GICR_PROPBASER + 4:
-        cs->gicr_propbaser = deposit64(cs->gicr_propbaser, 32, 32, value);
+        gicr_write_propbaser(cs, deposit64(cs->gicr_propbaser, 32, 32, value));
         return MEMTX_OK;
+    case GIC720AE_R_PWRR:
+        if (!cs->gic->gic720ae) {
+            return MEMTX_ERROR;
+        }
+        if (gic720ae_secure(cs, attrs)) {
+            gic720ae_pwrr_write(cs, value);
+        }
+        return MEMTX_OK;
+    case GIC720AE_R_FCTLR:
+        if (!cs->gic->gic720ae) {
+            return MEMTX_ERROR;
+        }
+        if (gic720ae_secure(cs, attrs)) {
+            /* Scrubbing completes immediately; no RAM/ECC timing model. */
+            cs->gicr_fctlr = value & 0x41e;
+        }
+        return MEMTX_OK;
+    case 0x18:
+    case 0x1c:
+    case GIC720AE_R_CFGID0:
+    case GIC720AE_R_CFGID1:
+        return cs->gic->gic720ae ? MEMTX_OK : MEMTX_ERROR;
     case GICR_PENDBASER:
         cs->gicr_pendbaser = deposit64(cs->gicr_pendbaser, 0, 32, value);
         return MEMTX_OK;
@@ -1103,7 +1253,7 @@ static MemTxResult gicr_writell(GICv3CPUState *cs, hwaddr offset,
     switch (offset) {
     case GICR_SETLPIR:
     case GICR_CLRLPIR:
-        if (gicv3_has_v4_1(cs->gic)) {
+        if (gicv3_has_v4_1(cs->gic) && !cs->gic->gic720ae) {
             gicv3_redist_process_lpi(cs, (uint32_t)value,
                                      offset == GICR_SETLPIR);
         }
@@ -1113,7 +1263,7 @@ static MemTxResult gicr_writell(GICv3CPUState *cs, hwaddr offset,
         gicr_invalidate(cs, offset, value);
         return MEMTX_OK;
     case GICR_PROPBASER:
-        cs->gicr_propbaser = value;
+        gicr_write_propbaser(cs, value);
         return MEMTX_OK;
     case GICR_PENDBASER:
         cs->gicr_pendbaser = value;

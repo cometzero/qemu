@@ -143,6 +143,17 @@ foreach src: ['a720ae-poison.c', 'a720ae-mode.c', 'a720ae-ras-mmio.c',
   tests += {src: {'cflags': cflags, 'wrapper': host_driven_wrapper}}
 endforeach
 
+tests += {'gic720ae.c': {
+  'cflags': cflags,
+  'qemu_args': ['-M', el3_machine + ',gic-720ae=on',
+                '-cpu', 'cortex-a720ae', el3_args],
+}}
+tests += {'gicv4_1.c': {
+  'exe_name': 'gicv4_1-gic720ae',
+  'cflags': [cflags, '-DGIC720AE'],
+  'wrapper': host_driven_wrapper,
+}}
+
 if 'qemu-system-aarch64' in emulators
   tcg_tests += {
     'aarch64-softmmu': {

@@ -187,6 +187,9 @@ static uint32_t gicd_read_bitmap_reg(GICv3State *s, MemTxAttrs attrs,
          */
         uint32_t edge = *gic_bmp_ptr32(s->edge_trigger, irq);
         uint32_t level = *gic_bmp_ptr32(s->level, irq);
+        if (s->gic720ae) {
+            level |= *gic_bmp_ptr32(s->mspi_level, irq);
+        }
         val |= (~edge & level);
     }
     val &= mask_group_and_nsacr(s, attrs, maskfn, irq);
@@ -237,7 +240,62 @@ static void gicd_write_ipriorityr(GICv3State *s, MemTxAttrs attrs, int irq,
         /* NS view of the interrupt priority */
         value = 0x80 | (value >> 1);
     }
-    s->gicd_ipriority[irq] = value;
+    s->gicd_ipriority[irq] = s->gic720ae ? value & 0xf8 : value;
+}
+
+static bool gic720ae_mspi_write(GICv3State *s, hwaddr offset,
+                                uint64_t value, MemTxAttrs attrs)
+{
+    int irq = value & 0xffff;
+    bool set, secure;
+
+    if (!s->gic720ae) {
+        return false;
+    }
+    switch (offset) {
+    case GICD_SETSPI_NSR:
+    case GICD_SETSPI_SR:
+        set = true;
+        break;
+    case GICD_CLRSPI_NSR:
+    case GICD_CLRSPI_SR:
+        set = false;
+        break;
+    default:
+        return false;
+    }
+    secure = offset == GICD_SETSPI_SR || offset == GICD_CLRSPI_SR;
+    if (irq < GIC_INTERNAL || irq >= s->num_irq) {
+        return true;
+    }
+    if (secure) {
+        if (!attrs.secure || (s->gicd_ctlr & GICD_CTLR_DS) ||
+            gicv3_gicd_group_test(s, irq)) {
+            return true;
+        }
+    } else if (!attrs.secure && !(s->gicd_ctlr & GICD_CTLR_DS) &&
+               !gicv3_gicd_group_test(s, irq) &&
+               gicd_ns_access(s, irq) < (set ? 1 : 2)) {
+        return true;
+    }
+
+    if (gicv3_gicd_edge_trigger_test(s, irq)) {
+        gicv3_gicd_pending_replace(s, irq, set);
+    } else {
+        /* Independent from ISPENDR and the physical input pin. */
+        gic_bmp_replace_bit(irq, s->mspi_level, set);
+    }
+    gicv3_update(s, irq, 1);
+    return true;
+}
+
+static uint64_t gic720ae_cfgid(GICv3State *s)
+{
+    /* One online chip, one ITS when LPIs are present, no multiview. */
+    return 1 | ((uint64_t)s->lpi_enable << 12) |
+        ((uint64_t)gicv3_has_v4_1(s) << 13) |
+        ((uint64_t)(s->num_irq / 32 - 1) << 15) |
+        ((uint64_t)(32 - clz32(s->num_cpu - 1)) << 48);
 }
 
 static uint64_t gicd_read_irouter(GICv3State *s, MemTxAttrs attrs, int irq)
@@ -355,6 +413,12 @@ static bool gicd_readw(GICv3State *s, hwaddr offset,
      * implement (ie for us GICD_TYPER.MBIS == 0), so for us they are
      * reserved.
      */
+    if (s->gic720ae && (offset == GICD_SETSPI_NSR ||
+        offset == GICD_CLRSPI_NSR || offset == GICD_SETSPI_SR ||
+        offset == GICD_CLRSPI_SR)) {
+        *data = 0;
+        return true;
+    }
     return false;
 }
 
@@ -367,7 +431,7 @@ static bool gicd_writew(GICv3State *s, hwaddr offset,
      * implement (ie for us GICD_TYPER.MBIS == 0), so for us they are
      * reserved.
      */
-    return false;
+    return gic720ae_mspi_write(s, offset, value, attrs);
 }
 
 static bool gicd_readl(GICv3State *s, hwaddr offset,
@@ -429,18 +493,42 @@ static bool gicd_readl(GICv3State *s, hwaddr offset,
             (s->nmi_support << GICD_TYPER_NMI_SHIFT) |
             (s->lpi_enable << GICD_TYPER_LPIS_SHIFT) |
             (0xf << 19) | itlinesnumber;
+        if (s->gic720ae) {
+            *data |= 1U << 16; /* MBIS */
+        }
         return true;
     }
     case GICD_TYPER2:
         /* VIL=1, VID=15: sixteen implemented vPEID bits in GICv4.1. */
-        *data = gicv3_has_v4_1(s) ? (1U << 7) | 15 : 0;
+        *data = gicv3_has_v4_1(s) ? (1U << 7) | (s->gic720ae ? 13 : 15) : 0;
         return true;
     case GICD_IIDR:
         /* We claim to be an ARM r0p0 with a zero ProductID.
          * This is the same as an r0p0 GIC-500.
          */
-        *data = gicv3_iidr();
+        *data = gicv3_iidr(s);
         return true;
+    case GIC720AE_SAC:
+        if (!s->gic720ae) {
+            return false;
+        }
+        *data = attrs.secure || (s->gicd_ctlr & GICD_CTLR_DS) ?
+            s->gicd_sac : 0;
+        return true;
+    case GIC720AE_CFGID:
+    case GIC720AE_CFGID + 4:
+        if (!s->gic720ae) {
+            return false;
+        }
+        *data = extract64(gic720ae_cfgid(s),
+                          (offset - GIC720AE_CFGID) * 8, 32);
+        return true;
+    case GICD_SETSPI_NSR:
+    case GICD_CLRSPI_NSR:
+    case GICD_SETSPI_SR:
+    case GICD_CLRSPI_SR:
+        *data = 0;
+        return s->gic720ae;
     case GICD_STATUSR:
         /* RAZ/WI for us (this is an optional register and our implementation
          * does not track RO/WO/reserved violations to report them to the guest)
@@ -614,6 +702,22 @@ static bool gicd_writel(GICv3State *s, hwaddr offset,
      */
 
     switch (offset) {
+    case GICD_SETSPI_NSR:
+    case GICD_CLRSPI_NSR:
+    case GICD_SETSPI_SR:
+    case GICD_CLRSPI_SR:
+        return gic720ae_mspi_write(s, offset, value, attrs);
+    case GIC720AE_SAC:
+        if (!s->gic720ae) {
+            return false;
+        }
+        if (attrs.secure || (s->gicd_ctlr & GICD_CTLR_DS)) {
+            s->gicd_sac = value & 0xe;
+        }
+        return true;
+    case GIC720AE_CFGID:
+    case GIC720AE_CFGID + 4:
+        return s->gic720ae;
     case GICD_CTLR:
     {
         uint32_t mask;
@@ -827,6 +931,8 @@ static bool gicd_writeq(GICv3State *s, hwaddr offset,
     int irq;
 
     switch (offset) {
+    case GIC720AE_CFGID:
+        return s->gic720ae;
     case GICD_IROUTER ... GICD_IROUTER + 0x1fdf:
         irq = (offset - GICD_IROUTER) / 8;
         gicd_write_irouter(s, attrs, irq, value);
@@ -843,6 +949,12 @@ static bool gicd_readq(GICv3State *s, hwaddr offset,
     int irq;
 
     switch (offset) {
+    case GIC720AE_CFGID:
+        if (!s->gic720ae) {
+            return false;
+        }
+        *data = gic720ae_cfgid(s);
+        return true;
     case GICD_IROUTER ... GICD_IROUTER + 0x1fdf:
         irq = (offset - GICD_IROUTER) / 8;
         *data = gicd_read_irouter(s, attrs, irq);
@@ -953,3 +1065,42 @@ void gicv3_dist_set_irq(GICv3State *s, int irq, int level)
 
     gicv3_update(s, irq, 1);
 }
+
+static MemTxResult gic720ae_mspi_read(void *opaque, hwaddr offset,
+                                     uint64_t *data, unsigned size,
+                                     MemTxAttrs attrs)
+{
+    GICv3State *s = opaque;
+
+    *data = 0;
+    if (offset == 8 && (size == 4 || size == 8)) {
+        *data = 0xc0000000 | (GIC_INTERNAL << 16) |
+            (s->num_irq - GIC_INTERNAL);
+        if (!(s->gicd_ctlr & GICD_CTLR_DS)) {
+            *data |= 1U << 29;
+        }
+    } else if (offset == 0xfcc && size == 4) {
+        *data = gicv3_iidr(s);
+    }
+    return MEMTX_OK;
+}
+
+static MemTxResult gic720ae_mspi_mmio_write(void *opaque, hwaddr offset,
+                                           uint64_t data, unsigned size,
+                                           MemTxAttrs attrs)
+{
+    if (size == 2 || size == 4) {
+        gic720ae_mspi_write(opaque, offset, data, attrs);
+    }
+    return MEMTX_OK;
+}
+
+const MemoryRegionOps gic720ae_mspi_ops = {
+    .read_with_attrs = gic720ae_mspi_read,
+    .write_with_attrs = gic720ae_mspi_mmio_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 2,
+    .valid.max_access_size = 8,
+    .impl.min_access_size = 2,
+    .impl.max_access_size = 8,
+};
