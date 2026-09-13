@@ -11,6 +11,7 @@ system_ss.add(when: 'CONFIG_ARM_GICV3', if_true: files(
   'arm_gicv3_dist.c',
   'arm_gicv3_its.c',
   'arm_gicv3_redist.c',
+  'arm-gic720ae-fmu.c',
 ))
 system_ss.add(when: 'CONFIG_ARM_GICV5', if_true: files(
   'arm_gicv5_common.c',
