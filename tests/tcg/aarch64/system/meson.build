@@ -139,7 +139,7 @@ tests += {'a720ae-ras.c': {
 host_driven_wrapper = ['sh', '-c',
                       'echo "Requires the host-driven test runner"; exit 77', '--']
 foreach src: ['a720ae-poison.c', 'a720ae-mode.c', 'a720ae-ras-mmio.c',
-              'dsu120ae.c']
+              'dsu120ae.c', 'gicv4_1.c']
   tests += {src: {'cflags': cflags, 'wrapper': host_driven_wrapper}}
 endforeach
 

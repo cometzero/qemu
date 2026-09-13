@@ -114,7 +114,9 @@ void gicv3_its_init_mmio(GICv3ITSState *s, const MemoryRegionOps *ops,
     /* Our two regions are always adjacent, therefore we now combine them
      * into a single one in order to make our users' life easier.
      */
-    memory_region_init(&s->iomem_main, OBJECT(s), "gicv3_its", ITS_SIZE);
+    memory_region_init(&s->iomem_main, OBJECT(s), "gicv3_its",
+                       ITS_SIZE +
+                       (s->gicv3->minor_revision ? ITS_SGI_SIZE : 0));
     memory_region_add_subregion(&s->iomem_main, 0, &s->iomem_its_cntrl);
     memory_region_add_subregion(&s->iomem_main, ITS_CONTROL_SIZE,
                                 &s->iomem_its_translation);

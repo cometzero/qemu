@@ -684,6 +684,9 @@ static void icv_igrpen_write(CPUARMState *env, const ARMCPRegInfo *ri,
     enbit = ri->opc2 & 1 ? ICH_VMCR_EL2_VENG1_SHIFT : ICH_VMCR_EL2_VENG0_SHIFT;
 
     cs->ich_vmcr_el2 = deposit64(cs->ich_vmcr_el2, enbit, 1, value);
+    if (gicv3_has_v4_1(cs->gic)) {
+        gicv3_redist_update_vlpi_only(cs);
+    }
     gicv3_cpuif_virt_update(cs);
 }
 
@@ -786,7 +789,7 @@ static void icv_activate_irq(GICv3CPUState *cs, int idx, int grp)
     }
 }
 
-static void icv_activate_vlpi(GICv3CPUState *cs)
+static void icv_activate_direct_irq(GICv3CPUState *cs)
 {
     uint32_t mask = icv_gprio_mask(cs, cs->hppvlpi.grp);
     int prio = cs->hppvlpi.prio & mask;
@@ -795,7 +798,12 @@ static void icv_activate_vlpi(GICv3CPUState *cs)
     int regbit = aprbit % 32;
 
     cs->ich_apr[cs->hppvlpi.grp][regno] |= (1U << regbit);
-    gicv3_redist_vlpi_pending(cs, cs->hppvlpi.irq, 0);
+    /* Directly injected interrupts have no Active state. */
+    if (cs->hppvlpi.irq < 16) {
+        gicv3_redist_vsgi_pending(cs, cs->hppvlpi.irq, false);
+    } else {
+        gicv3_redist_vlpi_pending(cs, cs->hppvlpi.irq, 0);
+    }
 }
 
 static uint64_t icv_iar_read(CPUARMState *env, const ARMCPRegInfo *ri)
@@ -809,7 +817,7 @@ static uint64_t icv_iar_read(CPUARMState *env, const ARMCPRegInfo *ri)
     if (idx == HPPVI_INDEX_VLPI) {
         if (cs->hppvlpi.grp == grp && icv_hppvlpi_can_preempt(cs)) {
             intid = cs->hppvlpi.irq;
-            icv_activate_vlpi(cs);
+            icv_activate_direct_irq(cs);
         }
     } else if (idx >= 0) {
         uint64_t lr = cs->ich_lr_el2[idx];
@@ -1493,11 +1501,15 @@ static void icv_deactivate_irq(GICv3CPUState *cs, int idx)
     cs->ich_lr_el2[idx] = lr;
 }
 
-static void icv_increment_eoicount(GICv3CPUState *cs)
+static void icv_increment_eoicount(GICv3CPUState *cs, int irq)
 {
     /* Increment the EOICOUNT field in ICH_HCR_EL2 */
     int eoicount = extract64(cs->ich_hcr_el2, ICH_HCR_EL2_EOICOUNT_SHIFT,
                              ICH_HCR_EL2_EOICOUNT_LENGTH);
+
+    if (irq < 16 && (cs->ich_hcr_el2 & ICH_HCR_EL2_VSGIEOICOUNT)) {
+        return;
+    }
 
     cs->ich_hcr_el2 = deposit64(cs->ich_hcr_el2, ICH_HCR_EL2_EOICOUNT_SHIFT,
                                 ICH_HCR_EL2_EOICOUNT_LENGTH, eoicount + 1);
@@ -1574,7 +1586,7 @@ static void icv_dir_write(CPUARMState *env, const ARMCPRegInfo *ri,
         /* No list register matching this, so increment the EOI count
          * (might trigger a maintenance interrupt)
          */
-        icv_increment_eoicount(cs);
+        icv_increment_eoicount(cs, irq);
     } else {
         icv_deactivate_irq(cs, idx);
     }
@@ -1619,8 +1631,8 @@ static void icv_eoir_write(CPUARMState *env, const ARMCPRegInfo *ri,
          * No valid list register corresponding to EOI ID; if this is a vLPI
          * not in the list regs then do nothing; otherwise increment EOI count
          */
-        if (irq < GICV3_LPI_INTID_START) {
-            icv_increment_eoicount(cs);
+        if (irq < GICV3_LPI_INTID_START && !icv_eoi_split(env, cs)) {
+            icv_increment_eoicount(cs, irq);
         }
     } else {
         uint64_t lr = cs->ich_lr_el2[idx];
@@ -2757,16 +2769,19 @@ static void ich_hcr_write(CPUARMState *env, const ARMCPRegInfo *ri,
                           uint64_t value)
 {
     GICv3CPUState *cs = icc_cs_from_env(env);
-
-    trace_gicv3_ich_hcr_write(gicv3_redist_affid(cs), value);
-
-    value &= ICH_HCR_EL2_EN | ICH_HCR_EL2_UIE | ICH_HCR_EL2_LRENPIE |
+    uint64_t mask = ICH_HCR_EL2_EN | ICH_HCR_EL2_UIE | ICH_HCR_EL2_LRENPIE |
         ICH_HCR_EL2_NPIE | ICH_HCR_EL2_VGRP0EIE | ICH_HCR_EL2_VGRP0DIE |
         ICH_HCR_EL2_VGRP1EIE | ICH_HCR_EL2_VGRP1DIE | ICH_HCR_EL2_TC |
         ICH_HCR_EL2_TALL0 | ICH_HCR_EL2_TALL1 | ICH_HCR_EL2_TSEI |
         ICH_HCR_EL2_TDIR | ICH_HCR_EL2_EOICOUNT_MASK;
 
-    cs->ich_hcr_el2 = value;
+    trace_gicv3_ich_hcr_write(gicv3_redist_affid(cs), value);
+
+    if (gicv3_has_v4_1(cs->gic)) {
+        mask |= ICH_HCR_EL2_VSGIEOICOUNT;
+    }
+
+    cs->ich_hcr_el2 = value & mask;
     gicv3_cpuif_virt_update(cs);
 }
 
@@ -2798,6 +2813,9 @@ static void ich_vmcr_write(CPUARMState *env, const ARMCPRegInfo *ri,
     write_vbpr(cs, GICV3_G0, read_vbpr(cs, GICV3_G0));
     write_vbpr(cs, GICV3_G1, read_vbpr(cs, GICV3_G1));
 
+    if (gicv3_has_v4_1(cs->gic)) {
+        gicv3_redist_update_vlpi_only(cs);
+    }
     gicv3_cpuif_virt_update(cs);
 }
 

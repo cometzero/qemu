@@ -237,13 +237,320 @@ static void gicr_write_ipriorityr(GICv3CPUState *cs, MemTxAttrs attrs, int irq,
     cs->gicr_ipriorityr[irq] = value;
 }
 
-static void gicv3_redist_update_vlpi_only(GICv3CPUState *cs)
+/*
+ * v4.1 implementation-defined table: four little-endian doublewords.
+ * q0 is VCONF, q1 is VPT; q2 holds doorbell[31:0], RD[47:32],
+ * VPT_size[52:48], Valid[53], doorbell enabled[54], sent[55].
+ * q3 is reserved. Keeping the state in guest RAM also migrates it.
+ */
+static bool vpe_address(GICv3CPUState *cs, uint16_t id, uint64_t *addr)
+{
+    uint64_t baser = cs->gicr_vpropbaser;
+    uint64_t base, bytes;
+    unsigned shift;
+    uint64_t off = (uint64_t)id * 32;
+    MemTxResult result;
+
+    if (!gicv3_has_v4_1(cs->gic)) {
+        return false;
+    }
+    /* All RDs share one CommonLPIAff group and one configuration table. */
+    if (!(baser & BIT_ULL(63))) {
+        for (int i = 0; i < cs->gic->num_cpu; i++) {
+            baser = cs->gic->cpu[i].gicr_vpropbaser;
+            if (baser & BIT_ULL(63)) {
+                break;
+            }
+        }
+    }
+    if (!(baser & BIT_ULL(63))) {
+        return false;
+    }
+    base = baser & MAKE_64BIT_MASK(12, 40);
+    bytes = extract64(baser, 0, 7) + 1;
+    shift = 12 + 2 * MIN(extract64(baser, 53, 2), 2);
+    base &= ~MAKE_64BIT_MASK(0, shift);
+    bytes <<= shift;
+    if (baser & BIT_ULL(55)) {
+        uint64_t l1 = (off >> shift) * 8;
+        if (l1 >= bytes) {
+            return false;
+        }
+        base = address_space_ldq_le(&cs->gic->dma_as, base + l1,
+                                    MEMTXATTRS_UNSPECIFIED, &result);
+        if (result != MEMTX_OK || !(base & BIT_ULL(63))) {
+            return false;
+        }
+        base &= MAKE_64BIT_MASK(shift, 52 - shift);
+        off &= MAKE_64BIT_MASK(0, shift);
+    } else if (off + 32 > bytes) {
+        return false;
+    }
+    *addr = base + off;
+    return true;
+}
+
+bool gicv4_1_vpe_read(GICv3CPUState *cs, uint16_t id, GICv41VPE *v)
+{
+    uint64_t addr, words[4], meta;
+    memset(v, 0, sizeof(*v));
+    if (!vpe_address(cs, id, &addr) ||
+        address_space_read(&cs->gic->dma_as, addr, MEMTXATTRS_UNSPECIFIED,
+                           words, sizeof(words)) != MEMTX_OK) {
+        return false;
+    }
+    v->vconfaddr = le64_to_cpu(words[0]);
+    v->vptaddr = le64_to_cpu(words[1]);
+    meta = le64_to_cpu(words[2]);
+    v->doorbell = extract64(meta, 0, 32);
+    v->rdbase = extract64(meta, 32, 16);
+    v->vptsize = extract64(meta, 48, 5);
+    v->valid = extract64(meta, 53, 1);
+    v->doorbell_enabled = extract64(meta, 54, 1);
+    v->doorbell_sent = extract64(meta, 55, 1);
+    return true;
+}
+
+bool gicv4_1_vpe_write(GICv3CPUState *cs, uint16_t id, const GICv41VPE *v)
+{
+    uint64_t addr, words[4];
+    uint64_t meta = v->doorbell | (uint64_t)v->rdbase << 32 |
+                    (uint64_t)v->vptsize << 48 |
+                    (uint64_t)v->valid << 53 |
+                    (uint64_t)v->doorbell_enabled << 54 |
+                    (uint64_t)v->doorbell_sent << 55;
+    if (!vpe_address(cs, id, &addr)) {
+        return false;
+    }
+    words[0] = cpu_to_le64(v->vconfaddr);
+    words[1] = cpu_to_le64(v->vptaddr);
+    words[2] = cpu_to_le64(meta);
+    words[3] = 0;
+    return address_space_write(&cs->gic->dma_as, addr,
+                               MEMTXATTRS_UNSPECIFIED, words,
+                               sizeof(words)) == MEMTX_OK;
+}
+
+static GICv3CPUState *vpe_resident(GICv3State *s, uint16_t id)
+{
+    for (int i = 0; i < s->num_cpu; i++) {
+        uint64_t pend = s->cpu[i].gicr_vpendbaser;
+        if ((pend & BIT_ULL(63)) && (uint16_t)pend == id) {
+            return &s->cpu[i];
+        }
+    }
+    return NULL;
+}
+
+static void vpe_best(GICv3CPUState *cs, const GICv41VPE *v,
+                     uint64_t groups, PendingIrq *hpp)
+{
+    uint32_t state, group;
+    uint64_t priorities;
+    uint16_t pending;
+
+    hpp->prio = 0xff;
+    hpp->nmi = false;
+    if (groups & BIT_ULL(58)) {
+        update_for_all_lpis(cs, v->vptaddr, v->vconfaddr,
+                            MIN(v->vptsize, GICD_TYPER_IDBITS), true, hpp);
+    }
+    state = address_space_ldl_le(&cs->gic->dma_as, v->vptaddr + 0x3f0,
+                                 MEMTXATTRS_UNSPECIFIED, NULL);
+    group = address_space_ldl_le(&cs->gic->dma_as, v->vptaddr + 0x3f4,
+                                 MEMTXATTRS_UNSPECIFIED, NULL);
+    priorities = address_space_ldq_le(&cs->gic->dma_as, v->vptaddr + 0x3f8,
+                                      MEMTXATTRS_UNSPECIFIED, NULL);
+    pending = state & (state >> 16);
+    while (pending) {
+        int irq = ctz32(pending);
+        int grp = extract32(group, irq, 1) ? GICV3_G1NS : GICV3_G0;
+        uint8_t prio = extract64(priorities, irq * 4, 4) << 4;
+        if ((groups & BIT_ULL(grp == GICV3_G0 ? 59 : 58)) &&
+            (prio < hpp->prio || (prio == hpp->prio && irq < hpp->irq))) {
+            hpp->prio = prio;
+            hpp->irq = irq;
+            hpp->grp = grp;
+        }
+        pending &= pending - 1;
+    }
+}
+
+void gicv4_1_refresh(GICv3State *s, uint16_t id)
+{
+    GICv3CPUState *resident = vpe_resident(s, id), *cs = NULL;
+    GICv41VPE v;
+    PendingIrq hpp = { .prio = 0xff };
+    for (int i = 0; i < s->num_cpu; i++) {
+        if (gicv4_1_vpe_read(&s->cpu[i], id, &v) && v.valid) {
+            cs = &s->cpu[i];
+            break;
+        }
+    }
+    if (!cs || v.rdbase >= s->num_cpu) {
+        return;
+    }
+    if (resident) {
+        gicv3_redist_update_vlpi_only(resident);
+        gicv3_cpuif_virt_irq_fiq_update(resident);
+    } else if (v.doorbell_enabled && !v.doorbell_sent &&
+               v.doorbell >= GICV3_LPI_INTID_START) {
+        /* No speculative doorbell; group enables are not cached. */
+        vpe_best(cs, &v, BIT_ULL(58) | BIT_ULL(59), &hpp);
+        if (hpp.prio != 0xff) {
+            v.doorbell_sent = true;
+            if (gicv4_1_vpe_write(cs, id, &v)) {
+                gicv3_redist_process_lpi(&s->cpu[v.rdbase], v.doorbell, 1);
+            }
+        }
+    }
+}
+
+bool gicv4_1_vlpi(GICv3CPUState *cs, uint16_t id, int irq, bool level)
+{
+    GICv41VPE v;
+    uint8_t pending;
+    uint64_t addr;
+    MemTxResult result;
+    if (!gicv4_1_vpe_read(cs, id, &v) || !v.valid ||
+        irq < GICV3_LPI_INTID_START ||
+        irq >= (1ULL << (MIN(v.vptsize, GICD_TYPER_IDBITS) + 1))) {
+        return false;
+    }
+    addr = v.vptaddr + irq / 8;
+    pending = address_space_ldub(&cs->gic->dma_as, addr,
+                                 MEMTXATTRS_UNSPECIFIED, &result);
+    if (result != MEMTX_OK) {
+        return false;
+    }
+    pending = deposit32(pending, irq % 8, 1, level);
+    address_space_stb(&cs->gic->dma_as, addr, pending,
+                      MEMTXATTRS_UNSPECIFIED, &result);
+    if (result != MEMTX_OK) {
+        return false;
+    }
+    gicv4_1_refresh(cs->gic, id);
+    return true;
+}
+
+bool gicv4_1_vsgi(GICv3CPUState *cs, uint16_t id, int irq, bool config,
+                 bool clear, uint8_t priority, bool enable, bool group)
+{
+    GICv41VPE v;
+    uint32_t state, groups;
+    uint64_t prios;
+    MemTxResult result;
+    if (!gicv4_1_vpe_read(cs, id, &v) || !v.valid || irq >= 16 || irq < 0) {
+        return false;
+    }
+    state = address_space_ldl_le(&cs->gic->dma_as, v.vptaddr + 0x3f0,
+                                 MEMTXATTRS_UNSPECIFIED, &result);
+    if (result != MEMTX_OK) {
+        return false;
+    }
+    if (config && !clear) {
+        state = deposit32(state, 16 + irq, 1, enable);
+        groups = address_space_ldl_le(&cs->gic->dma_as, v.vptaddr + 0x3f4,
+                                      MEMTXATTRS_UNSPECIFIED, &result);
+        if (result != MEMTX_OK) {
+            return false;
+        }
+        prios = address_space_ldq_le(&cs->gic->dma_as, v.vptaddr + 0x3f8,
+                                     MEMTXATTRS_UNSPECIFIED, &result);
+        if (result != MEMTX_OK) {
+            return false;
+        }
+        groups = deposit32(groups, irq, 1, group);
+        prios = deposit64(prios, irq * 4, 4, priority >> 4);
+        address_space_stl_le(&cs->gic->dma_as, v.vptaddr + 0x3f4, groups,
+                             MEMTXATTRS_UNSPECIFIED, &result);
+        if (result != MEMTX_OK) {
+            return false;
+        }
+        address_space_stq_le(&cs->gic->dma_as, v.vptaddr + 0x3f8, prios,
+                             MEMTXATTRS_UNSPECIFIED, &result);
+        if (result != MEMTX_OK) {
+            return false;
+        }
+    } else {
+        state = deposit32(state, irq, 1, !clear);
+    }
+    address_space_stl_le(&cs->gic->dma_as, v.vptaddr + 0x3f0, state,
+                         MEMTXATTRS_UNSPECIFIED, &result);
+    gicv4_1_refresh(cs->gic, id);
+    return result == MEMTX_OK;
+}
+
+void gicv3_redist_vsgi_pending(GICv3CPUState *cs, int irq, bool level)
+{
+    gicv4_1_vsgi(cs, cs->gicr_vpendbaser, irq, false, !level, 0, false, false);
+}
+
+bool gicv4_1_vpe_move(GICv3CPUState *cs, uint16_t id, uint32_t rd,
+                    uint32_t doorbell, bool db)
+{
+    GICv41VPE v;
+    bool pending = false;
+    uint32_t old_rd, old_doorbell;
+    MemTxResult result;
+
+    if (!gicv4_1_vpe_read(cs, id, &v) || !v.valid ||
+        rd >= cs->gic->num_cpu || v.rdbase >= cs->gic->num_cpu ||
+        vpe_resident(cs->gic, id)) {
+        return false;
+    }
+    old_rd = v.rdbase;
+    old_doorbell = v.doorbell;
+    if (v.doorbell >= GICV3_LPI_INTID_START) {
+        uint64_t pt = cs->gic->cpu[v.rdbase].gicr_pendbaser &
+                      R_GICR_PENDBASER_PHYADDR_MASK;
+        uint8_t byte = address_space_ldub(&cs->gic->dma_as,
+            pt + v.doorbell / 8, MEMTXATTRS_UNSPECIFIED, &result);
+        if (result != MEMTX_OK) {
+            return false;
+        }
+        pending = extract32(byte, v.doorbell % 8, 1);
+    }
+    v.rdbase = rd;
+    v.doorbell = doorbell;
+    v.doorbell_enabled = db;
+    if (!gicv4_1_vpe_write(cs, id, &v)) {
+        return false;
+    }
+    if (pending) {
+        gicv3_redist_process_lpi(&cs->gic->cpu[old_rd], old_doorbell, 0);
+    }
+    if (pending && v.doorbell >= GICV3_LPI_INTID_START) {
+        gicv3_redist_process_lpi(&cs->gic->cpu[rd], v.doorbell, 1);
+    }
+    gicv4_1_refresh(cs->gic, id);
+    return true;
+}
+
+void gicv3_redist_update_vlpi_only(GICv3CPUState *cs)
 {
     uint64_t ptbase, ctbase, idbits;
 
     if (!FIELD_EX64(cs->gicr_vpendbaser, GICR_VPENDBASER, VALID)) {
         cs->hppvlpi.prio = 0xff;
         cs->hppvlpi.nmi = false;
+        return;
+    }
+    if (gicv3_has_v4_1(cs->gic)) {
+        GICv41VPE v;
+        uint64_t groups = cs->gicr_vpendbaser;
+
+        /* CPU masking must not let a disabled group hide another group. */
+        if (!(cs->ich_vmcr_el2 & ICH_VMCR_EL2_VENG0)) {
+            groups &= ~BIT_ULL(59);
+        }
+        if (!(cs->ich_vmcr_el2 & ICH_VMCR_EL2_VENG1)) {
+            groups &= ~BIT_ULL(58);
+        }
+        cs->hppvlpi.prio = 0xff;
+        if (gicv4_1_vpe_read(cs, cs->gicr_vpendbaser, &v) && v.valid) {
+            vpe_best(cs, &v, groups, &cs->hppvlpi);
+        }
         return;
     }
 
@@ -266,6 +573,44 @@ static void gicr_write_vpendbaser(GICv3CPUState *cs, uint64_t newval)
     bool oldvalid = FIELD_EX64(cs->gicr_vpendbaser, GICR_VPENDBASER, VALID);
     bool newvalid = FIELD_EX64(newval, GICR_VPENDBASER, VALID);
     bool pendinglast;
+
+    if (gicv3_has_v4_1(cs->gic)) {
+        GICv41VPE v;
+        uint16_t id = oldvalid ? cs->gicr_vpendbaser : newval;
+        bool mapped = gicv4_1_vpe_read(cs, id, &v) && v.valid &&
+                      v.rdbase < cs->gic->num_cpu;
+        if (oldvalid && newvalid) {
+            return;
+        }
+        newval &= MAKE_64BIT_MASK(58, 2) | MAKE_64BIT_MASK(61, 3) | 0xffff;
+        if (newvalid) {
+            if (!mapped || vpe_resident(cs->gic, id)) {
+                newval &= ~BIT_ULL(63);
+            } else {
+                if (v.doorbell >= GICV3_LPI_INTID_START) {
+                    gicv3_redist_process_lpi(&cs->gic->cpu[v.rdbase],
+                                             v.doorbell, 0);
+                }
+                v.doorbell_sent = false;
+                gicv4_1_vpe_write(cs, id, &v);
+                newval |= BIT_ULL(61);
+            }
+        } else if (oldvalid && mapped) {
+            PendingIrq hpp;
+
+            /* PendingLast is independent of the CPU interface masks. */
+            vpe_best(cs, &v, cs->gicr_vpendbaser, &hpp);
+            pendinglast = hpp.prio != 0xff;
+            v.doorbell_enabled = (newval & BIT_ULL(62)) &&
+                                 !(newval & BIT_ULL(61)) && !pendinglast;
+            v.doorbell_sent = false;
+            gicv4_1_vpe_write(cs, id, &v);
+            newval = deposit64(newval, 61, 1, pendinglast);
+        }
+        cs->gicr_vpendbaser = newval;
+        gicv3_redist_update_vlpi(cs);
+        return;
+    }
 
     /*
      * The DIRTY bit is read-only and for us is always zero;
@@ -317,6 +662,60 @@ static void gicr_write_vpendbaser(GICv3CPUState *cs, uint64_t newval)
     newval = FIELD_DP64(newval, GICR_VPENDBASER, PENDINGLAST, pendinglast);
     cs->gicr_vpendbaser = newval;
     gicv3_redist_update_vlpi(cs);
+}
+
+static void gicr_write_vpropbaser(GICv3CPUState *cs, uint64_t value)
+{
+    if (gicv3_has_v4_1(cs->gic)) {
+        if ((cs->gicr_vpropbaser & value) & BIT_ULL(63)) {
+            return;
+        }
+        value &= ~(BIT_ULL(62) | MAKE_64BIT_MASK(59, 3) | BIT_ULL(52));
+        value |= 3ULL << 59;
+        if (extract64(value, 53, 2) == 3) {
+            value = deposit64(value, 53, 2, 2);
+        }
+    }
+    cs->gicr_vpropbaser = value;
+}
+
+static void gicr_vsgi_query(GICv3CPUState *cs, uint16_t id)
+{
+    GICv41VPE v;
+    cs->gicr_vsgipendr = 0;
+    if (gicv4_1_vpe_read(cs, id, &v) && v.valid) {
+        cs->gicr_vsgipendr = address_space_lduw_le(&cs->gic->dma_as,
+            v.vptaddr + 0x3f0, MEMTXATTRS_UNSPECIFIED, NULL);
+    }
+}
+
+static void gicr_invalidate(GICv3CPUState *cs, hwaddr offset, uint64_t value)
+{
+    if (!gicv3_has_v4_1(cs->gic)) {
+        return;
+    }
+    if (value & BIT_ULL(63)) {
+        GICv41VPE v;
+        uint16_t id = extract64(value, 32, 16);
+        if (!gicv4_1_vpe_read(cs, id, &v) || !v.valid) {
+            return;
+        }
+        if (offset == GICR_INVALLR ||
+            ((uint32_t)value >= GICV3_LPI_INTID_START &&
+             (uint32_t)value < (1ULL << (v.vptsize + 1)))) {
+            gicv4_1_refresh(cs->gic, id);
+        }
+    } else {
+        uint32_t irq = value;
+        if (offset == GICR_INVLPIR &&
+            (irq < GICV3_LPI_INTID_START ||
+             irq >= (1ULL << (GICD_TYPER_IDBITS + 1)))) {
+            return;
+        }
+        for (int i = 0; i < cs->gic->num_cpu; i++) {
+            gicv3_redist_update_lpi(&cs->gic->cpu[i]);
+        }
+    }
 }
 
 static MemTxResult gicr_readb(GICv3CPUState *cs, hwaddr offset,
@@ -476,6 +875,12 @@ static MemTxResult gicr_readl(GICv3CPUState *cs, hwaddr offset,
     case GICR_VPENDBASER + 4:
         *data = extract64(cs->gicr_vpendbaser, 32, 32);
         return MEMTX_OK;
+    case GICR_VSGIPENDR:
+        *data = gicv3_has_v4_1(cs->gic) ? cs->gicr_vsgipendr : 0;
+        return MEMTX_OK;
+    case GICR_SYNCR:
+        *data = 0;
+        return MEMTX_OK;
     default:
         return MEMTX_ERROR;
     }
@@ -485,6 +890,16 @@ static MemTxResult gicr_writel(GICv3CPUState *cs, hwaddr offset,
                                uint64_t value, MemTxAttrs attrs)
 {
     switch (offset) {
+    case GICR_SETLPIR:
+    case GICR_CLRLPIR:
+        if (gicv3_has_v4_1(cs->gic)) {
+            gicv3_redist_process_lpi(cs, (uint32_t)value,
+                                     offset == GICR_SETLPIR);
+        }
+        return MEMTX_OK;
+    case GICR_INVLPIR:
+        gicr_invalidate(cs, offset, (uint32_t)value);
+        return MEMTX_OK;
     case GICR_CTLR:
         /* For our implementation, GICR_TYPER.DPGS is 0 and so all
          * the DPG bits are RAZ/WI. We don't do anything asynchronously,
@@ -631,16 +1046,22 @@ static MemTxResult gicr_writel(GICv3CPUState *cs, hwaddr offset,
          * prevent pre-v4 GIC from passing us offsets this high.
          */
     case GICR_VPROPBASER:
-        cs->gicr_vpropbaser = deposit64(cs->gicr_vpropbaser, 0, 32, value);
+        gicr_write_vpropbaser(cs, deposit64(cs->gicr_vpropbaser, 0, 32, value));
         return MEMTX_OK;
     case GICR_VPROPBASER + 4:
-        cs->gicr_vpropbaser = deposit64(cs->gicr_vpropbaser, 32, 32, value);
+        gicr_write_vpropbaser(cs, deposit64(cs->gicr_vpropbaser,
+                                          32, 32, value));
         return MEMTX_OK;
     case GICR_VPENDBASER:
         gicr_write_vpendbaser(cs, deposit64(cs->gicr_vpendbaser, 0, 32, value));
         return MEMTX_OK;
     case GICR_VPENDBASER + 4:
         gicr_write_vpendbaser(cs, deposit64(cs->gicr_vpendbaser, 32, 32, value));
+        return MEMTX_OK;
+    case GICR_VSGIR:
+        if (gicv3_has_v4_1(cs->gic)) {
+            gicr_vsgi_query(cs, value);
+        }
         return MEMTX_OK;
     default:
         return MEMTX_ERROR;
@@ -680,6 +1101,17 @@ static MemTxResult gicr_writell(GICv3CPUState *cs, hwaddr offset,
                                 uint64_t value, MemTxAttrs attrs)
 {
     switch (offset) {
+    case GICR_SETLPIR:
+    case GICR_CLRLPIR:
+        if (gicv3_has_v4_1(cs->gic)) {
+            gicv3_redist_process_lpi(cs, (uint32_t)value,
+                                     offset == GICR_SETLPIR);
+        }
+        return MEMTX_OK;
+    case GICR_INVLPIR:
+    case GICR_INVALLR:
+        gicr_invalidate(cs, offset, value);
+        return MEMTX_OK;
     case GICR_PROPBASER:
         cs->gicr_propbaser = value;
         return MEMTX_OK;
@@ -698,7 +1130,7 @@ static MemTxResult gicr_writell(GICv3CPUState *cs, hwaddr offset,
          * prevent pre-v4 GIC from passing us offsets this high.
          */
     case GICR_VPROPBASER:
-        cs->gicr_vpropbaser = value;
+        gicr_write_vpropbaser(cs, value);
         return MEMTX_OK;
     case GICR_VPENDBASER:
         gicr_write_vpendbaser(cs, value);
@@ -1030,6 +1462,11 @@ void gicv3_redist_vlpi_pending(GICv3CPUState *cs, int irq, int level)
      * the irq is in range.
      */
     uint64_t vptbase, ctbase;
+
+    if (gicv3_has_v4_1(cs->gic)) {
+        gicv4_1_vlpi(cs, cs->gicr_vpendbaser, irq, level);
+        return;
+    }
 
     vptbase = FIELD_EX64(cs->gicr_vpendbaser, GICR_VPENDBASER, PHYADDR) << 16;
 

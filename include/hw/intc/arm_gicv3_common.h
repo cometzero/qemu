@@ -155,6 +155,8 @@ struct GICv3CPUState {
     uint8_t gicr_ipriorityr[GIC_INTERNAL];
     /* VLPI_base page registers */
     uint64_t gicr_vpropbaser;
+    uint32_t gicr_vsgipendr;
+    bool gicv41_migration_seen;
     uint64_t gicr_vpendbaser;
 
     /* CPU interface */
@@ -236,6 +238,7 @@ struct GICv3State {
     uint32_t num_cpu;
     uint32_t num_irq;
     uint32_t revision;
+    uint32_t minor_revision;
     uint32_t maint_irq;
     bool lpi_enable;
     bool nmi_support;

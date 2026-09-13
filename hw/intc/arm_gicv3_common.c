@@ -126,6 +126,17 @@ static int vmstate_gicv3_cpu_pre_load(void *opaque)
     * our reset value).
     */
     cs->icc_sre_el1 = 0x7;
+    cs->gicv41_migration_seen = false;
+    return 0;
+}
+
+static int vmstate_gicv3_cpu_post_load(void *opaque, int version_id)
+{
+    GICv3CPUState *cs = opaque;
+    if (cs->gicv41_migration_seen != gicv3_has_v4_1(cs->gic)) {
+        error_report("GICv4.1 migration requires matching GIC versions");
+        return -EINVAL;
+    }
     return 0;
 }
 
@@ -153,6 +164,35 @@ static bool gicv4_needed(void *opaque)
 
     return cs->gic->revision > 3;
 }
+
+static bool gicv41_needed(void *opaque)
+{
+    GICv3CPUState *cs = opaque;
+    return gicv3_has_v4_1(cs->gic);
+}
+
+static int gicv41_post_load(void *opaque, int version_id)
+{
+    GICv3CPUState *cs = opaque;
+    if (!gicv3_has_v4_1(cs->gic)) {
+        error_report("Cannot load GICv4.1 state on an older GIC");
+        return -EINVAL;
+    }
+    cs->gicv41_migration_seen = true;
+    return 0;
+}
+
+static const VMStateDescription vmstate_gicv41 = {
+    .name = "arm_gicv3_cpu/v4_1",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = gicv41_needed,
+    .post_load = gicv41_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(gicr_vsgipendr, GICv3CPUState),
+        VMSTATE_END_OF_LIST()
+    }
+};
 
 const VMStateDescription vmstate_gicv3_gicv4 = {
     .name = "arm_gicv3_cpu/gicv4",
@@ -189,6 +229,7 @@ static const VMStateDescription vmstate_gicv3_cpu = {
     .version_id = 1,
     .minimum_version_id = 1,
     .pre_load = vmstate_gicv3_cpu_pre_load,
+    .post_load = vmstate_gicv3_cpu_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(level, GICv3CPUState),
         VMSTATE_UINT32(gicr_ctlr, GICv3CPUState),
@@ -216,6 +257,7 @@ static const VMStateDescription vmstate_gicv3_cpu = {
         &vmstate_gicv3_cpu_virt,
         &vmstate_gicv3_cpu_sre_el1,
         &vmstate_gicv3_gicv4,
+        &vmstate_gicv41,
         &vmstate_gicv3_cpu_nmi,
         NULL
     }
@@ -385,6 +427,10 @@ static void arm_gicv3_common_realize(DeviceState *dev, Error **errp)
         error_setg(errp, "unsupported GIC revision %d", s->revision);
         return;
     }
+    if (s->minor_revision && !gicv3_has_v4_1(s)) {
+        error_setg(errp, "minor-revision 1 requires GIC revision 4");
+        return;
+    }
 
     if (s->num_irq > GICV3_MAXIRQ) {
         error_setg(errp,
@@ -476,6 +522,13 @@ static void arm_gicv3_common_realize(DeviceState *dev, Error **errp)
                 s->cpu[i].gicr_typer |= GICR_TYPER_VLPIS;
             }
         }
+        if (gicv3_has_v4_1(s)) {
+            /* One CommonLPIAff group, vPEID residency and direct vSGIs. */
+            s->cpu[i].gicr_typer &= ~GICR_TYPER_COMMONLPIAFF;
+            /* Pending-table parsing is synchronous, so Dirty reads zero. */
+            s->cpu[i].gicr_typer |= (1U << 26) | (1U << 7) | (1U << 2) |
+                                  GICR_TYPER_DIRECTLPI;
+        }
     }
 
     /*
@@ -511,6 +564,10 @@ static void arm_gicv3_common_reset_hold(Object *obj, ResetType type)
         cs->gicr_propbaser = 0;
         cs->gicr_pendbaser = 0;
         cs->gicr_vpropbaser = 0;
+        if (gicv3_has_v4_1(s)) {
+            cs->gicr_vpropbaser = 3ULL << 59;
+        }
+        cs->gicr_vsgipendr = 0;
         cs->gicr_vpendbaser = 0;
         /* If we're resetting a TZ-aware GIC as if secure firmware
          * had set it up ready to start a kernel in non-secure, we
@@ -605,6 +662,7 @@ static const Property arm_gicv3_common_properties[] = {
     DEFINE_PROP_UINT32("num-cpu", GICv3State, num_cpu, 1),
     DEFINE_PROP_UINT32("num-irq", GICv3State, num_irq, 32),
     DEFINE_PROP_UINT32("revision", GICv3State, revision, 3),
+    DEFINE_PROP_UINT32("minor-revision", GICv3State, minor_revision, 0),
     DEFINE_PROP_BOOL("has-lpi", GICv3State, lpi_enable, 0),
     DEFINE_PROP_BOOL("has-nmi", GICv3State, nmi_support, 0),
     DEFINE_PROP_BOOL("has-security-extensions", GICv3State, security_extn, 0),

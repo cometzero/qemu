@@ -118,6 +118,32 @@
 /* VLPI redistributor registers, offsets from VLPI_base */
 #define GICR_VPROPBASER       (GICR_VLPI_OFFSET + 0x70)
 #define GICR_VPENDBASER       (GICR_VLPI_OFFSET + 0x78)
+#define GICR_VSGIR           (GICR_VLPI_OFFSET + 0x80)
+#define GICR_VSGIPENDR       (GICR_VLPI_OFFSET + 0x88)
+
+static inline bool gicv3_has_v4_1(const GICv3State *s)
+{
+    return s->revision == 4 && s->minor_revision == 1;
+}
+
+typedef struct GICv41VPE {
+    uint64_t vptaddr, vconfaddr;
+    uint32_t rdbase, doorbell;
+    uint8_t vptsize;
+    bool valid, doorbell_enabled, doorbell_sent;
+} GICv41VPE;
+
+bool gicv4_1_vpe_read(GICv3CPUState *cs, uint16_t id, GICv41VPE *v);
+bool gicv4_1_vpe_write(GICv3CPUState *cs, uint16_t id,
+                     const GICv41VPE *v);
+bool gicv4_1_vpe_move(GICv3CPUState *cs, uint16_t id, uint32_t rd,
+                    uint32_t doorbell, bool db);
+bool gicv4_1_vlpi(GICv3CPUState *cs, uint16_t id, int irq, bool level);
+bool gicv4_1_vsgi(GICv3CPUState *cs, uint16_t id, int irq, bool config,
+                 bool clear, uint8_t priority, bool enable, bool group);
+void gicv4_1_refresh(GICv3State *s, uint16_t id);
+void gicv3_redist_update_vlpi_only(GICv3CPUState *cs);
+void gicv3_redist_vsgi_pending(GICv3CPUState *cs, int irq, bool level);
 
 #define GICR_CTLR_ENABLE_LPIS        (1U << 0)
 #define GICR_CTLR_CES                (1U << 1)
@@ -227,6 +253,7 @@ FIELD(GICR_VPENDBASER, VALID, 63, 1)
 #define ICH_HCR_EL2_VGRP0DIE (1U << 5)
 #define ICH_HCR_EL2_VGRP1EIE (1U << 6)
 #define ICH_HCR_EL2_VGRP1DIE (1U << 7)
+#define ICH_HCR_EL2_VSGIEOICOUNT (1U << 8)
 #define ICH_HCR_EL2_TC (1U << 10)
 #define ICH_HCR_EL2_TALL0 (1U << 11)
 #define ICH_HCR_EL2_TALL1 (1U << 12)

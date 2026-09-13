@@ -36,6 +36,9 @@
 #include "cpregs.h"
 #include "target/arm/gtimer.h"
 #include "qemu/plugin.h"
+#ifndef CONFIG_USER_ONLY
+#include "hw/intc/arm_gicv3_common.h"
+#endif
 
 static void switch_mode(CPUARMState *env, int mode);
 #ifndef CONFIG_USER_ONLY
@@ -5411,7 +5414,12 @@ static uint64_t id_aa64pfr0_read(CPUARMState *env, const ARMCPRegInfo *ri)
     uint64_t pfr0 = GET_IDREG(&cpu->isar, ID_AA64PFR0);
 
     if (env->gicv3state) {
-        pfr0 = FIELD_DP64(pfr0, ID_AA64PFR0, GIC, 1);
+        GICv3CPUState *cs = env->gicv3state;
+        GICv3State *gic = cs->gic;
+        int gic_version = gic->revision == 4 && gic->minor_revision == 1 ?
+                          3 : 1;
+
+        pfr0 = FIELD_DP64(pfr0, ID_AA64PFR0, GIC, gic_version);
     }
     return pfr0;
 }

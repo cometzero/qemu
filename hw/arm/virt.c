@@ -1439,6 +1439,7 @@ static void create_gicv3(VirtMachineState *vms, MemoryRegion *mem)
 
     vms->gic = qdev_new(gicv3_class_name());
     qdev_prop_set_uint32(vms->gic, "revision", revision);
+    qdev_prop_set_uint32(vms->gic, "minor-revision", vms->gic_minor_revision);
     qdev_prop_set_uint32(vms->gic, "num-cpu", smp_cpus);
     /*
      * Note that the num-irq property counts both internal and external
@@ -2610,6 +2611,12 @@ static void virt_set_memmap(VirtMachineState *vms, int pa_bits)
     for (i = 0; i < ARRAY_SIZE(base_memmap); i++) {
         vms->memmap[i] = base_memmap[i];
     }
+    if (vms->gic_minor_revision) {
+        /* GICv4.1 adds an ITS vSGI page, followed by a reserved page. */
+        vms->memmap[VIRT_GIC_ITS].size = 0x40000;
+        vms->memmap[VIRT_GIC_REDIST].base = 0x080c0000;
+        vms->memmap[VIRT_GIC_REDIST].size = 0x00f40000;
+    }
 
     if (ms->ram_slots > ACPI_MAX_RAM_SLOTS) {
         error_report("unsupported number of memory slots: %"PRIu64,
@@ -3047,6 +3054,12 @@ static void machvirt_init(MachineState *machine)
      */
     finalize_gic_version(vms);
     finalize_msi_controller(vms);
+    if (vms->gic_minor_revision &&
+        (!tcg_enabled() || vms->gic_version != VIRT_GIC_VERSION_4 ||
+         vms->msi_controller != VIRT_MSI_CTRL_ITS || !vms->tcg_its)) {
+        error_report("gic-version=4.1 requires TCG, virtualization=on and ITS");
+        exit(1);
+    }
 
     if (vms->npu_v01) {
         if (vms->iommu != VIRT_IOMMU_SMMUV3) {
@@ -3911,7 +3924,7 @@ static char *virt_get_gic_version(Object *obj, Error **errp)
         val = "x-5";
         break;
     case VIRT_GIC_VERSION_4:
-        val = "4";
+        val = vms->gic_minor_revision ? "4.1" : "4";
         break;
     case VIRT_GIC_VERSION_3:
         val = "3";
@@ -3927,8 +3940,12 @@ static void virt_set_gic_version(Object *obj, const char *value, Error **errp)
 {
     VirtMachineState *vms = VIRT_MACHINE(obj);
 
+    vms->gic_minor_revision = 0;
     if (!strcmp(value, "x-5")) {
         vms->gic_version = VIRT_GIC_VERSION_5;
+    } else if (!strcmp(value, "4.1")) {
+        vms->gic_version = VIRT_GIC_VERSION_4;
+        vms->gic_minor_revision = 1;
     } else if (!strcmp(value, "4")) {
         vms->gic_version = VIRT_GIC_VERSION_4;
     } else if (!strcmp(value, "3")) {
@@ -3941,7 +3958,7 @@ static void virt_set_gic_version(Object *obj, const char *value, Error **errp)
         vms->gic_version = VIRT_GIC_VERSION_MAX; /* Will probe later */
     } else {
         error_setg(errp, "Invalid gic-version value");
-        error_append_hint(errp, "Valid values are 2, 3, 4, x-5, host, and max.\n");
+        error_append_hint(errp, "Valid values are 2, 3, 4, 4.1, x-5, host, and max.\n");
     }
 }
 

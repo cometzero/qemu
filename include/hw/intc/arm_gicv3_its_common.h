@@ -30,6 +30,8 @@
 #define ITS_CONTROL_SIZE 0x10000
 #define ITS_TRANS_SIZE   0x10000
 #define ITS_SIZE         (ITS_CONTROL_SIZE + ITS_TRANS_SIZE)
+#define ITS_SGI_SIZE     0x10000
+#define GITS_SGIR        0x20
 
 #define GITS_CTLR        0x0
 #define GITS_IIDR        0x4
@@ -60,6 +62,7 @@ struct GICv3ITSState {
     MemoryRegion iomem_main;
     MemoryRegion iomem_its_cntrl;
     MemoryRegion iomem_its_translation;
+    MemoryRegion iomem_its_sgi;
 
     GICv3State *gicv3;
 

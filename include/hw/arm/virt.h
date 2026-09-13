@@ -186,6 +186,7 @@ struct VirtMachineState {
     bool second_ns_uart_present;
     OnOffAuto acpi;
     VirtGICType gic_version;
+    uint32_t gic_minor_revision;
     VirtIOMMUType iommu;
     bool default_bus_bypass_iommu;
     VirtMSIControllerType msi_controller;

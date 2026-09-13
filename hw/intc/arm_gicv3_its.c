@@ -20,6 +20,18 @@
 #include "qom/object.h"
 #include "qapi/error.h"
 
+/* GICv4.1 additions to the virtual ITS command set. */
+#define GITS_CMD_VSGI 0x23
+#define GITS_CMD_INVDB 0x2e
+FIELD(GITS_TYPER, VSGI, 39, 1)
+FIELD(GITS_TYPER, VMAPP, 40, 1)
+FIELD(GITS_TYPER, NID, 43, 1)
+FIELD(VSGI_0, ENABLE, 8, 1)
+FIELD(VSGI_0, CLEAR, 9, 1)
+FIELD(VSGI_0, GROUP, 10, 1)
+FIELD(VSGI_0, PRIORITY, 20, 4)
+FIELD(VSGI_0, INTID, 32, 4)
+
 typedef struct GICv3ITSClass GICv3ITSClass;
 /* This is reusing the GICv3ITSState typedef from ARM_GICV3_ITS_COMMON */
 DECLARE_OBJ_CHECKERS(GICv3ITSState, GICv3ITSClass,
@@ -331,7 +343,7 @@ static MemTxResult get_vte(GICv3ITSState *s, uint32_t vpeid, VTEntry *vte)
         /* No L2 table entry, i.e. no valid VTE, or a memory error */
         vte->valid = false;
         trace_gicv3_its_vte_read_fault(vpeid);
-        return MEMTX_OK;
+        return res;
     }
     vteval = address_space_ldq_le(as, entry_addr, MEMTXATTRS_UNSPECIFIED, &res);
     if (res != MEMTX_OK) {
@@ -342,6 +354,17 @@ static MemTxResult get_vte(GICv3ITSState *s, uint32_t vpeid, VTEntry *vte)
     vte->vptsize = FIELD_EX64(vteval, VTE, VPTSIZE);
     vte->vptaddr = FIELD_EX64(vteval, VTE, VPTADDR);
     vte->rdbase = FIELD_EX64(vteval, VTE, RDBASE);
+    if (vte->valid && gicv3_has_v4_1(s->gicv3)) {
+        GICv41VPE v;
+
+        if (!gicv4_1_vpe_read(&s->gicv3->cpu[0], vpeid, &v)) {
+            return MEMTX_ERROR;
+        }
+        vte->valid = v.valid;
+        vte->rdbase = v.rdbase;
+        vte->vptaddr = v.vptaddr >> 16;
+        vte->vptsize = v.vptsize;
+    }
     trace_gicv3_its_vte_read(vpeid, vte->valid, vte->vptsize,
                              vte->vptaddr, vte->rdbase);
     return res;
@@ -456,7 +479,8 @@ static ItsCmdResult lookup_vte(GICv3ITSState *s, const char *who,
         return CMD_CONTINUE;
     }
 
-    if (vte->rdbase >= s->gicv3->num_cpu) {
+    if (vte->rdbase >= s->gicv3->num_cpu ||
+        vte->vptsize > FIELD_EX64(s->typer, GITS_TYPER, IDBITS)) {
         return CMD_CONTINUE;
     }
     return CMD_CONTINUE_OK;
@@ -498,6 +522,10 @@ static ItsCmdResult process_its_cmd_virt(GICv3ITSState *s, const ITEntry *ite,
      * For QEMU the actual pending of the vLPI is handled in the
      * redistributor code
      */
+    if (gicv3_has_v4_1(s->gicv3)) {
+        return gicv4_1_vlpi(&s->gicv3->cpu[vte.rdbase], ite->vpeid,
+                            ite->intid, irqlevel) ? CMD_CONTINUE_OK : CMD_STALL;
+    }
     gicv3_redist_process_vlpi(&s->gicv3->cpu[vte.rdbase], ite->intid,
                               vte.vptaddr << 16, ite->doorbell, irqlevel);
     return CMD_CONTINUE_OK;
@@ -550,7 +578,7 @@ static ItsCmdResult do_process_its_cmd(GICv3ITSState *s, uint32_t devid,
         i.valid = false;
         return update_ite(s, eventid, &dte, &i) ? CMD_CONTINUE_OK : CMD_STALL;
     }
-    return CMD_CONTINUE_OK;
+    return cmdres;
 }
 
 static ItsCmdResult process_its_cmd(GICv3ITSState *s, const uint64_t *cmdpkt,
@@ -662,6 +690,9 @@ static ItsCmdResult process_vmapti(GICv3ITSState *s, const uint64_t *cmdpkt,
     eventid = FIELD_EX64(cmdpkt[1], VMAPTI_1, EVENTID);
     vpeid = FIELD_EX64(cmdpkt[1], VMAPTI_1, VPEID);
     doorbell = FIELD_EX64(cmdpkt[2], VMAPTI_2, DOORBELL);
+    if (gicv3_has_v4_1(s->gicv3)) {
+        doorbell = INTID_SPURIOUS; /* GITS_TYPER.nID == 1 */
+    }
     if (ignore_vintid) {
         vintid = eventid;
         trace_gicv3_its_cmd_vmapi(devid, eventid, vpeid, doorbell);
@@ -1006,6 +1037,26 @@ static ItsCmdResult process_vmapp(GICv3ITSState *s, const uint64_t *cmdpkt)
         return CMD_CONTINUE;
     }
 
+    if (gicv3_has_v4_1(s->gicv3)) {
+        GICv41VPE v = {};
+        bool alloc = FIELD_EX64(cmdpkt[0], VMAPP_0, ALLOC);
+
+        v.valid = vte.valid;
+        v.rdbase = vte.rdbase;
+        v.vptaddr = vte.vptaddr << 16;
+        v.vconfaddr = FIELD_EX64(cmdpkt[0], VMAPP_0, VCONFADDR) << 16;
+        v.vptsize = vte.vptsize;
+        v.doorbell = FIELD_EX64(cmdpkt[1], VMAPP_1, DEFAULT_DOORBELL);
+        v.doorbell_enabled = true;
+        if (v.valid && (!valid_doorbell(v.doorbell) || v.vptsize < 13)) {
+            return CMD_CONTINUE;
+        }
+        /* PTZ is only a hint: without a cache we always read guest RAM. */
+        if (alloc && !gicv4_1_vpe_write(&s->gicv3->cpu[0], vpeid, &v)) {
+            return CMD_STALL;
+        }
+        gicv4_1_refresh(s->gicv3, vpeid);
+    }
     return update_vte(s, vpeid, &vte) ? CMD_CONTINUE_OK : CMD_STALL;
 }
 
@@ -1070,6 +1121,24 @@ static ItsCmdResult process_vmovp(GICv3ITSState *s, const uint64_t *cmdpkt)
         return CMD_CONTINUE;
     }
 
+    if (gicv3_has_v4_1(s->gicv3)) {
+        VTEntry vte = {};
+        uint32_t doorbell = FIELD_EX64(cmdpkt[3], VMOVP_3, DEFAULT_DOORBELL);
+        ItsCmdResult result = lookup_vte(s, __func__, cbdata.vpeid, &vte);
+
+        if (result != CMD_CONTINUE_OK) {
+            return result;
+        }
+        if (!valid_doorbell(doorbell)) {
+            return CMD_CONTINUE;
+        }
+        if (!gicv4_1_vpe_move(&s->gicv3->cpu[0], cbdata.vpeid,
+                              cbdata.rdbase, doorbell,
+                              FIELD_EX64(cmdpkt[2], VMOVP_2, DB))) {
+            return CMD_STALL;
+        }
+    }
+
     /*
      * Our ITS implementation reports GITS_TYPER.VMOVP == 1, which means
      * that when the VMOVP command is executed on an ITS to change the
@@ -1099,6 +1168,9 @@ static ItsCmdResult process_vmovi(GICv3ITSState *s, const uint64_t *cmdpkt)
     vpeid = FIELD_EX64(cmdpkt[1], VMOVI_1, VPEID);
     doorbell_valid = FIELD_EX64(cmdpkt[2], VMOVI_2, D);
     doorbell = FIELD_EX64(cmdpkt[2], VMOVI_2, DOORBELL);
+    if (gicv3_has_v4_1(s->gicv3)) {
+        doorbell_valid = false; /* GITS_TYPER.nID == 1 */
+    }
 
     trace_gicv3_its_cmd_vmovi(devid, eventid, vpeid, doorbell_valid, doorbell);
 
@@ -1137,7 +1209,6 @@ static ItsCmdResult process_vmovi(GICv3ITSState *s, const uint64_t *cmdpkt)
         return CMD_CONTINUE;
     }
 
-    ite.vpeid = vpeid;
     if (doorbell_valid) {
         ite.doorbell = doorbell;
     }
@@ -1148,15 +1219,36 @@ static ItsCmdResult process_vmovi(GICv3ITSState *s, const uint64_t *cmdpkt)
      * same pending table for source and destination.
      */
     if (old_vte.vptaddr != new_vte.vptaddr) {
-        gicv3_redist_mov_vlpi(&s->gicv3->cpu[old_vte.rdbase],
+        if (gicv3_has_v4_1(s->gicv3)) {
+            MemTxResult res;
+            uint8_t pending = address_space_ldub(&s->gicv3->dma_as,
+                (old_vte.vptaddr << 16) + ite.intid / 8,
+                MEMTXATTRS_UNSPECIFIED, &res);
+
+            if (res != MEMTX_OK) {
+                return CMD_STALL;
+            }
+            if (pending & (1 << (ite.intid % 8))) {
+                /* Set destination first so a failed DMA cannot lose the LPI. */
+                if (!gicv4_1_vlpi(&s->gicv3->cpu[new_vte.rdbase], vpeid,
+                                  ite.intid, true) ||
+                    !gicv4_1_vlpi(&s->gicv3->cpu[old_vte.rdbase], ite.vpeid,
+                                  ite.intid, false)) {
+                    return CMD_STALL;
+                }
+            }
+        } else {
+            gicv3_redist_mov_vlpi(&s->gicv3->cpu[old_vte.rdbase],
                               old_vte.vptaddr << 16,
                               &s->gicv3->cpu[new_vte.rdbase],
                               new_vte.vptaddr << 16,
                               ite.intid,
                               ite.doorbell);
+        }
     }
 
     /* Update the ITE to the new VPEID and possibly doorbell values */
+    ite.vpeid = vpeid;
     return update_ite(s, eventid, &dte, &ite) ? CMD_CONTINUE_OK : CMD_STALL;
 }
 
@@ -1179,8 +1271,52 @@ static ItsCmdResult process_vinvall(GICv3ITSState *s, const uint64_t *cmdpkt)
         return cmdres;
     }
 
-    gicv3_redist_vinvall(&s->gicv3->cpu[vte.rdbase], vte.vptaddr << 16);
+    if (gicv3_has_v4_1(s->gicv3)) {
+        gicv4_1_refresh(s->gicv3, vpeid);
+    } else {
+        gicv3_redist_vinvall(&s->gicv3->cpu[vte.rdbase], vte.vptaddr << 16);
+    }
     return CMD_CONTINUE_OK;
+}
+
+static ItsCmdResult process_vsgi(GICv3ITSState *s, const uint64_t *cmdpkt)
+{
+    VTEntry vte = {};
+    uint16_t vpeid = extract64(cmdpkt[1], 32, 16);
+    ItsCmdResult result;
+
+    if (!gicv3_has_v4_1(s->gicv3)) {
+        return CMD_CONTINUE;
+    }
+    result = lookup_vte(s, __func__, vpeid, &vte);
+    if (result != CMD_CONTINUE_OK) {
+        return result;
+    }
+    return gicv4_1_vsgi(&s->gicv3->cpu[vte.rdbase], vpeid,
+                        FIELD_EX64(cmdpkt[0], VSGI_0, INTID),
+                        !FIELD_EX64(cmdpkt[0], VSGI_0, CLEAR),
+                        FIELD_EX64(cmdpkt[0], VSGI_0, CLEAR),
+                        FIELD_EX64(cmdpkt[0], VSGI_0, PRIORITY) << 4,
+                        FIELD_EX64(cmdpkt[0], VSGI_0, ENABLE),
+                        FIELD_EX64(cmdpkt[0], VSGI_0, GROUP)) ?
+           CMD_CONTINUE_OK : CMD_STALL;
+}
+
+static ItsCmdResult process_invdb(GICv3ITSState *s, const uint64_t *cmdpkt)
+{
+    VTEntry vte = {};
+    uint16_t vpeid = extract64(cmdpkt[1], 32, 16);
+    ItsCmdResult result;
+
+    if (!gicv3_has_v4_1(s->gicv3)) {
+        return CMD_CONTINUE;
+    }
+    result = lookup_vte(s, __func__, vpeid, &vte);
+    if (result == CMD_CONTINUE_OK) {
+        /* No doorbell configuration cache; refresh physical LPI priority. */
+        gicv3_redist_update_lpi(&s->gicv3->cpu[vte.rdbase]);
+    }
+    return result;
 }
 
 static ItsCmdResult process_inv(GICv3ITSState *s, const uint64_t *cmdpkt)
@@ -1229,8 +1365,12 @@ static ItsCmdResult process_inv(GICv3ITSState *s, const uint64_t *cmdpkt)
                           __func__, ite.intid);
             return CMD_CONTINUE;
         }
-        gicv3_redist_inv_vlpi(&s->gicv3->cpu[vte.rdbase], ite.intid,
-                              vte.vptaddr << 16);
+        if (gicv3_has_v4_1(s->gicv3)) {
+            gicv4_1_refresh(s->gicv3, ite.vpeid);
+        } else {
+            gicv3_redist_inv_vlpi(&s->gicv3->cpu[vte.rdbase], ite.intid,
+                                  vte.vptaddr << 16);
+        }
         break;
     default:
         g_assert_not_reached();
@@ -1386,6 +1526,12 @@ static void process_cmdq(GICv3ITSState *s)
             break;
         case GITS_CMD_VINVALL:
             result = process_vinvall(s, cmdpkt);
+            break;
+        case GITS_CMD_VSGI:
+            result = process_vsgi(s, cmdpkt);
+            break;
+        case GITS_CMD_INVDB:
+            result = process_invdb(s, cmdpkt);
             break;
         default:
             trace_gicv3_its_cmd_unknown(cmd);
@@ -1919,6 +2065,43 @@ static const MemoryRegionOps gicv3_its_translation_ops = {
     .endianness = DEVICE_LITTLE_ENDIAN,
 };
 
+static MemTxResult gicv4_1_its_sgi_read(void *opaque, hwaddr offset,
+                                      uint64_t *data, unsigned size,
+                                      MemTxAttrs attrs)
+{
+    *data = 0;
+    return MEMTX_OK;
+}
+
+static MemTxResult gicv4_1_its_sgi_write(void *opaque, hwaddr offset,
+                                       uint64_t data, unsigned size,
+                                       MemTxAttrs attrs)
+{
+    GICv3ITSState *s = opaque;
+    VTEntry vte = {};
+    uint16_t id = extract64(data, 32, 16);
+
+    if (offset == GITS_SGIR && size == 8 &&
+        (s->ctlr & R_GITS_CTLR_ENABLED_MASK) &&
+        lookup_vte(s, __func__, id, &vte) == CMD_CONTINUE_OK) {
+        if (!gicv4_1_vsgi(&s->gicv3->cpu[vte.rdbase], id, data & 15,
+                          false, false, 0, false, false)) {
+            qemu_log_mask(LOG_GUEST_ERROR, "ITS SGIR: vPE table DMA fault\n");
+        }
+    }
+    return MEMTX_OK;
+}
+
+static const MemoryRegionOps gicv4_1_its_sgi_ops = {
+    .read_with_attrs = gicv4_1_its_sgi_read,
+    .write_with_attrs = gicv4_1_its_sgi_write,
+    .valid.min_access_size = 8,
+    .valid.max_access_size = 8,
+    .impl.min_access_size = 8,
+    .impl.max_access_size = 8,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
+
 static void gicv3_arm_its_realize(DeviceState *dev, Error **errp)
 {
     GICv3ITSState *s = ARM_GICV3_ITS_COMMON(dev);
@@ -1934,6 +2117,12 @@ static void gicv3_arm_its_realize(DeviceState *dev, Error **errp)
     gicv3_add_its(s->gicv3, dev);
 
     gicv3_its_init_mmio(s, &gicv3_its_control_ops, &gicv3_its_translation_ops);
+    if (gicv3_has_v4_1(s->gicv3)) {
+        memory_region_init_io(&s->iomem_its_sgi, OBJECT(s),
+                              &gicv4_1_its_sgi_ops, s, "vsgi", ITS_SGI_SIZE);
+        memory_region_add_subregion(&s->iomem_main, ITS_SIZE,
+                                    &s->iomem_its_sgi);
+    }
 
     /* set the ITS default features supported */
     s->typer = FIELD_DP64(s->typer, GITS_TYPER, PHYSICAL, 1);
@@ -1947,6 +2136,11 @@ static void gicv3_arm_its_realize(DeviceState *dev, Error **errp)
         /* Our VMOVP handles cross-ITS synchronization itself */
         s->typer = FIELD_DP64(s->typer, GITS_TYPER, VMOVP, 1);
         s->typer = FIELD_DP64(s->typer, GITS_TYPER, VIRTUAL, 1);
+    }
+    if (gicv3_has_v4_1(s->gicv3)) {
+        s->typer = FIELD_DP64(s->typer, GITS_TYPER, VSGI, 1);
+        s->typer = FIELD_DP64(s->typer, GITS_TYPER, VMAPP, 1);
+        s->typer = FIELD_DP64(s->typer, GITS_TYPER, NID, 1);
     }
 }
 

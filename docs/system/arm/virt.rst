@@ -164,6 +164,10 @@ gic-version
     GICv3. This allows up to 512 CPUs.
   ``4``
     GICv4. Requires ``virtualization`` to be ``on``; allows up to 317 CPUs.
+  ``4.1``
+    GICv4.1 with direct virtual SGIs, vPE residency and default doorbells.
+    Requires TCG, ``virtualization=on`` and an ITS. The ITS vSGI page is
+    at ``0x080a0000`` and the first Redistributor starts at ``0x080c0000``.
   ``x-5``
     GICv5 (experimental). This is an experimental emulation of the GICv5,
     based on the EAC release of the GICv5 architecture specification.
