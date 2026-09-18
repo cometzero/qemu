@@ -568,6 +568,3 @@ ExportedFct('set_iommu_attrs_to_index_cb', 'void',
 ExportedFct('set_iommu_num_indexes_cb', 'void',
         [ 'LibQemuIOMMUNumIndexesFn', 'void *' ],
         priv = 'libqemu_set_iommu_num_indexes_cb')
-# Append new exports to retain the offsets of existing table entries.
-ExportedFct('set_cpu_exec_entry_cb', 'void', [ 'LibQemuCpuExecEntryFn', 'void *' ],
-        priv = 'libqemu_set_cpu_exec_entry_cb')
