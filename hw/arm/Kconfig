@@ -166,6 +166,17 @@ config ZENA_CSS
     select PL031
     select VIRTIO_MMIO
 
+config ZENA_CSS_RSE
+    bool
+    default y
+    depends on TCG && ARM
+    select ARM_V7M
+    select PL011
+    select TZ_MPC
+    select TZ_PPC
+    select SSE_COUNTER
+    select SSE_TIMER
+
 config SBSA_REF
     bool
     default y
