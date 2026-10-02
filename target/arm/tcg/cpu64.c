@@ -1597,7 +1597,65 @@ void aarch64_max_v9_tcg_initfn(Object *obj)
                         cpu_max_set_l0gptsz, NULL, NULL);
 }
 
+/*
+ * Standalone Zena CPU profile: 40-bit PA, 32 MPU regions at each EL,
+ * PMSA-only. RAS/error injection, PMU, TCM and the optional EL1 VMSA are
+ * not advertised by this initial model.
+ */
+static void cortex_r82ae_initfn(Object *obj)
+{
+    ARMCPU *cpu = ARM_CPU(obj);
+    ARMISARegisters *isar = &cpu->isar;
+
+    cpu->dtb_compatible = "arm,cortex-r82ae";
+    set_feature(&cpu->env, ARM_FEATURE_V8);
+    set_feature(&cpu->env, ARM_FEATURE_AARCH64);
+    set_feature(&cpu->env, ARM_FEATURE_EL2);
+    set_feature(&cpu->env, ARM_FEATURE_PMSA);
+    set_feature(&cpu->env, ARM_FEATURE_PMSA_AARCH64);
+    set_feature(&cpu->env, ARM_FEATURE_NEON);
+    set_feature(&cpu->env, ARM_FEATURE_NEON_TRAPS);
+    set_feature(&cpu->env, ARM_FEATURE_GENERIC_TIMER);
+    SET_IDREG(isar, MIDR, 0x410fd141); /* Cortex-R82AE r0p1 */
+    SET_IDREG(isar, REVIDR, 0);
+    cpu->ctr = 0x8444c004;
+    cpu->reset_sctlr = 0x30c50830;
+    cpu->pmsav7_dregion = 32;
+    cpu->pmsav8r_hdregion = 32;
+
+    /* A64-only EL0/1/2, Secure EL2, FP16/AdvSIMD and GIC CPU interface. */
+    SET_IDREG(isar, ID_AA64PFR0, 0x1101001001110111ULL);
+    SET_IDREG(isar, ID_AA64PFR1, 0);
+    /* Debug v8, six breakpoints and four watchpoints; no PMU/trace. */
+    SET_IDREG(isar, ID_AA64DFR0, 0x10305006);
+    SET_IDREG(isar, ID_AA64DFR1, 0);
+    /* TLB maintenance, FlagM, FHM, dot product, RDM, LSE and CRC32. */
+    SET_IDREG(isar, ID_AA64ISAR0, 0x0211100010210000ULL);
+    SET_IDREG(isar, ID_AA64ISAR1, 0x00100001); /* SB and DPB */
+    SET_IDREG(isar, ID_AA64ISAR2, 0);
+    /* MSA=15, MSA_frac=1: PMSAv8-64, without EL1 VMSA; PA=40. */
+    SET_IDREG(isar, ID_AA64MMFR0, 0x001f000000101122ULL);
+    SET_IDREG(isar, ID_AA64MMFR1, 0x10200000); /* XNX and PAN2 */
+    SET_IDREG(isar, ID_AA64MMFR2, 0x0000000100001010ULL); /* LSE2, IESB, UAO */
+    SET_IDREG(isar, CLIDR, 0x0a200023);
+    SET_IDREG_DEMUX(isar, CCSIDR_EL1, 0,
+                   make_ccsidr(CCSIDR_FORMAT_LEGACY, 4, 64, 32 * KiB, 7));
+    SET_IDREG_DEMUX(isar, CCSIDR_EL1, 1,
+                   make_ccsidr(CCSIDR_FORMAT_LEGACY, 4, 64, 32 * KiB, 2));
+    SET_IDREG_DEMUX(isar, CCSIDR_EL1, 2,
+                   make_ccsidr(CCSIDR_FORMAT_LEGACY, 8, 64, 512 * KiB, 7));
+    set_dczid_bs(cpu, 4);
+    cpu->isar.mvfr0 = 0x10110222;
+    cpu->isar.mvfr1 = 0x13211111;
+    cpu->isar.mvfr2 = 0x00000043;
+    cpu->gic_num_lrs = 4;
+    cpu->gic_pribits = 5;
+    cpu->gic_vpribits = 5;
+    cpu->gic_vprebits = 5;
+}
+
 static const ARMCPUInfo aarch64_cpus[] = {
+    { .name = "cortex-r82ae",      .initfn = cortex_r82ae_initfn },
     { .name = "cortex-a35",         .initfn = aarch64_a35_initfn },
     { .name = "cortex-a55",         .initfn = aarch64_a55_initfn },
     { .name = "cortex-a72",         .initfn = aarch64_a72_initfn },

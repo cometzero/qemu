@@ -3813,6 +3813,188 @@ static bool get_phys_addr_twostage(CPUARMState *env, S1Translate *ptw,
     return true;
 }
 
+/*
+ * PMSAv8-64 validation. The EL2 MPU is shared by EL2 stage 1 and EL1/0
+ * stage 2, but the latter has its own AP/XNX interpretation. Keep this
+ * separate from the 32-bit R/M-profile lookup and its fault encodings.
+ */
+static bool pmsav8r64_lookup(CPUARMState *env, S1Translate *ptw,
+                            vaddr address, MMUAccessType access_type,
+                            unsigned el, bool stage2, bool user,
+                            GetPhysAddrResult *result, ARMMMUFaultInfo *fi)
+{
+    uint64_t sctlr = env->cp15.sctlr_el[el];
+    uint64_t hcr = arm_hcr_el2_eff(env);
+    bool enabled = sctlr & SCTLR_M;
+    bool background = sctlr & SCTLR_BR;
+    uint64_t rbar = 0, rlar = 0;
+    uint64_t page_base, page_limit;
+    int match = -1;
+    unsigned ap, xn;
+    bool exec;
+
+    fi->level = 0;
+    fi->stage2 = stage2;
+    fi->s2addr = address;
+    result->f.attrs.user = user;
+    if (el == 1 && (hcr & (HCR_DC | HCR_TGE))) {
+        enabled = background = false;
+    }
+    if (!stage2 && !enabled && !background) {
+        return get_phys_addr_disabled(env, ptw, address, access_type,
+                                      result, fi);
+    }
+
+    if (!stage2) {
+        uint64_t tcr = env->cp15.tcr_el[el];
+        unsigned tbi = el == 1 ? 37 : 20;
+        unsigned tbid = el == 1 ? 51 : 29;
+
+        if (extract64(tcr, tbi, 1) &&
+            !(access_type == MMU_INST_FETCH && extract64(tcr, tbid, 1))) {
+            address &= MAKE_64BIT_MASK(0, 56);
+        }
+    }
+    if (address >> arm_pamax(env_archcpu(env))) {
+        fi->type = ARMFault_Translation;
+        return false;
+    }
+    result->f.phys_addr = address;
+    result->f.lg_page_size = TARGET_PAGE_BITS;
+    result->f.prot = 0;
+    result->f.attrs.user = user;
+    result->cacheattrs.is_s2_format = false;
+    page_base = address & TARGET_PAGE_MASK;
+    page_limit = page_base + TARGET_PAGE_SIZE - 1;
+
+    if (enabled) {
+        for (unsigned i = 0; i < 32; i++) {
+            uint64_t base = env->pmsav8r64.prbar[el - 1][i] & ~63ULL;
+            uint64_t limit = env->pmsav8r64.prlar[el - 1][i] | 63ULL;
+
+            if (!(env->pmsav8r64.prlar[el - 1][i] & 1) || base > limit) {
+                continue;
+            }
+            if (address < base || address > limit) {
+                if (base <= page_limit && limit >= page_base) {
+                    result->f.lg_page_size = 0;
+                }
+                continue;
+            }
+            if (match >= 0) {
+                fi->type = ARMFault_Translation;
+                return false;
+            }
+            match = i;
+            rbar = env->pmsav8r64.prbar[el - 1][i];
+            rlar = env->pmsav8r64.prlar[el - 1][i];
+            if (base > page_base || limit < page_limit) {
+                result->f.lg_page_size = 0;
+            }
+        }
+    }
+    if (match < 0) {
+        /* Stage 2 does not use background on an enabled MPU miss. */
+        if (!background || (stage2 && enabled) ||
+            (!stage2 && enabled && user)) {
+            fi->type = ARMFault_Translation;
+            return false;
+        }
+        ap = 0;
+        xn = address >= 0x80000000ULL ? 2 : 0;
+        result->cacheattrs.attrs = address < 0x40000000ULL ? 0xff :
+                                  address < 0x80000000ULL ? 0xbb :
+                                  address < 0x100000000ULL ? 0x44 : 0;
+        result->cacheattrs.shareability = 2;
+        result->f.attrs.secure = true;
+    } else {
+        ap = extract64(rbar, 2, 2);
+        xn = extract64(rbar, 0, 2);
+        result->cacheattrs.attrs = extract64(env->cp15.mair_el[el],
+                                             extract64(rlar, 1, 3) * 8, 8);
+        result->cacheattrs.shareability = extract64(rbar, 4, 2);
+        result->f.attrs.secure = !(rlar & (1 << 4));
+    }
+    result->f.attrs.space = arm_secure_to_space(result->f.attrs.secure);
+
+    result->f.prot = simple_ap_to_rw_prot_is_user(ap,
+                                                stage2 || (el == 1 && user));
+    if (stage2) {
+        /* FEAT_XNX: bit 1 is XN, bit 0 distinguishes EL0 from EL1. */
+        exec = xn == 0 || (xn == 1 && user) || (xn == 3 && !user);
+    } else {
+        exec = !(xn & 2);
+        if (el == 1 && !user) {
+            /* Privileged execute of EL0-writable memory is prohibited. */
+            exec &= !(ap == 1 && enabled);
+            if (enabled && (env->pstate & PSTATE_PAN) && (ap & 1)) {
+                result->f.prot = 0;
+            }
+        }
+        exec &= !((sctlr & SCTLR_WXN) && (result->f.prot & PAGE_WRITE));
+    }
+    if (exec) {
+        result->f.prot |= PAGE_EXEC;
+    }
+    if (stage2) {
+        result->s2prot = result->f.prot;
+    }
+    fi->type = ARMFault_Permission;
+    return (ptw->in_prot_check & ~result->f.prot) == 0;
+}
+
+static bool get_phys_addr_pmsav8r64(CPUARMState *env, S1Translate *ptw,
+                                  vaddr address, MMUAccessType access_type,
+                                  GetPhysAddrResult *result,
+                                  ARMMMUFaultInfo *fi)
+{
+    ARMMMUIdx idx = ptw->in_mmu_idx;
+    bool s2 = regime_is_stage2(idx);
+    bool user = s2 ? ptw->in_s1_is_el0 : regime_is_user(idx);
+    unsigned el = s2 ? 2 : regime_el(idx);
+    uint64_t hcr = arm_hcr_el2_eff(env);
+
+    if (!pmsav8r64_lookup(env, ptw, address, access_type, el, s2, user,
+                         result, fi)) {
+        return false;
+    }
+    if (!s2 && el == 1 && idx != stage_1_mmu_idx(idx) &&
+        (hcr & (HCR_VM | HCR_DC))) {
+        GetPhysAddrResult second = { 0 };
+        bool ipa_secure = result->f.attrs.secure;
+
+        if (!pmsav8r64_lookup(env, ptw, result->f.phys_addr, access_type,
+                             2, true, user, &second, fi)) {
+            return false;
+        }
+        if ((env->cp15.vstcr_el2 & (1ULL << 20)) &&
+            ipa_secure != second.f.attrs.secure) {
+            fi->type = ARMFault_Translation;
+            return false;
+        }
+        result->f.prot &= second.f.prot;
+        result->f.lg_page_size = MIN(result->f.lg_page_size,
+                                     second.f.lg_page_size);
+        /* PMSA stage 2 uses MAIR format, not a VMSA S2 descriptor. */
+        result->cacheattrs.attrs = combined_attrs_nofwb(hcr, result->cacheattrs,
+                                                       second.cacheattrs);
+        if (result->cacheattrs.shareability == 2 ||
+            second.cacheattrs.shareability == 2 ||
+            !(result->cacheattrs.attrs & 0xf0) ||
+            result->cacheattrs.attrs == 0x44) {
+            result->cacheattrs.shareability = 2;
+        } else if (second.cacheattrs.shareability == 3) {
+            result->cacheattrs.shareability = 3;
+        }
+        /* R-profile DetermineS2PASpace, including VSTCR.SA/VTCR.NSA. */
+        result->f.attrs.secure = !(env->cp15.vstcr_el2 & (1ULL << 30)) &&
+            ((ipa_secure && second.f.attrs.secure) ||
+             !(env->cp15.vtcr_el2 & (1ULL << 30)));
+        result->f.attrs.space = arm_secure_to_space(result->f.attrs.secure);
+    }
+    return true;
+}
+
 static bool get_phys_addr_nogpc(CPUARMState *env, S1Translate *ptw,
                                       vaddr address,
                                       MMUAccessType access_type, MemOp memop,
@@ -3830,6 +4012,12 @@ static bool get_phys_addr_nogpc(CPUARMState *env, S1Translate *ptw,
     ptw->cur_space = ptw->in_space;
     result->f.attrs.space = ptw->in_space;
     result->f.attrs.secure = arm_space_is_secure(ptw->in_space);
+
+    if (arm_feature(env, ARM_FEATURE_PMSA_AARCH64) &&
+        mmu_idx != ARMMMUIdx_Phys_S && mmu_idx != ARMMMUIdx_Phys_NS) {
+        return get_phys_addr_pmsav8r64(env, ptw, address, access_type,
+                                      result, fi);
+    }
 
     switch (mmu_idx) {
     case ARMMMUIdx_Phys_S:

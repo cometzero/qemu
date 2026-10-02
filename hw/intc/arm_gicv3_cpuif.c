@@ -38,6 +38,29 @@ static GICv3CPUState *icc_cs_from_env(CPUARMState *env)
     return env->gicv3state;
 }
 
+/*
+ * With a single Security state, an R-profile PE uses the GIC's single
+ * Group 1 bank (internally G1NS) while the PE itself remains Secure.
+ * A-profile retains its existing Secure/Non-secure interpretation.
+ */
+static bool gicv3_rprofile_single_state(CPUARMState *env)
+{
+    GICv3CPUState *cs = icc_cs_from_env(env);
+
+    return arm_feature(env, ARM_FEATURE_PMSA_AARCH64) &&
+           (cs->gic->gicd_ctlr & GICD_CTLR_DS);
+}
+
+static bool gicv3_secure_state(CPUARMState *env)
+{
+    return !gicv3_rprofile_single_state(env) && arm_is_secure(env);
+}
+
+static bool gicv3_secure_below_el3(CPUARMState *env)
+{
+    return !gicv3_rprofile_single_state(env) && arm_is_secure_below_el3(env);
+}
+
 static bool gicv3_use_ns_bank(CPUARMState *env)
 {
     /* Return true if we should use the NonSecure bank for a banked GIC
@@ -45,7 +68,7 @@ static bool gicv3_use_ns_bank(CPUARMState *env)
      * access_secure_reg() function because GICv3 banked registers are
      * banked even for AArch64, unlike the other CPU system registers.
      */
-    return !arm_is_secure_below_el3(env);
+    return !gicv3_secure_below_el3(env);
 }
 
 /* The minimum BPR for the virtual interface is a configurable property */
@@ -103,7 +126,7 @@ static bool icv_access(CPUARMState *env, int hcr_flags)
     bool flagmatch = hcr_el2 & hcr_flags & (HCR_IMO | HCR_FMO);
 
     return flagmatch && arm_current_el(env) == 1
-        && !arm_is_secure_below_el3(env);
+        && !gicv3_secure_below_el3(env);
 }
 
 static int read_vbpr(GICv3CPUState *cs, int grp)
@@ -241,7 +264,7 @@ static int hppvi_index(GICv3CPUState *cs)
      * fails the priority check here. vLPIs are only considered
      * when we are in Non-Secure state.
      */
-    if (cs->hppvlpi.prio < prio && !arm_is_secure(env)) {
+    if (cs->hppvlpi.prio < prio && !gicv3_secure_state(env)) {
         if (cs->hppvlpi.grp == GICV3_G0) {
             if (cs->ich_vmcr_el2 & ICH_VMCR_EL2_VENG0) {
                 return HPPVI_INDEX_VLPI;
@@ -1019,7 +1042,7 @@ static bool icc_hppi_can_preempt(GICv3CPUState *cs)
             if (cs->icc_pmr_el1 < 0x80) {
                 return false;
             }
-            if (arm_is_secure(env) && cs->icc_pmr_el1 == 0x80) {
+            if (gicv3_secure_state(env) && cs->icc_pmr_el1 == 0x80) {
                 return false;
             }
         }
@@ -1084,11 +1107,11 @@ void gicv3_cpuif_update(GICv3CPUState *cs)
             isfiq = true;
             break;
         case GICV3_G1:
-            isfiq = (!arm_is_secure(env) ||
+            isfiq = (!gicv3_secure_state(env) ||
                      (arm_current_el(env) == 3 && arm_el_is_aa64(env, 3)));
             break;
         case GICV3_G1NS:
-            isfiq = arm_is_secure(env);
+            isfiq = gicv3_secure_state(env);
             break;
         default:
             g_assert_not_reached();
@@ -1119,7 +1142,7 @@ static uint64_t icc_pmr_read(CPUARMState *env, const ARMCPRegInfo *ri)
         return icv_pmr_read(env, ri);
     }
 
-    if (arm_feature(env, ARM_FEATURE_EL3) && !arm_is_secure(env) &&
+    if (arm_feature(env, ARM_FEATURE_EL3) && !gicv3_secure_state(env) &&
         (env->cp15.scr_el3 & SCR_FIQ)) {
         /* NS access and Group 0 is inaccessible to NS: return the
          * NS view of the current priority
@@ -1148,7 +1171,7 @@ static void icc_pmr_write(CPUARMState *env, const ARMCPRegInfo *ri,
 
     trace_gicv3_icc_pmr_write(gicv3_redist_affid(cs), value);
 
-    if (arm_feature(env, ARM_FEATURE_EL3) && !arm_is_secure(env) &&
+    if (arm_feature(env, ARM_FEATURE_EL3) && !gicv3_secure_state(env) &&
         (env->cp15.scr_el3 & SCR_FIQ)) {
         /* NS access and Group 0 is inaccessible to NS: return the
          * NS view of the current priority
@@ -1217,7 +1240,7 @@ static uint64_t icc_hppir0_value(GICv3CPUState *cs, CPUARMState *env)
     if (cs->hppi.grp != GICV3_G0 && !arm_is_el3_or_mon(env)) {
         return INTID_SPURIOUS;
     }
-    if (irq_is_secure && !arm_is_secure(env)) {
+    if (irq_is_secure && !gicv3_secure_state(env)) {
         /* Secure interrupts not visible to Nonsecure */
         return INTID_SPURIOUS;
     }
@@ -1256,11 +1279,11 @@ static uint64_t icc_hppir1_value(GICv3CPUState *cs, CPUARMState *env)
         return INTID_SPURIOUS;
     }
     if (irq_is_secure) {
-        if (!arm_is_secure(env)) {
+        if (!gicv3_secure_state(env)) {
             /* Secure interrupts not visible in Non-secure */
             return INTID_SPURIOUS;
         }
-    } else if (!arm_is_el3_or_mon(env) && arm_is_secure(env)) {
+    } else if (!arm_is_el3_or_mon(env) && gicv3_secure_state(env)) {
         /* Group 1 non-secure interrupts not visible in Secure EL1 */
         return INTID_SPURIOUS;
     }
@@ -1395,7 +1418,7 @@ static bool icc_eoi_split(CPUARMState *env, GICv3CPUState *cs)
     if (arm_is_el3_or_mon(env)) {
         return cs->icc_ctlr_el3 & ICC_CTLR_EL3_EOIMODE_EL3;
     }
-    if (arm_is_secure_below_el3(env)) {
+    if (gicv3_secure_below_el3(env)) {
         return cs->icc_ctlr_el1[GICV3_S] & ICC_CTLR_EL1_EOIMODE;
     } else {
         return cs->icc_ctlr_el1[GICV3_NS] & ICC_CTLR_EL1_EOIMODE;
@@ -1692,7 +1715,7 @@ static void icc_eoir_write(CPUARMState *env, const ARMCPRegInfo *ri,
             return;
         }
         if (!(cs->gic->gicd_ctlr & GICD_CTLR_DS)
-            && arm_feature(env, ARM_FEATURE_EL3) && !arm_is_secure(env)) {
+            && arm_feature(env, ARM_FEATURE_EL3) && !gicv3_secure_state(env)) {
             return;
         }
         break;
@@ -1700,7 +1723,7 @@ static void icc_eoir_write(CPUARMState *env, const ARMCPRegInfo *ri,
         if (is_eoir0) {
             return;
         }
-        if (!arm_is_secure(env)) {
+        if (!gicv3_secure_state(env)) {
             return;
         }
         break;
@@ -1708,7 +1731,7 @@ static void icc_eoir_write(CPUARMState *env, const ARMCPRegInfo *ri,
         if (is_eoir0) {
             return;
         }
-        if (!arm_is_el3_or_mon(env) && arm_is_secure(env)) {
+        if (!arm_is_el3_or_mon(env) && gicv3_secure_state(env)) {
             return;
         }
         break;
@@ -1982,7 +2005,7 @@ static void icc_dir_write(CPUARMState *env, const ARMCPRegInfo *ri,
         }
         return;
     case 1:
-        if (!arm_is_secure_below_el3(env)) {
+        if (!gicv3_secure_below_el3(env)) {
             if (single_sec_state && irq_is_grp0 &&
                 !route_fiq_to_el3 && !route_fiq_to_el2) {
                 break;
@@ -2021,7 +2044,7 @@ static uint64_t icc_rpr_read(CPUARMState *env, const ARMCPRegInfo *ri)
     prio = icc_highest_active_prio(cs);
 
     if (arm_feature(env, ARM_FEATURE_EL3) &&
-        !arm_is_secure(env) && (env->cp15.scr_el3 & SCR_FIQ)) {
+        !gicv3_secure_state(env) && (env->cp15.scr_el3 & SCR_FIQ)) {
         /* NS GIC access and Group 0 is inaccessible to NS */
         if ((prio & 0x80) == 0) {
             /* NS mustn't see priorities in the Secure half of the range */
@@ -2034,7 +2057,7 @@ static uint64_t icc_rpr_read(CPUARMState *env, const ARMCPRegInfo *ri)
 
     if (cs->nmi_support) {
         /* NMI info is reported in the high bits of RPR */
-        if (arm_feature(env, ARM_FEATURE_EL3) && !arm_is_secure(env)) {
+        if (arm_feature(env, ARM_FEATURE_EL3) && !gicv3_secure_state(env)) {
             if (cs->icc_apr[GICV3_G1NS][0] & ICC_AP1R_EL1_NMI) {
                 prio |= ICC_RPR_EL1_NMI;
             }
@@ -2110,7 +2133,7 @@ static void icc_sgi0r_write(CPUARMState *env, const ARMCPRegInfo *ri,
 {
     /* Generate Secure Group 0 SGI. */
     GICv3CPUState *cs = icc_cs_from_env(env);
-    bool ns = !arm_is_secure(env);
+    bool ns = !gicv3_secure_state(env);
 
     icc_generate_sgi(env, cs, value, GICV3_G0, ns);
 }
@@ -2121,7 +2144,7 @@ static void icc_sgi1r_write(CPUARMState *env, const ARMCPRegInfo *ri,
     /* Generate Group 1 SGI for the current Security state */
     GICv3CPUState *cs = icc_cs_from_env(env);
     int grp;
-    bool ns = !arm_is_secure(env);
+    bool ns = !gicv3_secure_state(env);
 
     grp = ns ? GICV3_G1NS : GICV3_G1;
     icc_generate_sgi(env, cs, value, grp, ns);
@@ -2135,7 +2158,7 @@ static void icc_asgi1r_write(CPUARMState *env, const ARMCPRegInfo *ri,
      */
     GICv3CPUState *cs = icc_cs_from_env(env);
     int grp;
-    bool ns = !arm_is_secure(env);
+    bool ns = !gicv3_secure_state(env);
 
     grp = ns ? GICV3_G1 : GICV3_G1NS;
     icc_generate_sgi(env, cs, value, grp, ns);
@@ -2318,7 +2341,7 @@ static CPAccessResult gicv3_irqfiq_access(CPUARMState *env,
     int el = arm_current_el(env);
 
     if ((cs->ich_hcr_el2 & ICH_HCR_EL2_TC) &&
-        el == 1 && !arm_is_secure_below_el3(env)) {
+        el == 1 && !gicv3_secure_below_el3(env)) {
         /* Takes priority over a possible EL3 trap */
         return CP_ACCESS_TRAP_EL2;
     }
@@ -2353,7 +2376,7 @@ static CPAccessResult gicv3_dir_access(CPUARMState *env,
     GICv3CPUState *cs = icc_cs_from_env(env);
 
     if ((cs->ich_hcr_el2 & ICH_HCR_EL2_TDIR) &&
-        arm_current_el(env) == 1 && !arm_is_secure_below_el3(env)) {
+        arm_current_el(env) == 1 && !gicv3_secure_below_el3(env)) {
         /* Takes priority over a possible EL3 trap */
         return CP_ACCESS_TRAP_EL2;
     }
@@ -2381,7 +2404,7 @@ static CPAccessResult gicv3_fiq_access(CPUARMState *env,
     int el = arm_current_el(env);
 
     if ((cs->ich_hcr_el2 & ICH_HCR_EL2_TALL0) &&
-        el == 1 && !arm_is_secure_below_el3(env)) {
+        el == 1 && !gicv3_secure_below_el3(env)) {
         /* Takes priority over a possible EL3 trap */
         return CP_ACCESS_TRAP_EL2;
     }
@@ -2417,7 +2440,7 @@ static CPAccessResult gicv3_irq_access(CPUARMState *env,
     int el = arm_current_el(env);
 
     if ((cs->ich_hcr_el2 & ICH_HCR_EL2_TALL1) &&
-        el == 1 && !arm_is_secure_below_el3(env)) {
+        el == 1 && !gicv3_secure_below_el3(env)) {
         /* Takes priority over a possible EL3 trap */
         return CP_ACCESS_TRAP_EL2;
     }

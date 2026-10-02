@@ -1620,7 +1620,9 @@ static void arm_cpu_post_init(Object *obj)
          * prevent "has_el3" from existing on CPUs which cannot support EL3.
          */
         qdev_property_add_static(DEVICE(obj), &arm_cpu_has_el3_property);
-
+    }
+    if (arm_feature(&cpu->env, ARM_FEATURE_EL3) ||
+        arm_feature(&cpu->env, ARM_FEATURE_PMSA_AARCH64)) {
         object_property_add_link(obj, "secure-memory",
                                  TYPE_MEMORY_REGION,
                                  (Object **)&cpu->secure_memory,
@@ -1901,6 +1903,10 @@ static void arm_cpu_realizefn(DeviceState *dev, Error **errp)
     }
 
     if (!tcg_enabled() && !qtest_enabled()) {
+        if (arm_feature(env, ARM_FEATURE_PMSA_AARCH64)) {
+            error_setg(errp, "Cortex-R82AE requires TCG");
+            return;
+        }
         /*
          * We assume that no accelerator except TCG (and the "not really an
          * accelerator" qtest) can handle these features, because Arm hardware
@@ -2257,6 +2263,14 @@ static void arm_cpu_realizefn(DeviceState *dev, Error **errp)
         unset_feature(env, ARM_FEATURE_EL2);
     }
 
+    if (arm_feature(env, ARM_FEATURE_PMSA_AARCH64) &&
+        (!cpu->has_el2 || !cpu->has_mpu || cpu->pmsav7_dregion != 32 ||
+         !arm_feature(env, ARM_FEATURE_AARCH64))) {
+        error_setg(errp,
+                   "Cortex-R82AE requires AArch64, EL2 and 32 MPU regions");
+        return;
+    }
+
     if (!cpu->has_pmu) {
         unset_feature(env, ARM_FEATURE_PMU);
     }
@@ -2439,7 +2453,9 @@ static void arm_cpu_realizefn(DeviceState *dev, Error **errp)
 #ifndef CONFIG_USER_ONLY
     MachineState *ms = MACHINE(qdev_get_machine());
     unsigned int smp_cpus = ms->smp.cpus;
-    bool has_secure = cpu->has_el3 || arm_feature(env, ARM_FEATURE_M_SECURITY);
+    bool has_secure = cpu->has_el3 ||
+                      arm_feature(env, ARM_FEATURE_M_SECURITY) ||
+                      arm_feature(env, ARM_FEATURE_PMSA_AARCH64);
 
     cpu_address_space_init(cs, ARMASIdx_NS, "cpu-memory", cs->memory);
 

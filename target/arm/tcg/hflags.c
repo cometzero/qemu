@@ -43,7 +43,13 @@ static bool aprofile_require_alignment(CPUARMState *env, int el, uint64_t sctlr)
      * With PMSA, when the MPU is disabled, all memory types in the
      * default map are Normal, so don't need aligment enforcing.
      */
-    if (arm_feature(env, ARM_FEATURE_PMSA)) {
+    if (arm_feature(env, ARM_FEATURE_PMSA) &&
+        !arm_feature(env, ARM_FEATURE_PMSA_AARCH64)) {
+        return false;
+    }
+    if (arm_feature(env, ARM_FEATURE_PMSA_AARCH64) && (sctlr & SCTLR_BR) &&
+        !(el < 2 && (arm_hcr_el2_eff(env) & (HCR_DC | HCR_TGE)))) {
+        /* R-profile background contains both Normal and Device regions. */
         return false;
     }
 

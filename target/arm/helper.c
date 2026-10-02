@@ -1846,6 +1846,9 @@ static void gt_phys_ctl_write(CPUARMState *env, const ARMCPRegInfo *ri,
 
 static int gt_phys_redir_timeridx(CPUARMState *env)
 {
+    if (arm_feature(env, ARM_FEATURE_PMSA_AARCH64)) {
+        return GTIMER_SEC;
+    }
     switch (arm_mmu_idx(env)) {
     case ARMMMUIdx_E20_0:
     case ARMMMUIdx_E20_2:
@@ -2823,6 +2826,130 @@ static uint64_t pmsav8r_regn_read(CPUARMState *env, const ARMCPRegInfo *ri)
             return env->pmsav8.rbar[M_REG_NS][index];
         }
     }
+}
+
+static uint64_t pmsav8r64_reg_read(CPUARMState *env, const ARMCPRegInfo *ri)
+{
+    unsigned bank = ri->opc1 == 4;
+    unsigned n = ((ri->crm & 7) << 1) | (ri->opc2 >> 2);
+
+    if (ri->crm == 1) {
+        uint64_t enables = 0;
+
+        for (unsigned i = 0; i < 32; i++) {
+            enables |= (env->pmsav8r64.prlar[bank][i] & 1) << i;
+        }
+        return enables;
+    }
+    if (ri->crm == 2) {
+        return env->pmsav8r64.prselr[bank];
+    }
+    n = n ? (env->pmsav8r64.prselr[bank] & 0xf0) | n :
+            env->pmsav8r64.prselr[bank];
+    if (n >= 32) {
+        return 0; /* Chosen UNKNOWN value for an unimplemented region. */
+    }
+    return ri->opc2 & 1 ? env->pmsav8r64.prlar[bank][n] :
+                         env->pmsav8r64.prbar[bank][n];
+}
+
+static void pmsav8r64_reg_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                               uint64_t value)
+{
+    unsigned bank = ri->opc1 == 4;
+    unsigned n = ((ri->crm & 7) << 1) | (ri->opc2 >> 2);
+
+    if (ri->crm == 1) {
+        for (unsigned i = 0; i < 32; i++) {
+            env->pmsav8r64.prlar[bank][i] =
+                deposit64(env->pmsav8r64.prlar[bank][i], 0, 1, value >> i);
+        }
+    } else if (ri->crm == 2) {
+        env->pmsav8r64.prselr[bank] = value & 0xff;
+        return;
+    } else {
+        uint64_t mask = MAKE_64BIT_MASK(0, arm_pamax(env_archcpu(env)));
+
+        n = n ? (env->pmsav8r64.prselr[bank] & 0xf0) | n :
+                env->pmsav8r64.prselr[bank];
+        if (n >= 32) {
+            return;
+        }
+        if (ri->opc2 & 1) {
+            env->pmsav8r64.prlar[bank][n] = value & mask & ~0x20ULL;
+        } else {
+            /* EL1 XN[0] is RES0; EL2 has FEAT_XNX at stage 2. */
+            env->pmsav8r64.prbar[bank][n] = value & mask &
+                                          (bank ? ~0ULL : ~1ULL);
+        }
+    }
+    tlb_flush(env_cpu(env));
+}
+
+static void pmsav8r64_vtcr_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                                uint64_t value)
+{
+    /* DDI0600A.d: MSA is RES0 when MSA_frac == 1 (PMSA-only). */
+    uint64_t mask = ri->crm == 1 ? (1ULL << 30) :
+                                 ((1ULL << 30) | (1ULL << 20));
+
+    raw_write(env, ri, (value & mask) | (ri->crm == 6 ? (1ULL << 31) : 0));
+    tlb_flush(env_cpu(env));
+}
+
+static void define_pmsav8r64_regs(ARMCPU *cpu)
+{
+    for (unsigned bank = 0; bank < 2; bank++) {
+        unsigned op1 = bank ? 4 : 0;
+        unsigned access = bank ? PL2_RW : PL1_RW;
+        ARMCPRegInfo info = {
+            .name = bank ? "MPUIR_EL2" : "MPUIR_EL1",
+            .state = ARM_CP_STATE_AA64,
+            .opc0 = 3, .opc1 = op1, .crn = 0, .crm = 0, .opc2 = 4,
+            .access = bank ? PL2_R : PL1_R, .type = ARM_CP_CONST,
+            .resetvalue = 32,
+        };
+
+        define_one_arm_cp_reg(cpu, &info);
+        info = (ARMCPRegInfo) {
+            .name = bank ? "PRENR_EL2" : "PRENR_EL1",
+            .state = ARM_CP_STATE_AA64,
+            .opc0 = 3, .opc1 = op1, .crn = 6, .crm = 1, .opc2 = 1,
+            .access = access, .type = ARM_CP_NO_RAW,
+            .accessfn = bank ? NULL : access_tvm_trvm,
+            .readfn = pmsav8r64_reg_read, .writefn = pmsav8r64_reg_write,
+        };
+        define_one_arm_cp_reg(cpu, &info);
+        info.name = bank ? "PRSELR_EL2" : "PRSELR_EL1";
+        info.crm = 2;
+        define_one_arm_cp_reg(cpu, &info);
+
+        for (unsigned n = 0; n < 16; n++) {
+            for (unsigned limit = 0; limit < 2; limit++) {
+                g_autofree char *name = g_strdup_printf("PR%s%u_EL%u",
+                                                      limit ? "LAR" : "BAR",
+                                                      n, bank + 1);
+                info.name = name;
+                info.crm = 8 | (n >> 1);
+                info.opc2 = ((n & 1) << 2) | limit;
+                define_one_arm_cp_reg(cpu, &info);
+            }
+        }
+    }
+
+    ARMCPRegInfo vtcr = {
+        .name = "VTCR_EL2", .state = ARM_CP_STATE_AA64,
+        .opc0 = 3, .opc1 = 4, .crn = 2, .crm = 1, .opc2 = 2,
+        .type = ARM_CP_OVERRIDE, .access = PL2_RW,
+        .writefn = pmsav8r64_vtcr_write, .raw_writefn = raw_write,
+        .fieldoffset = offsetof(CPUARMState, cp15.vtcr_el2),
+    };
+    define_one_arm_cp_reg(cpu, &vtcr);
+    vtcr.name = "VSTCR_EL2";
+    vtcr.crm = 6;
+    vtcr.resetvalue = 1ULL << 31;
+    vtcr.fieldoffset = offsetof(CPUARMState, cp15.vstcr_el2);
+    define_one_arm_cp_reg(cpu, &vtcr);
 }
 
 static const ARMCPRegInfo pmsav8r_cp_reginfo[] = {
@@ -7909,6 +8036,9 @@ void register_cp_regs_for_features(ARMCPU *cpu)
 
     define_pm_cpregs(cpu);
     define_gcs_cpregs(cpu);
+    if (arm_feature(env, ARM_FEATURE_PMSA_AARCH64)) {
+        define_pmsav8r64_regs(cpu);
+    }
 }
 
 /*
@@ -10600,6 +10730,9 @@ void aarch64_sve_change_el(CPUARMState *env, int old_el,
 #ifndef CONFIG_USER_ONLY
 ARMSecuritySpace arm_security_space(CPUARMState *env)
 {
+    if (arm_feature(env, ARM_FEATURE_PMSA_AARCH64)) {
+        return ARMSS_Secure;
+    }
     if (arm_feature(env, ARM_FEATURE_M)) {
         return arm_secure_to_space(env->v7m.secure);
     }
@@ -10633,6 +10766,10 @@ ARMSecuritySpace arm_security_space(CPUARMState *env)
 ARMSecuritySpace arm_security_space_below_el3(CPUARMState *env)
 {
     assert(!arm_feature(env, ARM_FEATURE_M));
+
+    if (arm_feature(env, ARM_FEATURE_PMSA_AARCH64)) {
+        return ARMSS_Secure;
+    }
 
     /*
      * If EL3 is not supported then the secure state is implementation

@@ -641,9 +641,30 @@ static bool pmsav8_needed(void *opaque)
     ARMCPU *cpu = opaque;
     CPUARMState *env = &cpu->env;
 
-    return arm_feature(env, ARM_FEATURE_PMSA) &&
+    return !arm_feature(env, ARM_FEATURE_PMSA_AARCH64) &&
+        arm_feature(env, ARM_FEATURE_PMSA) &&
         arm_feature(env, ARM_FEATURE_V8);
 }
+
+static bool pmsav8r64_needed(void *opaque)
+{
+    return arm_feature(&ARM_CPU(opaque)->env, ARM_FEATURE_PMSA_AARCH64);
+}
+
+static const VMStateDescription vmstate_pmsav8r64 = {
+    .name = "cpu/pmsav8r64",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = pmsav8r64_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT64_ARRAY(env.pmsav8r64.prbar[0], ARMCPU, 32),
+        VMSTATE_UINT64_ARRAY(env.pmsav8r64.prbar[1], ARMCPU, 32),
+        VMSTATE_UINT64_ARRAY(env.pmsav8r64.prlar[0], ARMCPU, 32),
+        VMSTATE_UINT64_ARRAY(env.pmsav8r64.prlar[1], ARMCPU, 32),
+        VMSTATE_UINT32_ARRAY(env.pmsav8r64.prselr, ARMCPU, 2),
+        VMSTATE_END_OF_LIST()
+    },
+};
 
 static bool pmsav8r_needed(void *opaque)
 {
@@ -1436,6 +1457,7 @@ const VMStateDescription vmstate_arm_cpu = {
         &vmstate_pmsav7_rnr,
         &vmstate_pmsav7,
         &vmstate_pmsav8,
+        &vmstate_pmsav8r64,
         &vmstate_m_security,
         &vmstate_sve,
         &vmstate_za,

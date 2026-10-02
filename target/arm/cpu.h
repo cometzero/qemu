@@ -790,6 +790,13 @@ typedef struct CPUArchState {
     uint64_t cll_ctlr;
     uint64_t cll_actlr[2];
 
+    /* AArch64 R-profile PMSA state, separate from the AArch32 MPU banks. */
+    struct {
+        uint64_t prbar[2][32];
+        uint64_t prlar[2][32];
+        uint32_t prselr[2];
+    } pmsav8r64;
+
     /* Fields up to this point are cleared by a CPU reset */
     struct {} end_reset_fields;
 
@@ -2220,6 +2227,7 @@ enum arm_features {
     ARM_FEATURE_LPAE, /* has Large Physical Address Extension */
     ARM_FEATURE_V8,
     ARM_FEATURE_AARCH64, /* supports 64 bit mode */
+    ARM_FEATURE_PMSA_AARCH64, /* Secure-only AArch64 R-profile PMSA */
     ARM_FEATURE_CBAR, /* has cp15 CBAR */
     ARM_FEATURE_CBAR_RO, /* has cp15 CBAR and it is read-only */
     ARM_FEATURE_EL2, /* has EL2 Virtualization support */
@@ -2327,7 +2335,8 @@ static inline bool arm_is_el2_enabled_secstate(CPUARMState *env,
 {
     assert(space != ARMSS_Root);
     return arm_feature(env, ARM_FEATURE_EL2)
-           && (space != ARMSS_Secure || (env->cp15.scr_el3 & SCR_EEL2));
+           && (arm_feature(env, ARM_FEATURE_PMSA_AARCH64) ||
+               space != ARMSS_Secure || (env->cp15.scr_el3 & SCR_EEL2));
 }
 
 static inline bool arm_is_el2_enabled(CPUARMState *env)
