@@ -262,6 +262,9 @@ typedef struct {
  * @get_valid_cpu_types:
  *    Returns a list of valid CPU types for this board. May be NULL
  *    if not needed.
+ * @smp_parse:
+ *    Parse CPU topology, optionally supplying board-specific defaults before
+ *    calling machine_parse_smp_config(). The default uses the generic parser.
  */
 struct MachineClass {
     /*< private >*/
@@ -320,6 +323,8 @@ struct MachineClass {
     bool auto_enable_numa;
     bool cpu_cluster_has_numa_boundary;
     SMPCompatProps smp_props;
+    void (*smp_parse)(MachineState *ms, const SMPConfiguration *config,
+                      Error **errp);
     const char *default_ram_id;
 
     const HotplugHandler *(*get_hotplug_handler)(MachineState *machine,

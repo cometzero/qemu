@@ -928,7 +928,7 @@ static void machine_set_smp(Object *obj, Visitor *v, const char *name,
         return;
     }
 
-    machine_parse_smp_config(ms, config, errp);
+    MACHINE_GET_CLASS(ms)->smp_parse(ms, config, errp);
 }
 
 static void machine_get_smp_cache(Object *obj, Visitor *v, const char *name,
@@ -1071,6 +1071,7 @@ static void machine_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
 
+    mc->smp_parse = machine_parse_smp_config;
     /* Default 128 MB as guest ram size */
     mc->default_ram_size = 128 * MiB;
     mc->rom_file_has_mr = true;
