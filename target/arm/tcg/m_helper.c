@@ -2171,20 +2171,22 @@ static bool v7m_handle_execute_nsc(ARMCPU *cpu)
          * and we aren't going to check what the data loaded is.
          */
         uint32_t spdata, sp;
+        bool s_using_psp = env->v7m.control[M_REG_S] & R_V7M_CONTROL_SPSEL_MASK;
 
         /*
          * We know we are currently NS, so the S stack pointers must be
-         * in other_ss_{psp,msp}, not in regs[13]/other_sp.
+         * in other_ss_{psp,msp}, not in regs[13]/other_sp. Select the
+         * Secure stack using CONTROL_S.SPSEL, independently of the
+         * Non-secure stack currently in use.
          */
-        sp = v7m_using_psp(env) ? env->v7m.other_ss_psp : env->v7m.other_ss_msp;
+        sp = s_using_psp ? env->v7m.other_ss_psp : env->v7m.other_ss_msp;
         if (!v7m_read_sg_stack_word(cpu, mmu_idx, sp, &spdata)) {
             /* Stack access failed and an exception has been pended */
             return false;
         }
 
         if (env->v7m.ccr[M_REG_S] & R_V7M_CCR_TRD_MASK) {
-            if (((spdata & ~1) == 0xfefa125a) ||
-                !(env->v7m.control[M_REG_S] & 1)) {
+            if (((spdata & ~1) == 0xfefa125a) || !s_using_psp) {
                 goto gen_invep;
             }
         }
