@@ -101,6 +101,14 @@ static uint32_t gicd_int_pending(GICv3State *s, int irq)
     return pend;
 }
 
+static bool gicv3_view_group_enabled(GICv3CPUState *cs, unsigned group)
+{
+    GICv3State *s = cs->gic;
+
+    return !s->view_enabled ||
+           s->view_enabled(s->view_opaque, cs - s->cpu, group);
+}
+
 static uint32_t gicr_int_pending(GICv3CPUState *cs)
 {
     /* Recalculate which redistributor interrupts are actually pending,
@@ -127,13 +135,16 @@ static uint32_t gicr_int_pending(GICv3CPUState *cs)
     }
 
     grpmask = 0;
-    if (cs->gic->gicd_ctlr & GICD_CTLR_EN_GRP1NS) {
+    if ((cs->gic->gicd_ctlr & GICD_CTLR_EN_GRP1NS) &&
+        gicv3_view_group_enabled(cs, GICV3_G1NS)) {
         grpmask |= cs->gicr_igroupr0;
     }
-    if (cs->gic->gicd_ctlr & GICD_CTLR_EN_GRP1S) {
+    if ((cs->gic->gicd_ctlr & GICD_CTLR_EN_GRP1S) &&
+        gicv3_view_group_enabled(cs, GICV3_G1)) {
         grpmask |= (~cs->gicr_igroupr0 & grpmod);
     }
-    if (cs->gic->gicd_ctlr & GICD_CTLR_EN_GRP0) {
+    if ((cs->gic->gicd_ctlr & GICD_CTLR_EN_GRP0) &&
+        gicv3_view_group_enabled(cs, GICV3_G0)) {
         grpmask |= (~cs->gicr_igroupr0 & ~grpmod);
     }
     pend &= grpmask;
@@ -220,6 +231,7 @@ static void gicv3_redist_update_noirqset(GICv3CPUState *cs)
 
     if ((cs->gicr_ctlr & GICR_CTLR_ENABLE_LPIS) && cs->gic->lpi_enable &&
         (cs->gic->gicd_ctlr & GICD_CTLR_EN_GRP1NS) &&
+        gicv3_view_group_enabled(cs, GICV3_G1NS) &&
         (cs->hpplpi.prio != 0xff)) {
         if (irqbetter(cs, cs->hpplpi.irq, cs->hpplpi.prio, cs->hpplpi.nmi)) {
             cs->hppi.irq = cs->hpplpi.irq;
@@ -296,6 +308,14 @@ static void gicv3_update_noirqset(GICv3State *s, int start, int len)
             continue;
         }
         if (s->gic720ae && (cs->gicr_pwrr & GIC720AE_RDPD)) {
+            continue;
+        }
+        if (s->irq_allowed &&
+            !s->irq_allowed(s->view_opaque, cs - s->cpu, i)) {
+            continue;
+        }
+        /* Exclude disabled views before choosing the highest priority IRQ. */
+        if (!gicv3_view_group_enabled(cs, gicv3_irq_group(s, cs, i))) {
             continue;
         }
         nmi = gicv3_get_priority(cs, false, i, &prio);

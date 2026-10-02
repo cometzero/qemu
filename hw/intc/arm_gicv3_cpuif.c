@@ -1019,7 +1019,10 @@ static bool icc_no_enabled_hppi(GICv3CPUState *cs)
      * highest priority pending interrupt is in a group which has been
      * disabled at the CPU interface by the ICC_IGRPEN* register enable bits.
      */
-    return cs->hppi.prio == 0xff || (cs->icc_igrpen[cs->hppi.grp] == 0);
+    return cs->hppi.prio == 0xff || (cs->icc_igrpen[cs->hppi.grp] == 0) ||
+        (cs->gic->view_enabled &&
+         !cs->gic->view_enabled(cs->gic->view_opaque,
+                               cs - cs->gic->cpu, cs->hppi.grp));
 }
 
 static bool icc_hppi_can_preempt(GICv3CPUState *cs)
@@ -2102,6 +2105,11 @@ static void icc_generate_sgi(CPUARMState *env, GICv3CPUState *cs,
 
     for (i = 0; i < s->num_cpu; i++) {
         GICv3CPUState *ocs = &s->cpu[i];
+
+        if (s->sgi_allowed &&
+            !s->sgi_allowed(s->view_opaque, cs - s->cpu, i)) {
+            continue;
+        }
 
         if (irm) {
             /* IRM == 1 : route to all CPUs except self */

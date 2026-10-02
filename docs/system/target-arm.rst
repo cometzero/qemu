@@ -108,6 +108,7 @@ Board-specific documentation
    arm/xlnx-zcu102
    arm/zena-css
    arm/zena-css-rse
+   arm/zena-css-si
 
 Emulated CPU architecture support
 =================================

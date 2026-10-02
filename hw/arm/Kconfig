@@ -166,6 +166,13 @@ config ZENA_CSS
     select PL031
     select VIRTIO_MMIO
 
+config ZENA_CSS_SI
+    bool
+    default y
+    depends on TCG && AARCH64
+    select ARM_GIC
+    select PL011
+
 config ZENA_CSS_RSE
     bool
     default y

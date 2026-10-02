@@ -252,6 +252,12 @@ struct GICv3State {
     bool gic720ae; /* Immutable implementation profile, selected by QOM type */
     bool gic720ae_migrated; /* Incoming profile subsection was present */
 
+    /* Optional platform multiview policy; state belongs to the frontend. */
+    bool (*view_enabled)(void *opaque, unsigned cpu, unsigned group);
+    bool (*irq_allowed)(void *opaque, unsigned cpu, unsigned irq);
+    bool (*sgi_allowed)(void *opaque, unsigned source, unsigned target);
+    void *view_opaque;
+
     int dev_fd; /* kvm device fd if backed by kvm vgic support */
     Error *migration_blocker;
 
