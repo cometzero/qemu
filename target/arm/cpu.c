@@ -157,7 +157,8 @@ static bool arm_cpu_has_work(CPUState *cs)
     /*
      * A wake-up event should only wake us if we are halted on a WFE
      */
-    if (cpu->env.halt_reason == HALT_WFE && cpu->env.event_register) {
+    if (qatomic_read(&cpu->env.halt_reason) == HALT_WFE &&
+        qatomic_read(&cpu->env.event_register)) {
         return true;
     }
 
@@ -886,6 +887,11 @@ bool arm_cpu_exec_halt(CPUState *cs)
     if (leave_halt) {
         /* We're about to come out of WFI/WFE: disable the WFxT timer */
         ARMCPU *cpu = ARM_CPU(cs);
+
+        if (arm_feature(&cpu->env, ARM_FEATURE_M) &&
+            qatomic_read(&cpu->env.halt_reason) == HALT_WFE) {
+            qatomic_xchg(&cpu->env.event_register, false);
+        }
         if (cpu->wfxt_timer) {
             timer_del(cpu->wfxt_timer);
         }

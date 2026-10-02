@@ -528,6 +528,24 @@ static const VMStateDescription vmstate_event = {
     }
 };
 
+static bool wfe_needed(void *opaque)
+{
+    ARMCPU *cpu = opaque;
+
+    return cpu->wfe_vmstate;
+}
+
+static const VMStateDescription vmstate_wfe = {
+    .name = "cpu/wfe",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = wfe_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(wfe_vmstate, ARMCPU),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_m = {
     .name = "cpu/m",
     .version_id = 4,
@@ -983,6 +1001,9 @@ static int cpu_pre_save(void *opaque)
 {
     ARMCPU *cpu = opaque;
 
+    cpu->wfe_vmstate = arm_feature(&cpu->env, ARM_FEATURE_M) &&
+                       cpu->env.halt_reason == HALT_WFE;
+
     if (tcg_enabled() || hvf_enabled()) {
         pmu_op_start(&cpu->env);
     }
@@ -1047,6 +1068,10 @@ static int cpu_pre_load(void *opaque)
      * future architecture change makes the reset value non-zero.
      */
     vfp_set_fpscr(env, 0);
+
+    /* Optional WFE subsections must also default on snapshot restore. */
+    env->event_register = false;
+    cpu->wfe_vmstate = false;
 
     /*
      * Pre-initialize irq_line_state to a value that's never valid as
@@ -1124,6 +1149,10 @@ static int cpu_post_load(void *opaque, int version_id)
 
     trace_cpu_post_load(cpu->cpreg_vmstate_array_len,
                         cpu->cpreg_array_len);
+
+    if (cpu->wfe_vmstate && cpu->power_state == PSCI_ON) {
+        env->halt_reason = HALT_WFE;
+    }
 
     /*
      * Handle migration compatibility from old QEMU which didn't
@@ -1343,6 +1372,7 @@ const VMStateDescription vmstate_arm_cpu = {
         &vmstate_pstate64,
         &vmstate_event,
         &vmstate_fpmr,
+        &vmstate_wfe,
         NULL
     }
 };

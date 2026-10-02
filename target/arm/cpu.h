@@ -775,7 +775,7 @@ typedef struct CPUArchState {
     /*
      * The event register is shared by all ARM profiles (A/R/M),
      * so it is stored in the top-level CPU state.
-     * WFE/SEV handling is currently implemented only for M-profile.
+     * Events can be signalled by another vCPU or the I/O thread.
      */
     bool event_register;
 
@@ -972,6 +972,7 @@ struct ArchCPU {
     uint64_t *cpreg_vmstate_indexes;
     uint64_t *cpreg_vmstate_values;
     int32_t cpreg_vmstate_array_len;
+    bool wfe_vmstate; /* M-profile cpu/wfe migration subsection */
 
     DynamicGDBFeatureInfo dyn_sysreg_feature;
     DynamicGDBFeatureInfo dyn_svereg_feature;

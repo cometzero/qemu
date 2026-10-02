@@ -480,7 +480,7 @@ void HELPER(sev)(CPUARMState *env)
     CPUState *cs = env_cpu(env);
     CPU_FOREACH(cs) {
         ARMCPU *target_cpu = ARM_CPU(cs);
-        target_cpu->env.event_register = true;
+        qatomic_set(&target_cpu->env.event_register, true);
         if (!qemu_cpu_is_self(cs)) {
             qemu_cpu_kick(cs);
         }
