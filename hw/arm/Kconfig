@@ -156,6 +156,16 @@ config REALVIEW
     select DS1338 # I2C RTC+NVRAM
     select USB_OHCI_SYSBUS
 
+config ZENA_CSS
+    bool
+    default y
+    depends on TCG && AARCH64
+    select ARM_GIC
+    select DEVICE_TREE
+    select PL011
+    select PL031
+    select VIRTIO_MMIO
+
 config SBSA_REF
     bool
     default y

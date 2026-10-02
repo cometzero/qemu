@@ -106,6 +106,7 @@ Board-specific documentation
    arm/xlnx-versal-virt
    arm/xlnx-zynq
    arm/xlnx-zcu102
+   arm/zena-css
 
 Emulated CPU architecture support
 =================================
