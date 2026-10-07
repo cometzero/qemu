@@ -38,6 +38,7 @@
 #include "hw/core/qdev-properties.h"
 #if !defined(CONFIG_USER_ONLY)
 #include "hw/core/loader.h"
+#include "hw/core/irq.h"
 #include "hw/core/boards.h"
 #include "hw/intc/arm_gicv5_stream.h"
 #ifdef CONFIG_TCG
@@ -382,6 +383,9 @@ static void arm_cpu_reset_hold(Object *obj, ResetType type)
         acc->parent_phases.hold(obj, type);
     }
 
+#ifndef CONFIG_USER_ONLY
+    qemu_set_irq(cpu->powerdown_wfi, 0);
+#endif
     memset(env, 0, offsetof(CPUARMState, end_reset_fields));
 
     g_hash_table_foreach(cpu->cp_regs, cp_reg_reset, cpu);
@@ -888,6 +892,9 @@ bool arm_cpu_exec_halt(CPUState *cs)
         /* We're about to come out of WFI/WFE: disable the WFxT timer */
         ARMCPU *cpu = ARM_CPU(cs);
 
+#ifndef CONFIG_USER_ONLY
+        qemu_set_irq(cpu->powerdown_wfi, 0);
+#endif
         if (arm_feature(&cpu->env, ARM_FEATURE_M) &&
             qatomic_read(&cpu->env.halt_reason) == HALT_WFE) {
             qatomic_xchg(&cpu->env.event_register, false);
@@ -1281,6 +1288,8 @@ static void arm_cpu_initfn(Object *obj)
         qdev_init_gpio_in(DEVICE(cpu), arm_cpu_set_irq, 6);
     }
 
+    qdev_init_gpio_out_named(DEVICE(cpu), &cpu->powerdown_wfi,
+                            "powerdown-wfi", 1);
     qdev_init_gpio_out(DEVICE(cpu), cpu->gt_timer_outputs,
                        ARRAY_SIZE(cpu->gt_timer_outputs));
 
