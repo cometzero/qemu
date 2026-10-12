@@ -6,6 +6,7 @@
  * intentionally does not instantiate the RSE or Safety Island firmware.
  */
 #include "qemu/osdep.h"
+#include <libfdt.h>
 #include "qapi/error.h"
 #include "qemu/error-report.h"
 #include "qemu/units.h"
@@ -261,6 +262,71 @@ static void apollo_modify_dtb(const struct arm_boot_info *info, void *fdt)
 {
     ApolloMachineState *s = container_of(info, ApolloMachineState, bootinfo);
     uint64_t high_size = MACHINE(s)->ram_size - info->ram_size;
+    static const char * const unavailable[] = {
+        "/firmware/scmi", "/soc/sram@180000", "/soc/timer@1a810000",
+        "/soc/interrupt-controller@20800000/msi-controller@20840000",
+        "/soc/watchdog@1a420000", "/soc/gpio@40750000",
+        "/soc/mailbox@40020000", "/soc/mailbox@40050000",
+        "/soc/mailbox@400b0000", "/soc/mailbox@400e0000",
+        "/soc/si_remoteproc", "/soc/iommu@1c0000000",
+        "/soc/i2c@30100000", "/soc/i2c@30110000",
+        "/soc/i2c@30120000", "/soc/i2c@30130000",
+        "/soc/i2c@30140000", "/soc/i2c@30150000",
+        "/soc/spi@30160000", "/soc/spi@30170000",
+        "/soc/spi@30180000", "/soc/spi@30190000",
+        "/soc/serial@301a0000", "/soc/serial@301b0000",
+        "/soc/serial@301c0000", "/soc/serial@301d0000",
+        "/soc/gpio@301e0000", "/soc/gpio@301f0000",
+        "/soc/pcie-epc@30300000", "/soc/pcie@43b50000",
+        "/soc/virtio@30030000", "/soc/virtio@30040000",
+        "/soc/virtio@30050000",
+    };
+    static const char * const mapped[] = {
+        "/interrupt-controller@20800000", "/serial@1a400000", "/rtc@300d0000",
+    };
+    const char *gic = "/soc/interrupt-controller@20800000";
+
+    /* Saturn describes the full board; this machine implements the AP subset. */
+    for (int i = 0; i < ARRAY_SIZE(unavailable); i++) {
+        if (fdt_path_offset(fdt, unavailable[i]) >= 0) {
+            qemu_fdt_setprop_string(fdt, unavailable[i], "status", "disabled");
+        }
+    }
+    /* Native PrimeCell IDs live at the end of a 4 KiB register window. */
+    for (int i = 0; i < ARRAY_SIZE(mapped); i++) {
+        g_autofree char *node = g_strconcat("/soc", mapped[i], NULL);
+        if (fdt_path_offset(fdt, node) >= 0) {
+            int len;
+            int source = fdt_path_offset(s->fdt, mapped[i]);
+            const void *reg = fdt_getprop(s->fdt, source, "reg", &len);
+
+            qemu_fdt_setprop(fdt, node, "reg", reg, len);
+        }
+    }
+    if (fdt_path_offset(fdt, gic) >= 0) {
+        qemu_fdt_setprop_cell(fdt, gic, "#redistributor-regions",
+                             MACHINE(s)->smp.cpus);
+    }
+    for (int i = MACHINE(s)->smp.cpus; i < 16; i++) {
+        g_autofree char *node = g_strdup_printf("/cpus/cpu@%" PRIx64,
+                                               apollo_mpidr(i));
+        if (fdt_path_offset(fdt, node) >= 0) {
+            qemu_fdt_setprop_string(fdt, node, "status", "disabled");
+        }
+    }
+    for (int i = 0; i < 2; i++) {
+        g_autofree char *node = g_strdup_printf("/soc/i2s@%x",
+                                               0x30200000 + i * 0x10000);
+        if (fdt_path_offset(fdt, node) >= 0) {
+            /* No pin controller is needed by the native I2S model. */
+            fdt_nop_property(fdt, fdt_path_offset(fdt, node), "pinctrl-0");
+            fdt_nop_property(fdt, fdt_path_offset(fdt, node), "pinctrl-names");
+            if (!s->i2s_dma) {
+                fdt_nop_property(fdt, fdt_path_offset(fdt, node), "dmas");
+                fdt_nop_property(fdt, fdt_path_offset(fdt, node), "dma-names");
+            }
+        }
+    }
     /* The loader only uses the contiguous low bank for boot payloads. */
     if (high_size) {
         qemu_fdt_add_subnode(fdt, "/memory@20000000000");
