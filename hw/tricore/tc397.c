@@ -95,7 +95,7 @@ static void tc397_init(MachineState *machine)
 {
     TC397MachineState *s = TC397_MACHINE(machine);
     MemoryRegion *sysmem = get_system_memory();
-    DeviceState *ir, *uart, *stm, *port, *can;
+    DeviceState *ir, *uart, *stm, *port, *can, *qspi;
     Clock *fstm;
 
     s->cpu = TRICORE_CPU(cpu_create(machine->cpu_type));
@@ -157,6 +157,14 @@ static void tc397_init(MachineState *machine)
     for (unsigned i = 0; i < 16; i++) {
         sysbus_connect_irq(SYS_BUS_DEVICE(can), i,
             qdev_get_gpio_in_named(ir, "irq", 0x16c + i));
+    }
+
+    qspi = tc397_new_device(machine, "qspi0", "tc397-qspi");
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(qspi), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(qspi), 0, 0xf0001c00);
+    for (unsigned i = 0; i < 3; i++) {
+        sysbus_connect_irq(SYS_BUS_DEVICE(qspi), i,
+            qdev_get_gpio_in_named(ir, "irq", 0x3c + i));
     }
 
     stm = tc397_new_device(machine, "stm0", TYPE_TRICORE_STM);
