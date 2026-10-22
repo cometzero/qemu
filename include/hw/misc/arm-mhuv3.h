@@ -8,4 +8,7 @@
 #define TYPE_ARM_MHUV3 "arm-mhuv3"
 OBJECT_DECLARE_SIMPLE_TYPE(ARMMHUv3State, ARM_MHUV3)
 
+/* In-process peers use channel zero, doorbell zero. */
+void arm_mhuv3_doorbell(ARMMHUv3State *s, bool assert);
+
 #endif

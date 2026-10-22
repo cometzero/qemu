@@ -53,6 +53,17 @@ static void mhu_update(ARMMHUv3State *s)
     qemu_set_irq(s->irq[1], rx);
 }
 
+void arm_mhuv3_doorbell(ARMMHUv3State *s, bool assert)
+{
+    if (assert) {
+        s->status[0] |= 1;
+    } else {
+        s->ack[0] |= s->status[0] & 1;
+        s->status[0] &= ~1;
+    }
+    mhu_update(s);
+}
+
 static uint64_t mhu_read(void *opaque, hwaddr addr, unsigned size)
 {
     MHUFrame *f = opaque;
