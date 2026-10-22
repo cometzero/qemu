@@ -55,6 +55,39 @@ bool arm_is_psci_call(ARMCPU *cpu, int excp_type)
     return true;
 }
 
+static CPUState *arm_psci_get_cpu_by_id(ARMCPU *source, uint64_t id)
+{
+    if (!source->psci_num_cpus) {
+        return arm_get_cpu_by_id(id);
+    }
+    for (unsigned i = 0; i < source->psci_num_cpus; i++) {
+        ARMCPU *target = source->psci_cpus[i];
+
+        if (arm_cpu_mp_affinity(target) == id) {
+            return CPU(target);
+        }
+    }
+    return NULL;
+}
+
+static bool arm_psci_affinity_exists(ARMCPU *source, uint64_t affinity,
+                                     uint64_t level)
+{
+    uint64_t mask;
+
+    if (level > 3) {
+        return false;
+    }
+    mask = ~((1ULL << (level * 8)) - 1);
+    for (unsigned i = 0; i < source->psci_num_cpus; i++) {
+        if ((arm_cpu_mp_affinity(source->psci_cpus[i]) & mask) ==
+            (affinity & mask)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void arm_handle_psci_call(ARMCPU *cpu)
 {
     /*
@@ -104,7 +137,7 @@ void arm_handle_psci_call(ARMCPU *cpu)
 
         switch (param[2]) {
         case 0:
-            target_cpu_state = arm_get_cpu_by_id(mpidr);
+            target_cpu_state = arm_psci_get_cpu_by_id(cpu, mpidr);
             if (!target_cpu_state) {
                 ret = QEMU_PSCI_RET_INVALID_PARAMS;
                 break;
@@ -115,8 +148,10 @@ void arm_handle_psci_call(ARMCPU *cpu)
             ret = target_cpu->power_state;
             break;
         default:
-            /* Everything above affinity level 0 is always on. */
-            ret = 0;
+            /* Existing affinity groups above level 0 are always on. */
+            ret = cpu->psci_num_cpus &&
+                  !arm_psci_affinity_exists(cpu, mpidr, param[2]) ?
+                  QEMU_PSCI_RET_INVALID_PARAMS : 0;
         }
         break;
     case QEMU_PSCI_0_2_FN_SYSTEM_RESET:
@@ -151,8 +186,9 @@ void arm_handle_psci_call(ARMCPU *cpu)
         mpidr = param[1];
         entry = param[2];
         context_id = param[3];
-        ret = arm_set_cpu_on(mpidr, entry, context_id,
-                             target_el, target_aarch64);
+        ret = arm_set_cpu_on_target(arm_psci_get_cpu_by_id(cpu, mpidr),
+                                    entry, context_id, target_el,
+                                    target_aarch64);
         break;
     }
     case QEMU_PSCI_0_1_FN_CPU_OFF:

@@ -1084,6 +1084,9 @@ struct ArchCPU {
      * 0 - disabled, 1 - smc, 2 - hvc
      */
     uint32_t psci_conduit;
+    /* Optional board-owned emulated-PSCI domain; zero means all CPUs. */
+    ARMCPU **psci_cpus;
+    unsigned psci_num_cpus;
 
     /* For v8M, initial value of the Secure VTOR */
     uint32_t init_svtor;

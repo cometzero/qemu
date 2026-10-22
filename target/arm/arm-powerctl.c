@@ -91,12 +91,24 @@ static void arm_set_cpu_on_async_work(CPUState *target_cpu_state,
 int arm_set_cpu_on(uint64_t cpuid, uint64_t entry, uint64_t context_id,
                    uint32_t target_el, bool target_aa64)
 {
-    CPUState *target_cpu_state;
+    return arm_set_cpu_on_target(arm_get_cpu_by_id(cpuid), entry, context_id,
+                                 target_el, target_aa64);
+}
+
+int arm_set_cpu_on_target(CPUState *target_cpu_state, uint64_t entry,
+                          uint64_t context_id, uint32_t target_el,
+                          bool target_aa64)
+{
     ARMCPU *target_cpu;
     struct CpuOnInfo *info;
+    uint64_t cpuid;
 
     assert(bql_locked());
 
+    if (!target_cpu_state) {
+        return QEMU_ARM_POWERCTL_INVALID_PARAM;
+    }
+    cpuid = arm_cpu_mp_affinity(ARM_CPU(target_cpu_state));
     trace_arm_powerctl_set_cpu_on(cpuid, target_el,
                                   target_aa64 ? "aarch64" : "aarch32",
                                   entry, context_id);
@@ -109,13 +121,6 @@ int arm_set_cpu_on(uint64_t cpuid, uint64_t entry, uint64_t context_id,
          * if we are booting in AArch64 mode then "entry" needs to be 4 bytes
          * aligned.
          */
-        return QEMU_ARM_POWERCTL_INVALID_PARAM;
-    }
-
-    /* Retrieve the cpu we are powering up */
-    target_cpu_state = arm_get_cpu_by_id(cpuid);
-    if (!target_cpu_state) {
-        /* The cpu was not found */
         return QEMU_ARM_POWERCTL_INVALID_PARAM;
     }
 

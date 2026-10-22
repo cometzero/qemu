@@ -38,6 +38,15 @@ void armv7m_load_kernel(ARMCPU *cpu, const char *kernel_filename,
 
 /* arm_boot.c */
 struct arm_boot_info {
+    /*
+     * Optional boot domain. A zero count retains the traditional machine-wide
+     * CPU scope. The array is board-owned and must outlive all of its CPUs.
+     * Only these CPUs receive boot_info, reset handlers and emulated PSCI.
+     */
+    ARMCPU **boot_cpus;
+    unsigned nb_boot_cpus;
+    /* NULL retains machine-wide direct-Linux device initialization. */
+    Object *boot_devices_root;
     uint64_t ram_size;
     const char *shim_filename;
     const char *kernel_filename;

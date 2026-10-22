@@ -49,6 +49,10 @@ CPUState *arm_get_cpu_by_id(uint64_t cpuid);
 int arm_set_cpu_on(uint64_t cpuid, uint64_t entry, uint64_t context_id,
                    uint32_t target_el, bool target_aa64);
 
+/* As above, with a CPU already resolved within the caller's power domain. */
+int arm_set_cpu_on_target(CPUState *target, uint64_t entry, uint64_t context_id,
+                          uint32_t target_el, bool target_aa64);
+
 /*
  * arm_set_cpu_off:
  * @cpuid: the id of the CPU we want to stop/shut down.

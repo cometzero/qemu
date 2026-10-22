@@ -754,6 +754,20 @@ static int do_arm_linux_init(Object *obj, void *opaque)
     return 0;
 }
 
+static bool arm_cpu_in_boot_domain(const struct arm_boot_info *info,
+                                   CPUState *cs)
+{
+    if (!info->nb_boot_cpus) {
+        return true;
+    }
+    for (unsigned i = 0; i < info->nb_boot_cpus; i++) {
+        if (CPU(info->boot_cpus[i]) == cs) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static ssize_t arm_load_elf(struct arm_boot_info *info, uint64_t *pentry,
                             uint64_t *lowaddr, uint64_t *highaddr,
                             int elf_machine, AddressSpace *as)
@@ -1102,13 +1116,16 @@ static void arm_setup_direct_kernel_boot(ARMCPU *cpu,
          * Notify devices which need to fake up firmware initialization
          * that we're doing a direct kernel boot.
          */
-        object_child_foreach_recursive(object_get_root(),
+        object_child_foreach_recursive(info->boot_devices_root ?:
+                                       object_get_root(),
                                        do_arm_linux_init, info);
     }
     info->is_linux = is_linux;
 
     for (cs = first_cpu; cs; cs = CPU_NEXT(cs)) {
-        ARM_CPU(cs)->env.boot_info = info;
+        if (arm_cpu_in_boot_domain(info, cs)) {
+            ARM_CPU(cs)->env.boot_info = info;
+        }
     }
 }
 
@@ -1190,6 +1207,9 @@ void arm_load_kernel(ARMCPU *cpu, MachineState *ms, struct arm_boot_info *info)
      * arranging that we start it correctly.
      */
     for (cs = first_cpu; cs; cs = CPU_NEXT(cs)) {
+        if (!arm_cpu_in_boot_domain(info, cs)) {
+            continue;
+        }
         qemu_register_reset(do_cpu_reset, ARM_CPU(cs));
         nb_cpus++;
     }
@@ -1257,6 +1277,11 @@ void arm_load_kernel(ARMCPU *cpu, MachineState *ms, struct arm_boot_info *info)
         for (cs = first_cpu; cs; cs = CPU_NEXT(cs)) {
             Object *cpuobj = OBJECT(cs);
 
+            if (!arm_cpu_in_boot_domain(info, cs)) {
+                continue;
+            }
+            ARM_CPU(cs)->psci_cpus = info->boot_cpus;
+            ARM_CPU(cs)->psci_num_cpus = info->nb_boot_cpus;
             object_property_set_int(cpuobj, "psci-conduit", info->psci_conduit,
                                     &error_abort);
             /* Secondary CPUs start in PSCI powered-down state.  */
