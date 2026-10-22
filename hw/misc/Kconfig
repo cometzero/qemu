@@ -302,6 +302,9 @@ config SOPHGO_CV1800B_CLK
 config ARM_MHUV3
     bool
 
+config ZENA_RSE_ATU
+    bool
+
 source macio/Kconfig
 
 config QCOM_QDSP6SS_CLK

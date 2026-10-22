@@ -1,0 +1,19 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+#ifndef HW_MISC_ZENA_RSE_ATU_H
+#define HW_MISC_ZENA_RSE_ATU_H
+
+#include "hw/arm/zena-css-fabric.h"
+#include "hw/core/irq.h"
+
+typedef struct ZenaRSEATU ZenaRSEATU;
+
+/*
+ * Map the RSE's 32-region, 8 KiB-granule ATU. The config frame is at
+ * 0x50150000 and upstream windows retain their logical addresses:
+ * 0x12000000/16 MiB, 0x60000000/256 MiB, 0x70000000/256 MiB.
+ * Regions reset disabled. The board must export permitted fabric targets.
+ */
+ZenaRSEATU *zena_rse_atu_create(Object *parent, MemoryRegion *rse_root,
+                               ZenaFabric *fabric, qemu_irq irq);
+
+#endif
