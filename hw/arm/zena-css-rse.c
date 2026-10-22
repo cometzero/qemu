@@ -14,13 +14,14 @@
 #include "qemu/module.h"
 #include "qemu/units.h"
 #include "hw/arm/armv7m.h"
-#include "hw/arm/boot.h"
+#include "hw/arm/zena-css-rse.h"
 #include "hw/char/pl011.h"
 #include "hw/core/boards.h"
 #include "hw/core/irq.h"
 #include "hw/core/loader.h"
 #include "hw/core/qdev-clock.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/cpu/cluster.h"
 #include "hw/misc/tz-mpc.h"
 #include "hw/misc/tz-ppc.h"
 #include "hw/timer/sse-counter.h"
@@ -34,6 +35,9 @@
 
 #define TYPE_ZENA_RSE MACHINE_TYPE_NAME("zena-css-rse")
 OBJECT_DECLARE_SIMPLE_TYPE(ZenaRSEState, ZENA_RSE)
+
+#define TYPE_ZENA_RSE_DOMAIN "zena-css-rse-domain"
+OBJECT_DECLARE_SIMPLE_TYPE(ZenaRSEDomain, ZENA_RSE_DOMAIN)
 
 #define TYPE_ZENA_RSE_FILTER "zena-rse-secure-filter"
 #define RSE_VM_SIZE (256 * KiB)
@@ -55,8 +59,11 @@ typedef struct RSESecureFilter {
     bool privileged;
 } RSESecureFilter;
 
-struct ZenaRSEState {
-    MachineState parent_obj;
+struct ZenaRSEDomain {
+    Object parent_obj;
+    MemoryRegion *root;
+    AddressSpace loader_as;
+    CPUClusterState cluster;
     ARMv7MState armv7m;
     TZMPC mpc[2];
     TZPPC ppc[2];
@@ -71,8 +78,11 @@ struct ZenaRSEState {
     RSESecureFilter filters[7];
     unsigned nfilters;
     Clock *clock;
-    Error *migration_blocker;
-    uint32_t init_svtor;
+    DeviceState *timers[4];
+    DeviceState *uart;
+    bool initialized;
+    bool local_reset_pending;
+    GPtrArray *reset_devices;
     uint32_t secrespcfg;
     uint32_t nsccfg;
     uint32_t spcsecctrl;
@@ -83,6 +93,13 @@ struct ZenaRSEState {
     uint32_t ppc_irq_enable;
     uint32_t ppc_irq_status;
     uint32_t mpc_irq_status;
+};
+
+struct ZenaRSEState {
+    MachineState parent_obj;
+    ZenaRSEDomain domain;
+    Error *migration_blocker;
+    uint32_t init_svtor;
 };
 
 static MemTxResult rse_block_read(void *opaque, hwaddr addr, uint64_t *value,
@@ -145,7 +162,7 @@ static void rse_filter_class_init(ObjectClass *oc, const void *data)
     ic->num_indexes = rse_filter_num_indexes;
 }
 
-static MemoryRegion *rse_secure_filter(ZenaRSEState *s, MemoryRegion *mr,
+static MemoryRegion *rse_secure_filter(ZenaRSEDomain *s, MemoryRegion *mr,
                                        bool privileged, const char *name)
 {
     RSESecureFilter *f;
@@ -163,15 +180,15 @@ static MemoryRegion *rse_secure_filter(ZenaRSEState *s, MemoryRegion *mr,
     return MEMORY_REGION(&f->iommu);
 }
 
-static void rse_alias(ZenaRSEState *s, unsigned index, MemoryRegion *mr,
+static void rse_alias(ZenaRSEDomain *s, unsigned index, MemoryRegion *mr,
                       hwaddr addr, const char *name)
 {
     memory_region_init_alias(&s->aliases[index], OBJECT(s), name, mr, 0,
                              memory_region_size(mr));
-    memory_region_add_subregion(get_system_memory(), addr, &s->aliases[index]);
+    memory_region_add_subregion(s->root, addr, &s->aliases[index]);
 }
 
-static void rse_update_ppc(ZenaRSEState *s)
+static void rse_update_ppc(ZenaRSEDomain *s)
 {
     unsigned i;
     uint32_t ap = (s->ppc_sp & ~s->ppc_ns) | (s->ppc_nsp & s->ppc_ns);
@@ -198,7 +215,7 @@ static void rse_update_ppc(ZenaRSEState *s)
 
 static void rse_ppc_irq(void *opaque, int n, int level)
 {
-    ZenaRSEState *s = opaque;
+    ZenaRSEDomain *s = opaque;
 
     s->ppc_irq_status = deposit32(s->ppc_irq_status, n * 4, 1, !!level);
     qemu_set_irq(qdev_get_gpio_in(DEVICE(&s->armv7m), 10),
@@ -207,7 +224,7 @@ static void rse_ppc_irq(void *opaque, int n, int level)
 
 static void rse_mpc_irq(void *opaque, int n, int level)
 {
-    ZenaRSEState *s = opaque;
+    ZenaRSEDomain *s = opaque;
 
     s->mpc_irq_status = deposit32(s->mpc_irq_status, n, 1, !!level);
     qemu_set_irq(qdev_get_gpio_in(DEVICE(&s->armv7m), 9),
@@ -226,7 +243,7 @@ static uint32_t rse_id_read(hwaddr addr, uint8_t part)
 static MemTxResult rse_sacfg_read(void *opaque, hwaddr addr, uint64_t *value,
                                   unsigned size, MemTxAttrs attrs)
 {
-    ZenaRSEState *s = opaque;
+    ZenaRSEDomain *s = opaque;
 
     if (!attrs.unspecified && (!attrs.secure || attrs.user)) {
         return MEMTX_ERROR;
@@ -279,7 +296,7 @@ static MemTxResult rse_sacfg_read(void *opaque, hwaddr addr, uint64_t *value,
 static MemTxResult rse_sacfg_write(void *opaque, hwaddr addr, uint64_t value,
                                    unsigned size, MemTxAttrs attrs)
 {
-    ZenaRSEState *s = opaque;
+    ZenaRSEDomain *s = opaque;
     unsigned i;
 
     if (!attrs.unspecified && (!attrs.secure || attrs.user)) {
@@ -336,7 +353,7 @@ static MemTxResult rse_sacfg_write(void *opaque, hwaddr addr, uint64_t value,
 static MemTxResult rse_nsacfg_read(void *opaque, hwaddr addr, uint64_t *value,
                                    unsigned size, MemTxAttrs attrs)
 {
-    ZenaRSEState *s = opaque;
+    ZenaRSEDomain *s = opaque;
 
     if (attrs.user) {
         return MEMTX_ERROR;
@@ -354,7 +371,7 @@ static MemTxResult rse_nsacfg_read(void *opaque, hwaddr addr, uint64_t *value,
 static MemTxResult rse_nsacfg_write(void *opaque, hwaddr addr, uint64_t value,
                                     unsigned size, MemTxAttrs attrs)
 {
-    ZenaRSEState *s = opaque;
+    ZenaRSEDomain *s = opaque;
 
     if (attrs.user || addr != 0xb0) {
         return MEMTX_ERROR;
@@ -418,7 +435,7 @@ static const MemoryRegionOps rse_sysinfo_ops = {
 static void rse_idau_check(IDAUInterface *ii, uint32_t addr, int *region,
                            bool *exempt, bool *ns, bool *nsc)
 {
-    ZenaRSEState *s = ZENA_RSE(ii);
+    ZenaRSEDomain *s = ZENA_RSE_DOMAIN(ii);
 
     *region = extract32(addr, 28, 4);
     *ns = !(*region & 1);
@@ -429,9 +446,10 @@ static void rse_idau_check(IDAUInterface *ii, uint32_t addr, int *region,
 
 static void rse_reset(void *opaque)
 {
-    ZenaRSEState *s = opaque;
+    ZenaRSEDomain *s = opaque;
     unsigned i;
 
+    s->local_reset_pending = false;
     s->spcsecctrl = 0;
     s->secrespcfg = 0;
     s->nsccfg = 0;
@@ -454,62 +472,121 @@ static void rse_reset(void *opaque)
     qemu_set_irq(qdev_get_gpio_in(DEVICE(&s->armv7m), 10), 0);
 }
 
-static void rse_init(MachineState *ms)
+static void rse_cpu_reset(void *opaque)
 {
-    ZenaRSEState *s = ZENA_RSE(ms);
-    MemoryRegion *sysmem = get_system_memory();
-    MemoryRegion *mr;
-    DeviceState *uart;
-    unsigned i;
-    static const unsigned timer_port[] = { 0, 1, 2, 5 };
-    static const unsigned timer_irq[] = { 3, 4, 5, 27 };
+    ZenaRSEDomain *s = opaque;
 
-    if (!tcg_enabled() && !qtest_enabled()) {
-        error_report("zena-css-rse requires TCG");
-        exit(1);
+    cpu_reset(CPU(s->armv7m.cpu));
+}
+
+static int rse_reset_cpu_device(Object *obj, void *opaque)
+{
+    DeviceState *dev = (DeviceState *)object_dynamic_cast(obj, TYPE_DEVICE);
+
+    if (dev && dev->realized && !object_dynamic_cast(obj, TYPE_CPU)) {
+        device_cold_reset(dev);
     }
-    if (ms->ram_size != RSE_RAM_SIZE) {
-        error_report("zena-css-rse has fixed 576 KiB RAM (-m 576K)");
-        exit(1);
+    return 0;
+}
+
+static void rse_local_reset(CPUState *cpu, run_on_cpu_data data)
+{
+    ZenaRSEDomain *s = data.host_ptr;
+    unsigned i;
+
+    /* A system reset may have superseded this queued domain reset. */
+    if (!s->local_reset_pending) {
+        return;
     }
-    if (ms->firmware || ms->dtb || ms->initrd_filename ||
-        (ms->kernel_cmdline && *ms->kernel_cmdline)) {
-        error_report("zena-css-rse supports runtime -kernel only; "
-                     "-bios, -dtb, -initrd and -append are unsupported");
-        exit(1);
+    for (i = 0; i < s->reset_devices->len; i++) {
+        device_cold_reset(g_ptr_array_index(s->reset_devices, i));
     }
-    if ((s->init_svtor & 0x7f) ||
-        !(s->init_svtor == 0x10000000 ||
-          (s->init_svtor >= 0x31000000 && s->init_svtor < 0x31080000))) {
-        error_report("zena-css-rse init-svtor must be 128-byte aligned "
-                     "in Secure VM or at Secure ITCM base");
-        exit(1);
+    for (i = 0; i < 2; i++) {
+        device_cold_reset(DEVICE(&s->mpc[i]));
+        device_cold_reset(DEVICE(&s->ppc[i]));
     }
-    if (ms->kernel_filename) {
+    device_cold_reset(DEVICE(&s->counter));
+    for (i = 0; i < ARRAY_SIZE(s->timers); i++) {
+        device_cold_reset(s->timers[i]);
+    }
+    device_cold_reset(s->uart);
+    object_child_foreach_recursive(OBJECT(&s->armv7m), rse_reset_cpu_device,
+                                   NULL);
+    rse_reset(s);
+    /* RAM is retained; only the RSE CPU reloads its reset vectors. */
+    cpu_reset(cpu);
+}
+
+static void rse_sysresetreq(void *opaque, int n, int level)
+{
+    ZenaRSEDomain *s = opaque;
+
+    if (level && !s->local_reset_pending) {
+        s->local_reset_pending = true;
+        /* Leave the AIRCR MMIO callback before resetting the CPU/NVIC. */
+        async_run_on_cpu(CPU(s->armv7m.cpu), rse_local_reset,
+                          RUN_ON_CPU_HOST_PTR(s));
+    }
+}
+
+static void rse_check_elf(const char *filename, const char *option)
+{
+    if (filename) {
         union {
             Elf32_Ehdr elf32;
             Elf64_Ehdr elf64;
         } hdr;
         bool is64;
 
-        if (!load_elf_hdr(ms->kernel_filename, &hdr, &is64, &error_fatal) ||
+        if (!load_elf_hdr(filename, &hdr, &is64, &error_fatal) ||
             is64 || hdr.elf32.e_ident[EI_DATA] != ELFDATA2LSB ||
             le16_to_cpu(hdr.elf32.e_machine) != EM_ARM) {
-            error_report("zena-css-rse -kernel requires a little-endian "
-                         "32-bit Arm ELF image");
+            error_report("zena-css-rse %s requires a little-endian "
+                         "32-bit Arm ELF image", option);
             exit(1);
         }
     }
-    error_setg(&s->migration_blocker, "zena-css-rse migration is unsupported");
-    migrate_add_blocker(&s->migration_blocker, &error_fatal);
+}
 
-    s->clock = clock_new(OBJECT(s), "rse-clock");
+static void rse_load_elf(ZenaRSEDomain *s, const char *filename)
+{
+    if (filename && load_elf_as(filename, NULL, NULL, NULL, NULL, NULL, NULL,
+                                NULL, ELFDATA2LSB, EM_ARM, 1, 0,
+                                &s->loader_as) < 0) {
+        error_report("Could not load RSE ELF '%s'", filename);
+        exit(1);
+    }
+}
+
+static void rse_domain_init(ZenaRSEDomain *s, Object *device_parent,
+                             MemoryRegion *root, const char *cpu_type,
+                             uint32_t init_svtor, unsigned cluster_id,
+                             unsigned serial_index, bool clustered,
+                             const char *secure_elf, const char *ns_elf)
+{
+    MemoryRegion *sysmem = root;
+    MemoryRegion *mr;
+    Object *cpu_parent = device_parent;
+    DeviceState *uart;
+    unsigned i;
+    static const unsigned timer_port[] = { 0, 1, 2, 5 };
+    static const unsigned timer_irq[] = { 3, 4, 5, 27 };
+
+    s->root = root;
+    s->reset_devices = g_ptr_array_new();
+    if (clustered) {
+        object_initialize_child(OBJECT(s), "cluster", &s->cluster,
+                                 TYPE_CPU_CLUSTER);
+        qdev_prop_set_uint32(DEVICE(&s->cluster), "cluster-id", cluster_id);
+        cpu_parent = OBJECT(&s->cluster);
+    }
+    s->clock = clock_new(device_parent, "rse-clock");
     clock_set_hz(s->clock, RSE_CLOCK_HZ);
-    object_initialize_child(OBJECT(s), "armv7m", &s->armv7m, TYPE_ARMV7M);
-    qdev_prop_set_string(DEVICE(&s->armv7m), "cpu-type", ms->cpu_type);
+    object_initialize_child(cpu_parent, "armv7m", &s->armv7m, TYPE_ARMV7M);
+    qdev_prop_set_string(DEVICE(&s->armv7m), "cpu-type", cpu_type);
     qdev_prop_set_uint32(DEVICE(&s->armv7m), "num-irq", 192);
     qdev_prop_set_uint32(DEVICE(&s->armv7m), "num-prio-bits", 3);
-    qdev_prop_set_uint32(DEVICE(&s->armv7m), "init-svtor", s->init_svtor);
+    qdev_prop_set_uint32(DEVICE(&s->armv7m), "init-svtor", init_svtor);
     object_property_set_link(OBJECT(&s->armv7m), "memory", OBJECT(sysmem),
                              &error_abort);
     object_property_set_link(OBJECT(&s->armv7m), "idau", OBJECT(s),
@@ -517,15 +594,21 @@ static void rse_init(MachineState *ms)
     qdev_connect_clock_in(DEVICE(&s->armv7m), "cpuclk", s->clock);
     qdev_connect_clock_in(DEVICE(&s->armv7m), "refclk", s->clock);
     sysbus_realize(SYS_BUS_DEVICE(&s->armv7m), &error_fatal);
+    if (clustered) {
+        qdev_realize(DEVICE(&s->cluster), NULL, &error_fatal);
+        qdev_connect_gpio_out_named(DEVICE(&s->armv7m), "SYSRESETREQ", 0,
+                                    qemu_allocate_irq(rse_sysresetreq, s, 0));
+    }
 
     for (i = 0; i < 2; i++) {
         g_autofree char *name = g_strdup_printf("zena-rse.vm%u", i);
         g_autofree char *mpcname = g_strdup_printf("mpc%u", i);
         SysBusDevice *mpc;
 
-        memory_region_init_ram(&s->vm[i], NULL, name, RSE_VM_SIZE,
-                                &error_fatal);
-        object_initialize_child(OBJECT(s), mpcname, &s->mpc[i], TYPE_TZ_MPC);
+        memory_region_init_ram_flags_nomigrate(&s->vm[i], OBJECT(s), name,
+                                                RSE_VM_SIZE, 0, &error_fatal);
+        object_initialize_child(device_parent, mpcname, &s->mpc[i],
+                                 TYPE_TZ_MPC);
         mpc = SYS_BUS_DEVICE(&s->mpc[i]);
         object_property_set_link(OBJECT(mpc), "downstream", OBJECT(&s->vm[i]),
                                  &error_abort);
@@ -543,29 +626,31 @@ static void rse_init(MachineState *ms)
         const char *name = i ? "zena-rse.dtcm" : "zena-rse.itcm";
         hwaddr base = i ? 0x20000000 : 0;
 
-        memory_region_init_ram(&s->tcm[i], NULL, name, RSE_TCM_SIZE,
-                                &error_fatal);
+        memory_region_init_ram_flags_nomigrate(&s->tcm[i], OBJECT(s), name,
+                                                RSE_TCM_SIZE, 0, &error_fatal);
         mr = rse_secure_filter(s, &s->tcm[i], false, name);
         memory_region_add_subregion(sysmem, base, mr);
         rse_alias(s, 2 + i, mr, base + 0x10000000, name);
     }
-    memory_region_init_rom(&s->rom, NULL, "zena-rse.rom", 128 * KiB,
-                            &error_fatal);
+    memory_region_init_ram_flags_nomigrate(&s->rom, OBJECT(s), "zena-rse.rom",
+                                            128 * KiB, 0, &error_fatal);
+    memory_region_set_readonly(&s->rom, true);
     mr = rse_secure_filter(s, &s->rom, false, "zena-rse.rom-filter");
     memory_region_add_subregion(sysmem, 0x11000000, mr);
 
-    object_initialize_child(OBJECT(s), "counter", &s->counter,
+    object_initialize_child(device_parent, "counter", &s->counter,
                             TYPE_SSE_COUNTER);
     qdev_connect_clock_in(DEVICE(&s->counter), "CLK", s->clock);
     sysbus_realize(SYS_BUS_DEVICE(&s->counter), &error_fatal);
-    object_initialize_child(OBJECT(s), "ppc0", &s->ppc[0], TYPE_TZ_PPC);
-    object_initialize_child(OBJECT(s), "ppcexp0", &s->ppc[1], TYPE_TZ_PPC);
+    object_initialize_child(device_parent, "ppc0", &s->ppc[0], TYPE_TZ_PPC);
+    object_initialize_child(device_parent, "ppcexp0", &s->ppc[1], TYPE_TZ_PPC);
     for (i = 0; i < 4; i++) {
         g_autofree char *name = g_strdup_printf("timer%u", i);
         g_autofree char *port = g_strdup_printf("port[%u]", timer_port[i]);
         DeviceState *timer = qdev_new(TYPE_SSE_TIMER);
 
-        object_property_add_child(OBJECT(s), name, OBJECT(timer));
+        s->timers[i] = timer;
+        object_property_add_child(device_parent, name, OBJECT(timer));
         object_property_set_link(OBJECT(timer), "counter", OBJECT(&s->counter),
                                  &error_abort);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(timer), &error_fatal);
@@ -598,8 +683,9 @@ static void rse_init(MachineState *ms)
     memory_region_add_subregion(sysmem, 0x5015b000, mr);
 
     uart = qdev_new(TYPE_PL011);
-    object_property_add_child(OBJECT(s), "uart", OBJECT(uart));
-    qdev_prop_set_chr(uart, "chardev", serial_hd(0));
+    s->uart = uart;
+    object_property_add_child(device_parent, "uart", OBJECT(uart));
+    qdev_prop_set_chr(uart, "chardev", serial_hd(serial_index));
     qdev_connect_clock_in(uart, "clk", s->clock);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(uart), &error_fatal);
     sysbus_connect_irq(SYS_BUS_DEVICE(uart), 0,
@@ -620,10 +706,106 @@ static void rse_init(MachineState *ms)
     /* SYSINFO is accessible irrespective of transaction security. */
     rse_alias(s, 8, &s->sysinfo, 0x48020000, "zena-rse.sysinfo-ns");
 
+    /* Neither image loading nor reset may use the machine's first CPU. */
+    address_space_init(&s->loader_as, root, "zena-rse.loader");
+    rse_load_elf(s, secure_elf);
+    rse_load_elf(s, ns_elf);
     qemu_register_reset(rse_reset, s);
-    armv7m_load_kernel(s->armv7m.cpu, ms->kernel_filename, s->init_svtor,
-                        s->init_svtor == 0x10000000 ? RSE_TCM_SIZE :
-                        0x31080000 - s->init_svtor);
+    qemu_register_reset(rse_cpu_reset, s);
+    s->initialized = true;
+}
+
+ZenaRSEDomain *zena_rse_create(Object *parent, MemoryRegion *root,
+                              unsigned cluster_id, unsigned serial_index,
+                              const char *secure_elf, const char *ns_elf)
+{
+    ZenaRSEDomain *s = ZENA_RSE_DOMAIN(object_new(TYPE_ZENA_RSE_DOMAIN));
+
+    rse_check_elf(secure_elf, "secure-elf");
+    rse_check_elf(ns_elf, "ns-elf");
+    object_property_add_child(parent, "rse", OBJECT(s));
+    object_unref(OBJECT(s));
+    rse_domain_init(s, OBJECT(s), root, ARM_CPU_TYPE_NAME("cortex-m55"),
+                     0x31000000, cluster_id, serial_index, true,
+                     secure_elf, ns_elf);
+    return s;
+}
+
+qemu_irq zena_rse_get_irq(ZenaRSEDomain *s, unsigned irq)
+{
+    assert(irq < 192);
+    return qdev_get_gpio_in(DEVICE(&s->armv7m), irq);
+}
+
+ARMCPU *zena_rse_get_cpu(ZenaRSEDomain *s)
+{
+    return s->armv7m.cpu;
+}
+
+void zena_rse_register_reset_device(ZenaRSEDomain *s, DeviceState *dev)
+{
+    /* The full machine owns dev for at least the lifetime of this domain. */
+    g_ptr_array_add(s->reset_devices, dev);
+}
+
+static void rse_domain_finalize(Object *obj)
+{
+    ZenaRSEDomain *s = ZENA_RSE_DOMAIN(obj);
+    unsigned i;
+
+    g_clear_pointer(&s->reset_devices, g_ptr_array_unref);
+
+    if (s->initialized) {
+        qemu_unregister_reset(rse_reset, s);
+        qemu_unregister_reset(rse_cpu_reset, s);
+        address_space_destroy(&s->loader_as);
+    }
+    for (i = 0; i < s->nfilters; i++) {
+        address_space_destroy(&s->filters[i].downstream_as);
+        address_space_destroy(&s->filters[i].blocked_as);
+    }
+}
+
+static void rse_domain_class_init(ObjectClass *oc, const void *data)
+{
+    IDAUInterfaceClass *ic = IDAU_INTERFACE_CLASS(oc);
+
+    ic->check = rse_idau_check;
+}
+
+static void rse_init(MachineState *ms)
+{
+    ZenaRSEState *s = ZENA_RSE(ms);
+
+    if (!tcg_enabled() && !qtest_enabled()) {
+        error_report("zena-css-rse requires TCG");
+        exit(1);
+    }
+    if (ms->ram_size != RSE_RAM_SIZE) {
+        error_report("zena-css-rse has fixed 576 KiB RAM (-m 576K)");
+        exit(1);
+    }
+    if (ms->firmware || ms->dtb || ms->initrd_filename ||
+        (ms->kernel_cmdline && *ms->kernel_cmdline)) {
+        error_report("zena-css-rse supports runtime -kernel only; "
+                     "-bios, -dtb, -initrd and -append are unsupported");
+        exit(1);
+    }
+    if ((s->init_svtor & 0x7f) ||
+        !(s->init_svtor == 0x10000000 ||
+          (s->init_svtor >= 0x31000000 && s->init_svtor < 0x31080000))) {
+        error_report("zena-css-rse init-svtor must be 128-byte aligned "
+                     "in Secure VM or at Secure ITCM base");
+        exit(1);
+    }
+    rse_check_elf(ms->kernel_filename, "-kernel");
+    error_setg(&s->migration_blocker, "zena-css-rse migration is unsupported");
+    migrate_add_blocker(&s->migration_blocker, &error_fatal);
+
+    /* Keep standalone peripheral QOM paths and machine properties stable. */
+    object_initialize_child(OBJECT(s), "rse", &s->domain, TYPE_ZENA_RSE_DOMAIN);
+    rse_domain_init(&s->domain, OBJECT(s), get_system_memory(), ms->cpu_type,
+                     s->init_svtor, 0, 0, false, ms->kernel_filename, NULL);
 }
 
 static char *rse_get_boot_mode(Object *obj, Error **errp)
@@ -678,7 +860,6 @@ static void rse_finalize(Object *obj)
 static void rse_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
-    IDAUInterfaceClass *ic = IDAU_INTERFACE_CLASS(oc);
     static const char *const cpus[] = { ARM_CPU_TYPE_NAME("cortex-m55"), NULL };
 
     mc->desc = "Zena CSS RSE domain (local TF-M runtime development)";
@@ -691,7 +872,6 @@ static void rse_class_init(ObjectClass *oc, const void *data)
     mc->default_ram_size = RSE_RAM_SIZE;
     mc->no_cdrom = true;
     mc->block_default_type = IF_NONE;
-    ic->check = rse_idau_check;
     object_class_property_add_str(oc, "boot-mode", rse_get_boot_mode,
                                    rse_set_boot_mode);
     object_class_property_add(oc, "init-svtor", "uint64", &uint64_type_info,
@@ -707,13 +887,19 @@ static const TypeInfo rse_types[] = {
         .instance_size = sizeof(RSESecureFilter),
         .class_init = rse_filter_class_init,
     }, {
+        .name = TYPE_ZENA_RSE_DOMAIN,
+        .parent = TYPE_OBJECT,
+        .instance_size = sizeof(ZenaRSEDomain),
+        .instance_finalize = rse_domain_finalize,
+        .class_init = rse_domain_class_init,
+        .interfaces = (const InterfaceInfo[]) { { TYPE_IDAU_INTERFACE }, { } },
+    }, {
         .name = TYPE_ZENA_RSE,
         .parent = TYPE_MACHINE,
         .instance_size = sizeof(ZenaRSEState),
         .instance_init = rse_instance_init,
         .instance_finalize = rse_finalize,
         .class_init = rse_class_init,
-        .interfaces = (const InterfaceInfo[]) { { TYPE_IDAU_INTERFACE }, { } },
     },
 };
 

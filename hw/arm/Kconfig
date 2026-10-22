@@ -178,6 +178,7 @@ config ZENA_CSS_RSE
     default y
     depends on TCG && ARM
     select ARM_V7M
+    select CPU_CLUSTER
     select PL011
     select TZ_MPC
     select TZ_PPC
