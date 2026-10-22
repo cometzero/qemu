@@ -186,6 +186,17 @@ config ZENA_CSS_RSE
     select SSE_COUNTER
     select SSE_TIMER
 
+config ZENA_CSS_FULL
+    bool
+    default y
+    depends on TCG && AARCH64
+    select ZENA_CSS
+    select ZENA_CSS_RSE
+    select ZENA_CSS_SI
+    select ARM_MHUV3
+    select ZENA_RSE_ATU
+    select CPU_CLUSTER
+
 config SBSA_REF
     bool
     default y

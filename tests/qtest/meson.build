@@ -286,6 +286,7 @@ qtests_arm = \
 qtests_aarch64 = \
   (config_all_devices.has_key('CONFIG_ZENA_CSS_SI') ? ['zena-css-si-test'] : []) + \
   (config_all_devices.has_key('CONFIG_ZENA_CSS') ? ['zena-css-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_ZENA_CSS_FULL') ? ['zena-css-full-test', 'arm-mhuv3-test'] : []) + \
   (cpu != 'arm' and unpack_edk2_blobs ? ['bios-tables-test'] : []) +                            \
   (config_all_accel.has_key('CONFIG_TCG') and config_all_devices.has_key('CONFIG_TPM_TIS_SYSBUS') ?            \
     ['tpm-tis-device-test', 'tpm-tis-device-swtpm-test'] : []) +                                         \
