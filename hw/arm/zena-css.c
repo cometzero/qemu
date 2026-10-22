@@ -14,6 +14,8 @@
 #include "hw/arm/boot.h"
 #include "hw/arm/bsa.h"
 #include "hw/arm/fdt.h"
+#include "hw/arm/zena-css-full.h"
+#include "hw/cpu/cluster.h"
 #include "hw/char/pl011.h"
 #include "hw/core/boards.h"
 #include "hw/core/qdev-properties.h"
@@ -87,12 +89,23 @@ static void zena_parse_smp_config(MachineState *ms,
 
 struct ZenaCSSMachineState {
     MachineState parent_obj;
+    ZenaAPDomain *ap;
+    Error *migration_blocker;
+};
+
+struct ZenaAPDomain {
+    MachineState *ms;
+    Object *parent;
+    MemoryRegion *root;
+    unsigned ncpu;
+    unsigned serial_index;
+    bool clusters;
+    ARMCPU *cpu[ZENA_CORES_PER_CLUSTER * ZENA_MAX_CLUSTERS];
     struct arm_boot_info bootinfo;
     DeviceState *gic;
     int fdt_size;
     uint32_t gic_phandle;
     uint32_t clock_phandle;
-    Error *migration_blocker;
 };
 
 static const struct {
@@ -137,9 +150,9 @@ static CpuInstanceProperties zena_cpu_index_to_props(MachineState *ms,
     return zena_possible_cpu_arch_ids(ms)->cpus[cpu_index].props;
 }
 
-static void zena_create_fdt(ZenaCSSMachineState *s)
+static void zena_create_fdt(ZenaAPDomain *s)
 {
-    MachineState *ms = MACHINE(s);
+    MachineState *ms = s->ms;
     void *fdt;
 
     ms->fdt = create_device_tree(&s->fdt_size);
@@ -182,39 +195,51 @@ static void zena_create_fdt(ZenaCSSMachineState *s)
                           ZENA_PMU_INTID - 16, GIC_FDT_IRQ_FLAGS_LEVEL_HI);
 }
 
-static void zena_create_cpus(ZenaCSSMachineState *s)
+static void zena_create_cpus(ZenaAPDomain *s)
 {
-    MachineState *ms = MACHINE(s);
-    const CPUArchIdList *ids = zena_possible_cpu_arch_ids(ms);
+    MachineState *ms = s->ms;
+    const CPUArchIdList *ids =
+        MACHINE_GET_CLASS(ms)->possible_cpu_arch_ids(ms);
     DeviceState *dsu[ZENA_MAX_CLUSTERS];
-    MemoryRegion *sysmem = get_system_memory();
+    DeviceState *clusters[ZENA_MAX_CLUSTERS] = {};
+    MemoryRegion *sysmem = s->root;
     void *fdt = ms->fdt;
 
-    for (unsigned i = 0; i < ms->smp.clusters; i++) {
+    for (unsigned i = 0; i < (s->ncpu / ZENA_CORES_PER_CLUSTER); i++) {
         g_autofree char *name = g_strdup_printf("dsu%u", i);
 
         dsu[i] = qdev_new(TYPE_ARM_DSU120AE);
         qdev_prop_set_uint32(dsu[i], "num-cores", ZENA_CORES_PER_CLUSTER);
         qdev_prop_set_uint64(dsu[i], "affinity", (uint64_t)i << 16);
-        object_property_add_child(OBJECT(s), name, OBJECT(dsu[i]));
+        object_property_add_child(s->parent, name, OBJECT(dsu[i]));
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dsu[i]), &error_fatal);
+        if (s->clusters) {
+            g_autofree char *cname = g_strdup_printf("cluster%u", i);
+
+            clusters[i] = qdev_new(TYPE_CPU_CLUSTER);
+            object_property_add_child(s->parent, cname, OBJECT(clusters[i]));
+            qdev_prop_set_uint32(clusters[i], "cluster-id", i);
+        }
     }
 
     qemu_fdt_add_subnode(fdt, "/cpus");
     qemu_fdt_setprop_cell(fdt, "/cpus", "#address-cells", 2);
     qemu_fdt_setprop_cell(fdt, "/cpus", "#size-cells", 0);
     qemu_fdt_add_subnode(fdt, "/cpus/cpu-map");
-    for (int i = ms->smp.clusters - 1; i >= 0; i--) {
+    for (int i = (s->ncpu / ZENA_CORES_PER_CLUSTER) - 1; i >= 0; i--) {
         g_autofree char *node = g_strdup_printf("/cpus/cpu-map/cluster%d", i);
 
         qemu_fdt_add_subnode(fdt, node);
     }
 
-    for (unsigned i = 0; i < ms->smp.cpus; i++) {
+    for (unsigned i = 0; i < s->ncpu; i++) {
         Object *cpuobj = object_new(ms->cpu_type);
         g_autofree char *name = g_strdup_printf("cpu%u", i);
 
-        object_property_add_child(OBJECT(s), name, cpuobj);
+        Object *parent = s->clusters ?
+            OBJECT(clusters[i / ZENA_CORES_PER_CLUSTER]) : s->parent;
+
+        object_property_add_child(parent, name, cpuobj);
         object_property_set_int(cpuobj, "mp-affinity", ids->cpus[i].arch_id,
                                 &error_fatal);
         qdev_prop_set_uint64(DEVICE(cpuobj), "cntfrq", ZENA_COUNTER_HZ);
@@ -228,11 +253,18 @@ static void zena_create_cpus(ZenaCSSMachineState *s)
         CPU(cpuobj)->cpu_index = i;
         numa_cpu_pre_plug(&ids->cpus[i], DEVICE(cpuobj), &error_fatal);
         qdev_realize(DEVICE(cpuobj), NULL, &error_fatal);
+        s->cpu[i] = ARM_CPU(cpuobj);
         object_unref(cpuobj);
     }
 
+    if (s->clusters) {
+        for (unsigned i = 0; i < s->ncpu / ZENA_CORES_PER_CLUSTER; i++) {
+            qdev_realize_and_unref(clusters[i], NULL, &error_fatal);
+        }
+    }
+
     /* libfdt inserts nodes first; keep Linux's CPU enumeration ascending. */
-    for (int i = ms->smp.cpus - 1; i >= 0; i--) {
+    for (int i = s->ncpu - 1; i >= 0; i--) {
         g_autofree char *node = g_strdup_printf("/cpus/cpu@%" PRIx64,
                                                ids->cpus[i].arch_id);
         g_autofree char *map = g_strdup_printf(
@@ -251,10 +283,10 @@ static void zena_create_cpus(ZenaCSSMachineState *s)
     }
 }
 
-static void zena_create_gic(ZenaCSSMachineState *s)
+static void zena_create_gic(ZenaAPDomain *s)
 {
-    MachineState *ms = MACHINE(s);
-    unsigned ncpu = ms->smp.cpus;
+    MachineState *ms = s->ms;
+    unsigned ncpu = s->ncpu;
     DeviceState *its;
     SysBusDevice *gicbus;
     QList *counts = qlist_new();
@@ -276,6 +308,9 @@ static void zena_create_gic(ZenaCSSMachineState *s)
     };
 
     s->gic = qdev_new(TYPE_ARM_GIC720AE);
+    if (s->clusters) {
+        object_property_add_child(s->parent, "gic", OBJECT(s->gic));
+    }
     qdev_prop_set_uint32(s->gic, "revision", 4);
     qdev_prop_set_uint32(s->gic, "minor-revision", 1);
     qdev_prop_set_uint32(s->gic, "num-cpu", ncpu);
@@ -283,18 +318,20 @@ static void zena_create_gic(ZenaCSSMachineState *s)
     qdev_prop_set_bit(s->gic, "has-security-extensions", true);
     qdev_prop_set_bit(s->gic, "has-lpi", true);
     qdev_prop_set_bit(s->gic, "has-nmi",
-                     cpu_isar_feature(aa64_nmi, ARM_CPU(first_cpu)));
+                     cpu_isar_feature(aa64_nmi, s->cpu[0]));
     object_property_set_link(OBJECT(s->gic), "sysmem",
-                             OBJECT(get_system_memory()), &error_fatal);
+                             OBJECT(s->root), &error_fatal);
     qlist_append_int(counts, ncpu);
     qdev_prop_set_array(s->gic, "redist-region-count", counts);
     gicbus = SYS_BUS_DEVICE(s->gic);
     sysbus_realize_and_unref(gicbus, &error_fatal);
-    sysbus_mmio_map(gicbus, 0, ZENA_GIC_DIST_BASE);
-    sysbus_mmio_map(gicbus, 1, ZENA_GIC_REDIST_BASE);
+    memory_region_add_subregion(s->root, ZENA_GIC_DIST_BASE,
+                                sysbus_mmio_get_region(gicbus, 0));
+    memory_region_add_subregion(s->root, ZENA_GIC_REDIST_BASE,
+                                sysbus_mmio_get_region(gicbus, 1));
 
     for (unsigned i = 0; i < ncpu; i++) {
-        DeviceState *cpu = DEVICE(qemu_get_cpu(i));
+        DeviceState *cpu = DEVICE(s->cpu[i]);
         unsigned base = ZENA_NUM_SPI + i * GIC_INTERNAL;
 
         for (unsigned j = 0; j < ARRAY_SIZE(timer_irq); j++) {
@@ -312,10 +349,14 @@ static void zena_create_gic(ZenaCSSMachineState *s)
     }
 
     its = qdev_new(TYPE_ARM_GICV3_ITS);
+    if (s->clusters) {
+        object_property_add_child(s->parent, "its", OBJECT(its));
+    }
     object_property_set_link(OBJECT(its), "parent-gicv3", OBJECT(s->gic),
                              &error_fatal);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(its), &error_fatal);
-    sysbus_mmio_map(SYS_BUS_DEVICE(its), 0, ZENA_GIC_ITS_BASE);
+    memory_region_add_subregion(s->root, ZENA_GIC_ITS_BASE,
+        sysbus_mmio_get_region(SYS_BUS_DEVICE(its), 0));
 
     qemu_fdt_add_subnode(fdt, node);
     qemu_fdt_setprop_string(fdt, node, "compatible", "arm,gic-v3");
@@ -343,10 +384,10 @@ static void zena_create_gic(ZenaCSSMachineState *s)
                                               SYS_BUS_DEVICE(its), 0)));
 }
 
-static void zena_add_peripheral_dt(ZenaCSSMachineState *s, const char *node,
+static void zena_add_peripheral_dt(ZenaAPDomain *s, const char *node,
                                    hwaddr base, hwaddr size, unsigned spi)
 {
-    void *fdt = MACHINE(s)->fdt;
+    void *fdt = s->ms->fdt;
 
     qemu_fdt_add_subnode(fdt, node);
     qemu_fdt_setprop_sized_cells(fdt, node, "reg", 2, base, 2, size);
@@ -354,18 +395,19 @@ static void zena_add_peripheral_dt(ZenaCSSMachineState *s, const char *node,
                           GIC_FDT_IRQ_FLAGS_LEVEL_HI);
 }
 
-static void zena_create_uart(ZenaCSSMachineState *s)
+static void zena_create_uart(ZenaAPDomain *s)
 {
     DeviceState *dev = qdev_new(TYPE_PL011);
     SysBusDevice *bus = SYS_BUS_DEVICE(dev);
-    void *fdt = MACHINE(s)->fdt;
+    void *fdt = s->ms->fdt;
     const char *node = "/pl011@1a400000";
     const char compat[] = "arm,pl011\0arm,primecell";
     const char clocks[] = "uartclk\0apb_pclk";
 
-    qdev_prop_set_chr(dev, "chardev", serial_hd(0));
+    qdev_prop_set_chr(dev, "chardev", serial_hd(s->serial_index));
     sysbus_realize_and_unref(bus, &error_fatal);
-    sysbus_mmio_map(bus, 0, ZENA_UART_BASE);
+    memory_region_add_subregion(s->root, ZENA_UART_BASE,
+                                sysbus_mmio_get_region(bus, 0));
     sysbus_connect_irq(bus, 0, qdev_get_gpio_in(s->gic, ZENA_UART_SPI));
     zena_add_peripheral_dt(s, node, ZENA_UART_BASE,
                           memory_region_size(sysbus_mmio_get_region(bus, 0)),
@@ -378,14 +420,18 @@ static void zena_create_uart(ZenaCSSMachineState *s)
     qemu_fdt_setprop_string(fdt, "/chosen", "stdout-path", node);
 }
 
-static void zena_create_rtc(ZenaCSSMachineState *s)
+static void zena_create_rtc(ZenaAPDomain *s)
 {
-    DeviceState *dev = sysbus_create_simple("pl031", ZENA_RTC_BASE,
-                              qdev_get_gpio_in(s->gic, ZENA_RTC_SPI));
+    DeviceState *dev = qdev_new("pl031");
     const char *node = "/pl031@300d0000";
     const char compat[] = "arm,pl031\0arm,primecell";
-    void *fdt = MACHINE(s)->fdt;
+    void *fdt = s->ms->fdt;
 
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    memory_region_add_subregion(s->root, ZENA_RTC_BASE,
+        sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 0));
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                        qdev_get_gpio_in(s->gic, ZENA_RTC_SPI));
     zena_add_peripheral_dt(s, node, ZENA_RTC_BASE,
                           memory_region_size(sysbus_mmio_get_region(
                                                        SYS_BUS_DEVICE(dev), 0)),
@@ -395,7 +441,7 @@ static void zena_create_rtc(ZenaCSSMachineState *s)
     qemu_fdt_setprop_string(fdt, node, "clock-names", "apb_pclk");
 }
 
-static void zena_create_virtio(ZenaCSSMachineState *s)
+static void zena_create_virtio(ZenaAPDomain *s)
 {
     for (unsigned i = 0; i < ARRAY_SIZE(zena_virtio); i++) {
         DeviceState *dev = qdev_new(TYPE_VIRTIO_MMIO);
@@ -407,26 +453,27 @@ static void zena_create_virtio(ZenaCSSMachineState *s)
         dev->id = g_strdup(zena_virtio[i].id);
         qdev_prop_set_bit(dev, "force-legacy", false);
         sysbus_realize_and_unref(bus, &error_fatal);
-        sysbus_mmio_map(bus, 0, zena_virtio[i].base);
+        memory_region_add_subregion(s->root, zena_virtio[i].base,
+                                    sysbus_mmio_get_region(bus, 0));
         sysbus_connect_irq(bus, 0,
                           qdev_get_gpio_in(s->gic, zena_virtio[i].spi));
         zena_add_peripheral_dt(s, node, zena_virtio[i].base,
                               memory_region_size(
                                           sysbus_mmio_get_region(bus, 0)),
                               zena_virtio[i].spi);
-        qemu_fdt_setprop_string(MACHINE(s)->fdt, node, "compatible",
+        qemu_fdt_setprop_string(s->ms->fdt, node, "compatible",
                                 "virtio,mmio");
-        qemu_fdt_setprop(MACHINE(s)->fdt, node, "dma-coherent", NULL, 0);
+        qemu_fdt_setprop(s->ms->fdt, node, "dma-coherent", NULL, 0);
     }
 }
 
 static void *zena_get_dtb(const struct arm_boot_info *info, int *size)
 {
-    ZenaCSSMachineState *s = container_of(info, ZenaCSSMachineState, bootinfo);
+    ZenaAPDomain *s = container_of(info, ZenaAPDomain, bootinfo);
     void *fdt;
 
     *size = s->fdt_size;
-    fdt = g_memdup2(MACHINE(s)->fdt, *size);
+    fdt = g_memdup2(s->ms->fdt, *size);
     if (!info->kernel_filename) {
         const char compat[] = "arm,psci-1.0\0arm,psci-0.2";
 
@@ -436,6 +483,56 @@ static void *zena_get_dtb(const struct arm_boot_info *info, int *size)
         qemu_fdt_setprop_string(fdt, "/psci", "method", "smc");
     }
     return fdt;
+}
+
+ZenaAPDomain *zena_ap_create(MachineState *ms, Object *parent,
+                            MemoryRegion *root, unsigned ncpu,
+                            unsigned serial_index, bool clusters)
+{
+    ZenaAPDomain *s = g_new0(ZenaAPDomain, 1);
+
+    assert(ncpu == 4 || ncpu == 16);
+    s->ms = ms;
+    s->parent = parent;
+    s->root = root;
+    s->ncpu = ncpu;
+    s->serial_index = serial_index;
+    s->clusters = clusters;
+    memory_region_add_subregion(root, ZENA_RAM_BASE, ms->ram);
+    zena_create_fdt(s);
+    zena_create_cpus(s);
+    zena_create_gic(s);
+    zena_create_uart(s);
+    zena_create_rtc(s);
+    zena_create_virtio(s);
+
+    s->bootinfo.ram_size = ms->ram_size;
+    s->bootinfo.loader_start = ZENA_RAM_BASE;
+    s->bootinfo.board_id = -1;
+    s->bootinfo.psci_conduit = QEMU_PSCI_CONDUIT_SMC;
+    s->bootinfo.get_dtb = zena_get_dtb;
+    if (clusters) {
+        s->bootinfo.boot_cpus = s->cpu;
+        s->bootinfo.nb_boot_cpus = ncpu;
+        s->bootinfo.boot_devices_root = parent;
+    }
+    return s;
+}
+
+void zena_ap_load_kernel(ZenaAPDomain *s)
+{
+    arm_load_kernel(s->cpu[0], s->ms, &s->bootinfo);
+}
+
+void zena_ap_destroy(ZenaAPDomain *s)
+{
+    g_free(s);
+}
+
+qemu_irq zena_ap_irq(ZenaAPDomain *s, unsigned spi)
+{
+    assert(spi < ZENA_NUM_SPI);
+    return qdev_get_gpio_in(s->gic, spi);
 }
 
 static void zena_init(MachineState *ms)
@@ -469,20 +566,9 @@ static void zena_init(MachineState *ms)
                "zena-css migration is not supported");
     migrate_add_blocker(&s->migration_blocker, &error_fatal);
 
-    memory_region_add_subregion(get_system_memory(), ZENA_RAM_BASE, ms->ram);
-    zena_create_fdt(s);
-    zena_create_cpus(s);
-    zena_create_gic(s);
-    zena_create_uart(s);
-    zena_create_rtc(s);
-    zena_create_virtio(s);
-
-    s->bootinfo.ram_size = ms->ram_size;
-    s->bootinfo.loader_start = ZENA_RAM_BASE;
-    s->bootinfo.board_id = -1;
-    s->bootinfo.psci_conduit = QEMU_PSCI_CONDUIT_SMC;
-    s->bootinfo.get_dtb = zena_get_dtb;
-    arm_load_kernel(ARM_CPU(first_cpu), ms, &s->bootinfo);
+    s->ap = zena_ap_create(ms, OBJECT(s), get_system_memory(), ms->smp.cpus,
+                            0, false);
+    zena_ap_load_kernel(s->ap);
 }
 
 static void zena_finalize(Object *obj)
@@ -490,6 +576,7 @@ static void zena_finalize(Object *obj)
     ZenaCSSMachineState *s = ZENA_CSS_MACHINE(obj);
 
     migrate_del_blocker(&s->migration_blocker);
+    zena_ap_destroy(s->ap);
 }
 
 static void zena_instance_init(Object *obj)
