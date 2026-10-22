@@ -15,6 +15,7 @@
 #include "hw/arm/bsa.h"
 #include "hw/arm/fdt.h"
 #include "hw/arm/zena-css-full.h"
+#include "hw/arm/zena-css-power.h"
 #include "hw/cpu/cluster.h"
 #include "hw/char/pl011.h"
 #include "hw/core/boards.h"
@@ -91,6 +92,7 @@ struct ZenaCSSMachineState {
     MachineState parent_obj;
     ZenaAPDomain *ap;
     Error *migration_blocker;
+    bool power_control;
 };
 
 struct ZenaAPDomain {
@@ -568,6 +570,10 @@ static void zena_init(MachineState *ms)
 
     s->ap = zena_ap_create(ms, OBJECT(s), get_system_memory(), ms->smp.cpus,
                             0, false);
+    if (s->power_control) {
+        zena_css_power_create(ms, OBJECT(s), get_system_memory(),
+                              s->ap->gic, ms->smp.cpus);
+    }
     zena_ap_load_kernel(s->ap);
 }
 
@@ -585,6 +591,16 @@ static void zena_instance_init(Object *obj)
     MACHINE(obj)->smp.cores = ZENA_CORES_PER_CLUSTER;
 }
 
+static bool zena_get_power(Object *obj, Error **errp)
+{
+    return ZENA_CSS_MACHINE(obj)->power_control;
+}
+
+static void zena_set_power(Object *obj, bool value, Error **errp)
+{
+    ZENA_CSS_MACHINE(obj)->power_control = value;
+}
+
 static void zena_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -592,6 +608,10 @@ static void zena_class_init(ObjectClass *oc, const void *data)
         ARM_CPU_TYPE_NAME("cortex-a720ae"), NULL,
     };
 
+    object_class_property_add_bool(oc, "power-control", zena_get_power,
+                                   zena_set_power);
+    object_class_property_set_description(oc, "power-control",
+        "Enable synthetic SCMI cpufreq and thermal control service");
     mc->desc = "Zena CSS primary compute domain (AP-only Linux development)";
     mc->init = zena_init;
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a720ae");

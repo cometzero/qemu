@@ -160,6 +160,7 @@ config ZENA_CSS
     bool
     default y
     depends on TCG && AARCH64
+    select ARM_MHUV3
     select ARM_GIC
     select DEVICE_TREE
     select PL011

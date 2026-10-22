@@ -12,7 +12,7 @@ arm_common_ss.add(when: 'CONFIG_NPCM7XX', if_true: files('npcm7xx.c', 'npcm7xx_b
 arm_common_ss.add(when: 'CONFIG_NPCM8XX', if_true: files('npcm8xx.c', 'npcm8xx_boards.c'))
 arm_common_ss.add(when: 'CONFIG_REALVIEW', if_true: files('realview.c'))
 arm_common_ss.add(when: 'CONFIG_SBSA_REF', if_true: files('sbsa-ref.c'))
-arm_common_ss.add(when: 'CONFIG_ZENA_CSS', if_true: files('zena-css.c'))
+arm_common_ss.add(when: 'CONFIG_ZENA_CSS', if_true: files('zena-css.c', 'zena-css-power.c'))
 arm_common_ss.add(when: 'CONFIG_ZENA_CSS_RSE', if_true: files('zena-css-rse.c'))
 arm_common_ss.add(when: 'CONFIG_ZENA_CSS_SI', if_true: files('zena-css-si.c'))
 arm_common_ss.add(when: 'CONFIG_ZENA_CSS_FULL', if_true: files(
