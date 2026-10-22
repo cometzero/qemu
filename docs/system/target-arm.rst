@@ -109,6 +109,7 @@ Board-specific documentation
    arm/zena-css
    arm/zena-css-rse
    arm/zena-css-si
+   arm/zena-css-full
 
 Emulated CPU architecture support
 =================================
