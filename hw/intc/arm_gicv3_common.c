@@ -185,6 +185,22 @@ static const VMStateDescription vmstate_gicv3_cpu_nmi = {
     }
 };
 
+static bool gicv3_cpu_multiview_needed(void *opaque)
+{
+    return ((GICv3CPUState *)opaque)->gic->multi_view;
+}
+
+static const VMStateDescription vmstate_gicv3_cpu_multiview = {
+    .name = "arm_gicv3_cpu/multiview",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = gicv3_cpu_multiview_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(gicr_viewr, GICv3CPUState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_gicv3_cpu = {
     .name = "arm_gicv3_cpu",
     .version_id = 1,
@@ -218,6 +234,7 @@ static const VMStateDescription vmstate_gicv3_cpu = {
         &vmstate_gicv3_cpu_sre_el1,
         &vmstate_gicv3_gicv4,
         &vmstate_gicv3_cpu_nmi,
+        &vmstate_gicv3_cpu_multiview,
         NULL
     }
 };
@@ -280,6 +297,23 @@ const VMStateDescription vmstate_gicv3_gicd_nmi = {
     }
 };
 
+static bool gicv3_multiview_needed(void *opaque)
+{
+    return ((GICv3State *)opaque)->multi_view;
+}
+
+static const VMStateDescription vmstate_gicv3_multiview = {
+    .name = "arm_gicv3/multiview",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = gicv3_multiview_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(gicd_iviewr, GICv3State, DIV_ROUND_UP(GICV3_MAXIRQ, 16)),
+        VMSTATE_UINT32_ARRAY(gicd_view_ctlr, GICv3State, 4),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_gicv3 = {
     .name = "arm_gicv3",
     .version_id = 1,
@@ -309,6 +343,7 @@ static const VMStateDescription vmstate_gicv3 = {
     .subsections = (const VMStateDescription * const []) {
         &vmstate_gicv3_gicd_no_migration_shift_bug,
         &vmstate_gicv3_gicd_nmi,
+        &vmstate_gicv3_multiview,
         &vmstate_gicv3_espi,
         &vmstate_gicv3_eppi,
         NULL
@@ -357,7 +392,7 @@ void gicv3_init_irqs_and_mmio(GICv3State *s, qemu_irq_handler handler,
     }
 
     memory_region_init_io(&s->iomem_dist, OBJECT(s), ops, s,
-                          "gicv3_dist", 0x10000);
+                          "gicv3_dist", s->multi_view ? 0x200000 : 0x10000);
     sysbus_init_mmio(sbd, &s->iomem_dist);
 
     s->redist_regions = g_new0(GICv3RedistRegion, s->nb_redist_regions);
@@ -618,6 +653,10 @@ static void arm_gicv3_common_reset_hold(Object *obj, ResetType type)
     memset(s->edge_trigger, 0, sizeof(s->edge_trigger));
     memset(s->gicd_ipriority, 0, sizeof(s->gicd_ipriority));
     memset(s->gicd_irouter, 0, sizeof(s->gicd_irouter));
+    /* Multi-view ownership belongs to the external GIC-720AE front end.
+     * CPU-domain warm reset must not discard the control firmware's allocation.
+     * A full front-end reset replays zero ownership through VIEWR/IVIEWR.
+     */
     memset(s->gicd_nsacr, 0, sizeof(s->gicd_nsacr));
     gicv3_ext_range_reset(s);
     /* GICD_IROUTER are UNKNOWN at reset so in theory the guest must
@@ -673,6 +712,7 @@ static const Property arm_gicv3_common_properties[] = {
     DEFINE_PROP_BOOL("has-lpi", GICv3State, lpi_enable, 0),
     DEFINE_PROP_BOOL("has-nmi", GICv3State, nmi_support, 0),
     DEFINE_PROP_BOOL("has-security-extensions", GICv3State, security_extn, 0),
+    DEFINE_PROP_BOOL("has-multi-view", GICv3State, multi_view, false),
     DEFINE_PROP_BOOL("has-gicv4-1", GICv3State, gicv4_1, 0),
     DEFINE_PROP_BOOL("has-direct-lpi", GICv3State, direct_lpi, 0),
     DEFINE_PROP_BOOL("has-rvpeid", GICv3State, rvpeid, 0),

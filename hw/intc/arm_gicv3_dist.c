@@ -535,6 +535,10 @@ static bool gicd_readl(GICv3State *s, hwaddr offset,
      */
 
     switch (offset) {
+    case 0xf608 ... 0xf6f4: /* GIC-720AE GICD_IVIEWR2..61 */
+        *data = s->multi_view && attrs.secure ?
+            s->gicd_iviewr[(offset - 0xf600) / 4] : 0;
+        return true;
     case GICD_CTLR:
         if (!attrs.secure && !(s->gicd_ctlr & GICD_CTLR_DS)) {
             /* The NS view of the GICD_CTLR sees only certain bits:
@@ -893,6 +897,13 @@ static bool gicd_writel(GICv3State *s, hwaddr offset,
      */
 
     switch (offset) {
+    case 0xf608 ... 0xf6f4: /* GIC-720AE GICD_IVIEWR2..61 */
+        if (s->multi_view && attrs.secure) {
+            s->gicd_iviewr[(offset - 0xf600) / 4] = value;
+            gicv3_cache_all_target_cpustates(s);
+            gicv3_full_update(s);
+        }
+        return true;
     case GICD_CTLR:
     {
         uint32_t mask;
@@ -1283,6 +1294,15 @@ MemTxResult gicv3_dist_read(void *opaque, hwaddr offset, uint64_t *data,
     GICv3State *s = (GICv3State *)opaque;
     bool r;
 
+    /* The SystemC front end enforces the access view for all ordinary MMIO.
+     * These architectural banked CTLR locations carry its per-view enables.
+     */
+    if (s->multi_view && offset >= 0x80000) {
+        unsigned view = offset / 0x80000;
+        *data = size == 4 && !(offset % 0x80000) && view < 4 ?
+            s->gicd_view_ctlr[view] : 0;
+        return MEMTX_OK;
+    }
     switch (size) {
     case 1:
         r = gicd_readb(s, offset, data, attrs);
@@ -1324,6 +1344,14 @@ MemTxResult gicv3_dist_write(void *opaque, hwaddr offset, uint64_t data,
     GICv3State *s = (GICv3State *)opaque;
     bool r;
 
+    if (s->multi_view && offset >= 0x80000) {
+        unsigned view = offset / 0x80000;
+        if (attrs.secure && size == 4 && !(offset % 0x80000) && view < 4) {
+            s->gicd_view_ctlr[view] = data & 7;
+            gicv3_full_update(s);
+        }
+        return MEMTX_OK;
+    }
     switch (size) {
     case 1:
         r = gicd_writeb(s, offset, data, attrs);

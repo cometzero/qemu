@@ -95,6 +95,15 @@ static uint32_t gicd_int_pending(GICv3State *s, int irq)
     }
     pend &= grpmask;
 
+    if (s->multi_view) {
+        for (unsigned bit = 0; bit < 32; ++bit) {
+            unsigned id = irq + bit;
+            unsigned view = extract32(s->gicd_iviewr[id / 16], (id % 16) * 2, 2);
+            unsigned group_enable = (group & (1u << bit)) ? GICD_CTLR_EN_GRP1NS :
+                (grpmod & (1u << bit)) ? GICD_CTLR_EN_GRP1S : GICD_CTLR_EN_GRP0;
+            if (!(s->gicd_view_ctlr[view] & group_enable)) pend &= ~(1u << bit);
+        }
+    }
     return pend;
 }
 
@@ -112,6 +121,9 @@ static uint32_t gicr_int_pending(GICv3CPUState *cs)
      * Conveniently we can bulk-calculate this with bitwise operations.
      */
     uint32_t pend, grpmask, grpmod;
+    uint32_t ctlr = cs->gic->gicd_ctlr;
+    if (cs->gic->multi_view)
+        ctlr &= ~7u | cs->gic->gicd_view_ctlr[cs->gicr_viewr];
 
     pend = cs->gicr_ipendr0 | (~cs->edge_trigger & cs->level);
     pend &= cs->gicr_ienabler0;
@@ -124,13 +136,13 @@ static uint32_t gicr_int_pending(GICv3CPUState *cs)
     }
 
     grpmask = 0;
-    if (cs->gic->gicd_ctlr & GICD_CTLR_EN_GRP1NS) {
+    if (ctlr & GICD_CTLR_EN_GRP1NS) {
         grpmask |= cs->gicr_igroupr0;
     }
-    if (cs->gic->gicd_ctlr & GICD_CTLR_EN_GRP1S) {
+    if (ctlr & GICD_CTLR_EN_GRP1S) {
         grpmask |= (~cs->gicr_igroupr0 & grpmod);
     }
-    if (cs->gic->gicd_ctlr & GICD_CTLR_EN_GRP0) {
+    if (ctlr & GICD_CTLR_EN_GRP0) {
         grpmask |= (~cs->gicr_igroupr0 & ~grpmod);
     }
     pend &= grpmask;
