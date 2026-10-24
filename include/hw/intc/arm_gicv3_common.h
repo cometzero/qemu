@@ -148,6 +148,7 @@ struct GICv3CPUState {
     /* RD_base page registers */
     uint32_t gicr_ctlr;
     uint64_t gicr_typer;
+    uint32_t gicr_viewr; /* externally owned multi-view configuration */
     uint32_t gicr_statusr[2];
     uint32_t gicr_waker;
     uint64_t gicr_propbaser;
@@ -262,6 +263,7 @@ struct GICv3State {
     bool lpi_enable;
     bool nmi_support;
     bool security_extn;
+    bool multi_view;
     bool gicv4_1;
     bool direct_lpi;
     bool rvpeid;
@@ -294,6 +296,8 @@ struct GICv3State {
     GIC_DECLARE_BITMAP(nmi);          /* GICD_INMIR */
     uint8_t gicd_ipriority[GICV3_MAXIRQ];
     uint64_t gicd_irouter[GICV3_MAXIRQ];
+    uint32_t gicd_iviewr[DIV_ROUND_UP(GICV3_MAXIRQ, 16)];
+    uint32_t gicd_view_ctlr[4];
     /* Cached information: pointer to the cpu i/f for the CPUs specified
      * in the IROUTER registers
      */

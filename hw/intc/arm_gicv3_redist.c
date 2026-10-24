@@ -487,6 +487,9 @@ static MemTxResult gicr_readl(GICv3CPUState *cs, hwaddr offset,
                               uint64_t *data, MemTxAttrs attrs)
 {
     switch (offset) {
+    case 0x2c: /* GIC-720AE GICR_VIEWR */
+        *data = cs->gic->multi_view && attrs.secure ? cs->gicr_viewr : 0;
+        return MEMTX_OK;
     case GICR_CTLR:
         *data = cs->gicr_ctlr;
         return MEMTX_OK;
@@ -495,6 +498,8 @@ static MemTxResult gicr_readl(GICv3CPUState *cs, hwaddr offset,
         return MEMTX_OK;
     case GICR_TYPER:
         *data = extract64(cs->gicr_typer, 0, 32);
+        if (cs->gic->multi_view && cs->gicr_viewr != 1)
+            *data &= ~(uint64_t)(GICR_TYPER_PLPIS | GICR_TYPER_VLPIS);
         return MEMTX_OK;
     case GICR_TYPER + 4:
         *data = extract64(cs->gicr_typer, 32, 32);
@@ -704,13 +709,21 @@ static MemTxResult gicr_writel(GICv3CPUState *cs, hwaddr offset,
                                uint64_t value, MemTxAttrs attrs)
 {
     switch (offset) {
+    case 0x2c: /* GIC-720AE GICR_VIEWR */
+        if (cs->gic->multi_view && attrs.secure) {
+            cs->gicr_viewr = value & 3;
+            gicv3_cache_all_target_cpustates(cs->gic);
+            gicv3_full_update(cs->gic);
+        }
+        return MEMTX_OK;
     case GICR_CTLR:
         /* For our implementation, GICR_TYPER.DPGS is 0 and so all
          * the DPG bits are RAZ/WI. We don't do anything asynchronously,
          * so UWP and RWP are RAZ/WI. GICR_TYPER.LPIS is 1 (we
          * implement LPIs) so Enable_LPIs is programmable.
          */
-        if (cs->gicr_typer & GICR_TYPER_PLPIS) {
+        if ((cs->gicr_typer & GICR_TYPER_PLPIS) &&
+            (!cs->gic->multi_view || cs->gicr_viewr == 1)) {
             if (value & GICR_CTLR_ENABLE_LPIS) {
                 cs->gicr_ctlr |= GICR_CTLR_ENABLE_LPIS;
                 /* Check for any pending interr in pending table */
@@ -960,6 +973,8 @@ static MemTxResult gicr_readll(GICv3CPUState *cs, hwaddr offset,
     switch (offset) {
     case GICR_TYPER:
         *data = cs->gicr_typer;
+        if (cs->gic->multi_view && cs->gicr_viewr != 1)
+            *data &= ~(uint64_t)(GICR_TYPER_PLPIS | GICR_TYPER_VLPIS);
         return MEMTX_OK;
     case GICR_PROPBASER:
         *data = cs->gicr_propbaser;

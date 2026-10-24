@@ -1476,6 +1476,11 @@ static void icc_deactivate_irq(GICv3CPUState *cs, int irq)
         gicv3_redist_update(cs);
         break;
     case GICV3_IRQ_SPI:
+        if (cs->gic->multi_view &&
+            extract32(cs->gic->gicd_iviewr[irq / 16], (irq % 16) * 2, 2) !=
+            cs->gicr_viewr) {
+            return;
+        }
         gicv3_gicd_active_clear(cs->gic, irq);
         gicv3_update(cs->gic, irq, 1);
         break;
@@ -2114,6 +2119,10 @@ static void icc_generate_sgi(CPUARMState *env, GICv3CPUState *cs,
     for (i = 0; i < s->num_cpu; i++) {
         GICv3CPUState *ocs = &s->cpu[i];
 
+        if (s->multi_view && (!cs->gicr_viewr ||
+                             cs->gicr_viewr != ocs->gicr_viewr)) {
+            continue;
+        }
         if (irm) {
             /* IRM == 1 : route to all CPUs except self */
             if (cs == ocs) {
