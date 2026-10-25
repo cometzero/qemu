@@ -16,6 +16,7 @@
 #define GICR_STRIDE     0x40000
 #define UART_BASE       0x1a400000
 #define RTC_BASE        0x300d0000
+#define SMMU_BASE       UINT64_C(0x1c0000000)
 
 static const uint64_t virtio_base[] = {
     0x30020000, 0x30060000, 0x30080000,
@@ -337,6 +338,52 @@ static void test_multiview(void)
     unlink(kernel);
 }
 
+static void test_smmu(void)
+{
+    g_autofree char *kernel = NULL;
+    uint8_t header[64] = { [16] = 64, [56] = 'A', [57] = 'R',
+                           [58] = 'M', [59] = 0x64 };
+    int fd = g_file_open_tmp("zena-smmu-kernel-XXXXXX", &kernel, NULL);
+    QTestState *qts;
+    uint64_t queue = 0x80010000;
+    uint32_t cfg;
+
+    /* Direct Linux boot initializes Non-secure GIC groups for qtest MMIO. */
+    g_assert_cmpint(fd, >=, 0);
+    g_assert_cmpint(write(fd, header, sizeof(header)), ==, sizeof(header));
+    close(fd);
+    qts = qtest_initf("-M zena-css -nodefaults -kernel %s", kernel);
+    /* The shared SMMUv3 engine exposes both translation stages. */
+    g_assert_cmphex(qtest_readl(qts, SMMU_BASE) & 3, ==, 3);
+    g_assert_cmphex(qtest_readl(qts, SMMU_BASE + 0x24), ==, 0);
+
+    /* SPI65 (INTID97) is the FVP combined edge interrupt. */
+    cfg = qtest_readl(qts, GICD_BASE + 0xc18);
+    qtest_writel(qts, GICD_BASE + 0xc18, cfg | 8);
+    qtest_writeq(qts, SMMU_BASE + 0x90, queue | 2);
+    qtest_writel(qts, SMMU_BASE + 0x50, 1); /* GERROR IRQ enable */
+    qtest_writel(qts, SMMU_BASE + 0x20, 8); /* CMDQ enable */
+    g_assert_cmphex(qtest_readl(qts, SMMU_BASE + 0x24), ==, 8);
+
+    /* Illegal opcode: a real queue fetch must produce a command error. */
+    qtest_writeq(qts, queue, 0xff);
+    qtest_writeq(qts, queue + 8, 0);
+    qtest_writel(qts, SMMU_BASE + 0x98, 1);
+    g_assert_cmphex(qtest_readl(qts, SMMU_BASE + 0x60) & 1, ==, 1);
+    g_assert_cmphex(qtest_readl(qts, GICD_BASE + 0x20c) & 2, ==, 2);
+
+    qtest_writel(qts, SMMU_BASE + 0x20, 0);
+    qtest_writel(qts, SMMU_BASE + 0x64, 1);
+    g_assert_cmphex(qtest_readl(qts, SMMU_BASE + 0x60) ^
+                    qtest_readl(qts, SMMU_BASE + 0x64), ==, 0);
+    qtest_system_reset(qts);
+    g_assert_cmphex(qtest_readl(qts, SMMU_BASE + 0x24), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, SMMU_BASE + 0x60), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, SMMU_BASE + 0x98), ==, 0);
+    qtest_quit(qts);
+    unlink(kernel);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -349,6 +396,7 @@ int main(int argc, char **argv)
     }
     qtest_add_func("zena-css/rtc-alarm", test_rtc_alarm);
     qtest_add_func("zena-css/virtio-buses", test_virtio_buses);
+    qtest_add_func("zena-css/smmu", test_smmu);
     qtest_add_func("zena-css/multiview", test_multiview);
     for (unsigned i = 0; i < ARRAY_SIZE(invalid_args); i++) {
         g_autofree char *name = g_strdup_printf("zena-css/reject/%s",

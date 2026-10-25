@@ -284,6 +284,8 @@ qtests_arm = \
 
 # TODO: once aarch64 TCG is fixed on ARM 32 bit host, make bios-tables-test unconditional
 qtests_aarch64 = \
+  (config_all_devices.has_key('CONFIG_ZENA_CSS') and
+   config_all_devices.has_key('CONFIG_IOMMU_TESTDEV') ? ['zena-smmu-test'] : []) + \
   (config_all_devices.has_key('CONFIG_ZENA_CSS_SI') ? ['zena-css-si-test'] : []) + \
   (config_all_devices.has_key('CONFIG_ZENA_CSS') ? ['zena-css-test', 'arm-cmn-s3-test'] : []) + \
   (config_all_devices.has_key('CONFIG_ZENA_CSS_FULL') ? ['zena-css-full-test', 'arm-mhuv3-test'] : []) + \

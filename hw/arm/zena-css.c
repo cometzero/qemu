@@ -14,17 +14,20 @@
 #include "hw/arm/boot.h"
 #include "hw/arm/bsa.h"
 #include "hw/arm/fdt.h"
+#include "hw/arm/smmuv3.h"
 #include "hw/arm/zena-css-full.h"
 #include "hw/arm/zena-css-power.h"
 #include "hw/cpu/cluster.h"
 #include "hw/char/pl011.h"
 #include "hw/core/boards.h"
+#include "hw/core/or-irq.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/intc/arm_gicv3.h"
 #include "hw/intc/arm_gicv3_its_common.h"
 #include "hw/intc/arm-gic720ae-multiview.h"
 #include "hw/misc/arm-dsu120ae.h"
 #include "hw/misc/arm-cmn-s3.h"
+#include "hw/pci-host/gpex.h"
 #include "hw/virtio/virtio-mmio.h"
 #include "migration/blocker.h"
 #include "qobject/qlist.h"
@@ -48,6 +51,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(ZenaCSSMachineState, ZENA_CSS_MACHINE)
 #define ZENA_GIC_ITS_BASE   0x20840000
 #define ZENA_GIC_REDIST_BASE 0x20880000
 #define ZENA_RTC_BASE       0x300d0000
+#define ZENA_SMMU_BASE      0x1c0000000ULL
+#define ZENA_SMMU_SPI       65
+#define ZENA_PCIE_ECAM      0x10000000000ULL
+#define ZENA_PCIE_MMIO      0x60000000ULL
+#define ZENA_PCIE_MMIO_HIGH 0x10100000000ULL
 #define ZENA_COUNTER_HZ     125000000
 #define ZENA_UART_CLOCK_HZ  24000000
 #define ZENA_NUM_SPI        960
@@ -110,6 +118,12 @@ struct ZenaAPDomain {
     int fdt_size;
     uint32_t gic_phandle;
     uint32_t clock_phandle;
+    uint32_t its_phandle;
+    uint32_t smmu_phandle;
+    PCIBus *pci_bus;
+    MemoryRegion pcie_ecam;
+    MemoryRegion pcie_mmio;
+    MemoryRegion pcie_mmio_high;
 };
 
 static const struct {
@@ -385,7 +399,8 @@ static void zena_create_gic(ZenaAPDomain *s)
                           ARCH_GIC_MAINT_IRQ - 16, GIC_FDT_IRQ_FLAGS_LEVEL_HI);
     qemu_fdt_add_subnode(fdt, itsnode);
     qemu_fdt_setprop_string(fdt, itsnode, "compatible", "arm,gic-v3-its");
-    qemu_fdt_setprop_cell(fdt, itsnode, "phandle", qemu_fdt_alloc_phandle(fdt));
+    s->its_phandle = qemu_fdt_alloc_phandle(fdt);
+    qemu_fdt_setprop_cell(fdt, itsnode, "phandle", s->its_phandle);
     qemu_fdt_setprop_cell(fdt, itsnode, "#msi-cells", 1);
     qemu_fdt_setprop(fdt, itsnode, "msi-controller", NULL, 0);
     qemu_fdt_setprop_sized_cells(fdt, itsnode, "reg", 2, ZENA_GIC_ITS_BASE,
@@ -476,6 +491,94 @@ static void zena_create_virtio(ZenaAPDomain *s)
     }
 }
 
+static void zena_create_pcie(ZenaAPDomain *s)
+{
+    DeviceState *dev = qdev_new(TYPE_GPEX_HOST);
+    SysBusDevice *bus = SYS_BUS_DEVICE(dev);
+    void *fdt = s->ms->fdt;
+    const char *node = "/pcie@10000000000";
+    MemoryRegion *mmio;
+
+    object_property_add_child(s->parent, "pcie", OBJECT(dev));
+    sysbus_realize_and_unref(bus, &error_fatal);
+    s->pci_bus = PCI_HOST_BRIDGE(dev)->bus;
+    memory_region_init_alias(&s->pcie_ecam, OBJECT(dev), "zena-pcie-ecam",
+                             sysbus_mmio_get_region(bus, 0), 0, 256 * MiB);
+    memory_region_add_subregion(s->root, ZENA_PCIE_ECAM, &s->pcie_ecam);
+    mmio = sysbus_mmio_get_region(bus, 1);
+    memory_region_init_alias(&s->pcie_mmio, OBJECT(dev), "zena-pcie-mmio",
+                             mmio, ZENA_PCIE_MMIO, 512 * MiB);
+    memory_region_add_subregion(s->root, ZENA_PCIE_MMIO, &s->pcie_mmio);
+    memory_region_init_alias(&s->pcie_mmio_high, OBJECT(dev),
+                             "zena-pcie-mmio-high", mmio,
+                             ZENA_PCIE_MMIO_HIGH, 512 * MiB);
+    memory_region_add_subregion(s->root, ZENA_PCIE_MMIO_HIGH,
+                                &s->pcie_mmio_high);
+
+    /* Guide table 9-13 ECAM0; endpoints use MSI through the AP ITS. */
+    qemu_fdt_add_subnode(fdt, node);
+    qemu_fdt_setprop_string(fdt, node, "compatible", "pci-host-ecam-generic");
+    qemu_fdt_setprop_string(fdt, node, "device_type", "pci");
+    qemu_fdt_setprop_cell(fdt, node, "#address-cells", 3);
+    qemu_fdt_setprop_cell(fdt, node, "#size-cells", 2);
+    qemu_fdt_setprop_cell(fdt, node, "linux,pci-domain", 0);
+    qemu_fdt_setprop_cells(fdt, node, "bus-range", 0, 255);
+    qemu_fdt_setprop_sized_cells(fdt, node, "reg",
+                               2, ZENA_PCIE_ECAM, 2, 256 * MiB);
+    qemu_fdt_setprop_sized_cells(fdt, node, "ranges",
+                               1, FDT_PCI_RANGE_MMIO, 2, ZENA_PCIE_MMIO,
+                               2, ZENA_PCIE_MMIO, 2, 512 * MiB,
+                               1, FDT_PCI_RANGE_MMIO_64BIT,
+                               2, ZENA_PCIE_MMIO_HIGH,
+                               2, ZENA_PCIE_MMIO_HIGH, 2, 512 * MiB);
+    qemu_fdt_setprop_cells(fdt, node, "msi-map", 0, s->its_phandle, 0, 0x10000);
+    s->smmu_phandle = qemu_fdt_alloc_phandle(fdt);
+    qemu_fdt_setprop_cells(fdt, node, "iommu-map",
+                          0, s->smmu_phandle, 0, 0x10000);
+    qemu_fdt_setprop(fdt, node, "dma-coherent", NULL, 0);
+}
+
+static void zena_create_smmu(ZenaAPDomain *s, MemoryRegion *downstream)
+{
+    DeviceState *dev = qdev_new(TYPE_ARM_SMMUV3);
+    DeviceState *combined = qdev_new(TYPE_OR_IRQ);
+    SysBusDevice *bus = SYS_BUS_DEVICE(dev);
+    const char *node = "/iommu@1c0000000";
+
+    object_property_add_child(s->parent, "smmu", OBJECT(dev));
+    object_property_set_str(OBJECT(dev), "stage", "nested", &error_fatal);
+    object_property_set_link(OBJECT(dev), "memory", OBJECT(downstream),
+                             &error_fatal);
+    object_property_set_link(OBJECT(dev), "primary-bus", OBJECT(s->pci_bus),
+                             &error_fatal);
+    sysbus_realize_and_unref(bus, &error_fatal);
+    memory_region_add_subregion(s->root, ZENA_SMMU_BASE,
+                                sysbus_mmio_get_region(bus, 0));
+
+    object_property_add_child(s->parent, "smmu-irq", OBJECT(combined));
+    qdev_prop_set_uint16(combined, "num-lines", (SMMU_IRQ_GERROR + 1));
+    qdev_realize_and_unref(combined, NULL, &error_fatal);
+    for (unsigned i = 0; i < (SMMU_IRQ_GERROR + 1); i++) {
+        sysbus_connect_irq(bus, i, qdev_get_gpio_in(combined, i));
+    }
+    qdev_connect_gpio_out(combined, 0,
+                         qdev_get_gpio_in(s->gic, ZENA_SMMU_SPI));
+
+    /* Describe the implemented bank within the larger FVP aperture. */
+    zena_add_peripheral_dt(s, node, ZENA_SMMU_BASE,
+                          memory_region_size(sysbus_mmio_get_region(bus, 0)),
+                          ZENA_SMMU_SPI);
+    qemu_fdt_setprop_string(s->ms->fdt, node, "compatible", "arm,smmu-v3");
+    qemu_fdt_setprop_cells(s->ms->fdt, node, "interrupts",
+                          GIC_FDT_IRQ_TYPE_SPI, ZENA_SMMU_SPI,
+                          GIC_FDT_IRQ_FLAGS_EDGE_LO_HI);
+    qemu_fdt_setprop_string(s->ms->fdt, node, "interrupt-names", "combined");
+    qemu_fdt_setprop_cell(s->ms->fdt, node, "#iommu-cells", 1);
+    qemu_fdt_setprop_cell(s->ms->fdt, node, "phandle",
+                          s->smmu_phandle);
+    qemu_fdt_setprop(s->ms->fdt, node, "dma-coherent", NULL, 0);
+}
+
 static void *zena_get_dtb(const struct arm_boot_info *info, int *size)
 {
     ZenaAPDomain *s = container_of(info, ZenaAPDomain, bootinfo);
@@ -512,10 +615,14 @@ ZenaAPDomain *zena_ap_create(MachineState *ms, Object *parent,
     zena_create_fdt(s);
     zena_create_cpus(s);
     zena_create_gic(s);
+    zena_create_pcie(s);
     object_property_add_child(parent, "cmn", OBJECT(cmn));
     object_property_set_link(OBJECT(cmn), "downstream", OBJECT(root),
                              &error_fatal);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(cmn), &error_fatal);
+    /* shortcut: local PCI-to-RN assignment, update when FVP wiring is known. */
+    arm_cmn_s3_boot_default(ARM_CMN_S3(cmn), 344);
+    zena_create_smmu(s, arm_cmn_s3_requester(ARM_CMN_S3(cmn), 344));
     memory_region_add_subregion(root, 0x100000000ULL,
         sysbus_mmio_get_region(SYS_BUS_DEVICE(cmn), 0));
     zena_create_uart(s);
