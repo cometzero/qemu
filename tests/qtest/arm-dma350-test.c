@@ -1,0 +1,374 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+#include "qemu/osdep.h"
+#include "libqtest.h"
+
+#define DMA 0x50002000
+#define CH(n) (DMA + 0x1000 + (n) * 0x100)
+#define SRC 0x31000000
+#define DST 0x31001000
+
+static QTestState *start(void)
+{
+    QTestState *qts = qtest_init("-M zena-css-rse -display none -serial null");
+
+    qtest_irq_intercept_out_named(qts, "/machine/dma350", "sysbus-irq");
+    return qts;
+}
+
+static void configure(QTestState *qts, unsigned ch, uint32_t src, uint32_t dst,
+                       unsigned count, unsigned width)
+{
+    qtest_writel(qts, CH(ch), 2);
+    qtest_writel(qts, CH(ch) + 8, 3);
+    qtest_writel(qts, CH(ch) + 12, 0x00200200 | width);
+    qtest_writel(qts, CH(ch) + 16, src);
+    qtest_writel(qts, CH(ch) + 24, dst);
+    qtest_writel(qts, CH(ch) + 32, count | (count << 16));
+    qtest_writel(qts, CH(ch) + 40, 0);
+    qtest_writel(qts, CH(ch) + 44, 0);
+    qtest_writel(qts, CH(ch) + 48, 0x00010001);
+}
+
+static void test_copy_irq(void)
+{
+    QTestState *qts = start();
+    uint8_t src[1024], dst[1024];
+
+    for (unsigned i = 0; i < sizeof(src); i++) {
+        src[i] = i ^ (i >> 8);
+    }
+    g_assert_cmphex(qtest_readl(qts, 0x5802000c), ==, 0x1000);
+    g_assert_cmphex(qtest_readl(qts, DMA + 0xfc8), ==, 0x3a00043b);
+    g_assert_cmphex(qtest_readl(qts, DMA + 0xfb0), ==, 0x37c30);
+    g_assert_cmphex(qtest_readl(qts, CH(0) + 0xfc), ==, 0x71f);
+    qtest_writel(qts, DMA + 0x10c, 1);
+    for (unsigned width = 0; width < 4; width++) {
+        unsigned ch = width;
+        unsigned count = sizeof(src) >> width;
+
+        qtest_memwrite(qts, SRC, src, sizeof(src));
+        qtest_memset(qts, DST, 0, sizeof(dst));
+        configure(qts, ch, SRC, DST, count, width);
+        qtest_writel(qts, CH(ch), 1);
+        g_assert_cmphex(qtest_readl(qts, CH(ch)), ==, 1);
+        /* Configuration is read-only while enabled. */
+        qtest_writel(qts, CH(ch) + 24, DST + 2048);
+        g_assert_cmphex(qtest_readl(qts, CH(ch) + 24), ==, DST);
+        qtest_clock_step(qts, 10);
+        qtest_memread(qts, DST, dst, sizeof(dst));
+        g_assert_cmpmem(src, sizeof(src), dst, sizeof(dst));
+        g_assert_cmphex(qtest_readl(qts, CH(ch)), ==, 0);
+        g_assert_cmphex(qtest_readl(qts, CH(ch) + 4), ==, 0x10001);
+        g_assert_cmphex(qtest_readl(qts, CH(ch) + 32), ==, 0);
+        g_assert_true(qtest_get_irq(qts, 0));
+        /* Interrupt enable gates assertion, not an already pending event. */
+        qtest_writel(qts, CH(ch) + 8, 0);
+        g_assert_true(qtest_get_irq(qts, 0));
+        qtest_writel(qts, CH(ch) + 4, 0x10000);
+        g_assert_false(qtest_get_irq(qts, 0));
+    }
+    qtest_quit(qts);
+}
+
+static void test_error(void)
+{
+    QTestState *qts = start();
+
+    qtest_writel(qts, DMA + 0x10c, 1);
+    qtest_writel(qts, DST, 0xaabbccdd);
+    configure(qts, 0, 0x60000000, DST, 1, 2);
+    qtest_writel(qts, CH(0), 1);
+    qtest_clock_step(qts, 10);
+    g_assert_cmphex(qtest_readl(qts, CH(0) + 4), ==, 0x20002);
+    g_assert_cmphex(qtest_readl(qts, CH(0) + 0x90), ==, 0x10001);
+    g_assert_cmphex(qtest_readl(qts, DST), ==, 0xaabbccdd);
+    g_assert_true(qtest_get_irq(qts, 0));
+    qtest_writel(qts, CH(0) + 4, 0x20000);
+    g_assert_cmphex(qtest_readl(qts, CH(0) + 0x90), ==, 0);
+    g_assert_false(qtest_get_irq(qts, 0));
+
+    configure(qts, 0, SRC, 0x60000000, 1, 2);
+    qtest_writel(qts, CH(0), 1);
+    qtest_clock_step(qts, 10);
+    g_assert_cmphex(qtest_readl(qts, CH(0) + 0x90), ==, 0x20001);
+    configure(qts, 0, SRC, DST, 1, 2);
+    qtest_writel(qts, CH(0) + 12, 0x00400202); /* Reserved DONETYPE. */
+    qtest_writel(qts, CH(0), 1);
+    g_assert_cmphex(qtest_readl(qts, CH(0) + 0x90), ==, 0x2000002);
+    g_assert_cmphex(qtest_readl(qts, DST), ==, 0xaabbccdd);
+
+    /* A nonsecure channel cannot clear NONSECATTR to read secure SRAM. */
+    qtest_writel(qts, DMA, 1);
+    configure(qts, 0, SRC, DST, 1, 2);
+    g_assert_cmphex(qtest_readl(qts, CH(0) + 40) & 0x400, ==, 0x400);
+    qtest_writel(qts, CH(0), 1);
+    qtest_clock_step(qts, 10);
+    /* MPC defaults to RAZ/WI: access is denied without a bus error. */
+    g_assert_cmphex(qtest_readl(qts, CH(0) + 0x90), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, DST), ==, 0xaabbccdd);
+    /* qtest attributes are nonsecure to the MPC; use a secure DMA master. */
+    qtest_writel(qts, SRC + 4, 0x10); /* MPC SEC_RESP: bus error. */
+    qtest_writel(qts, DMA + 0x114, 1);
+    qtest_writel(qts, DMA + 0x118, 1 << 17);
+    configure(qts, 1, SRC + 4, 0x50083000, 1, 2);
+    qtest_writel(qts, CH(1) + 44, 1 << 11);
+    qtest_writel(qts, CH(1), 1);
+    qtest_clock_step(qts, 10);
+    configure(qts, 0, SRC, DST, 1, 2);
+    qtest_writel(qts, CH(0), 1);
+    qtest_clock_step(qts, 10);
+    g_assert_cmphex(qtest_readl(qts, CH(0) + 0x90), ==, 0x10001);
+    qtest_quit(qts);
+}
+
+static void test_pause_stop_reset(void)
+{
+    QTestState *qts = start();
+
+    configure(qts, 0, SRC, DST, 1024, 0);
+    qtest_writel(qts, CH(0), 1);
+    qtest_writel(qts, CH(0), 16);
+    qtest_clock_step(qts, 10);
+    g_assert_cmphex(qtest_readl(qts, CH(0) + 4), ==, 0x300000);
+    g_assert_cmphex(qtest_readl(qts, CH(0) + 32), ==, 0x4000400);
+    qtest_writel(qts, CH(0), 32);
+    qtest_clock_step(qts, 1);
+    g_assert_cmphex(qtest_readl(qts, CH(0) + 32), ==, 0x3000300);
+    qtest_writel(qts, CH(0), 8);
+    g_assert_cmphex(qtest_readl(qts, CH(0) + 4), ==, 0x80000);
+    qtest_writel(qts, DMA, 15);
+    qtest_writel(qts, DMA + 0x40, 0x80000000);
+    qtest_writel(qts, DMA, 0);
+    g_assert_cmphex(qtest_readl(qts, DMA), ==, 15);
+    configure(qts, 0, SRC, DST, 1, 0);
+    qtest_writel(qts, CH(0), 1);
+    qtest_system_reset(qts);
+    qtest_clock_step(qts, 10);
+    g_assert_cmphex(qtest_readl(qts, DMA), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, DMA + 0x40), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, CH(0)), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, CH(0) + 4), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, CH(0) + 12), ==, 0x00200200);
+    g_assert_false(qtest_get_irq(qts, 0));
+    qtest_quit(qts);
+}
+
+static void test_increment(void)
+{
+    QTestState *qts = start();
+
+    qtest_writel(qts, SRC, 0x12345678);
+    configure(qts, 0, SRC, DST + 12, 4, 2);
+    /* Fixed source, negative destination increment in transfer units. */
+    qtest_writel(qts, CH(0) + 48, 0xffff0000);
+    qtest_writel(qts, CH(0), 1);
+    qtest_clock_step(qts, 10);
+    for (unsigned i = 0; i < 4; i++) {
+        g_assert_cmphex(qtest_readl(qts, DST + i * 4), ==, 0x12345678);
+    }
+    g_assert_cmphex(qtest_readl(qts, CH(0) + 16), ==, SRC);
+    g_assert_cmphex(qtest_readl(qts, CH(0) + 24), ==, DST - 4);
+    qtest_quit(qts);
+}
+
+static void test_empty_and_alignment(void)
+{
+    QTestState *qts = start();
+
+    configure(qts, 0, 0x60000000, 0x60000000, 0, 0);
+    qtest_writel(qts, CH(0), 1);
+    qtest_clock_step(qts, 1);
+    g_assert_cmphex(qtest_readl(qts, CH(0) + 4), ==, 0x10001);
+    configure(qts, 0, 0x60000000, 0x60000000, 1, 0);
+    qtest_writel(qts, CH(0) + 12, 0x00200000); /* XTYPE disabled. */
+    qtest_writel(qts, CH(0), 1);
+    qtest_clock_step(qts, 1);
+    g_assert_cmphex(qtest_readl(qts, CH(0) + 4), ==, 0x10001);
+    /* Empty producers stay empty in wrap and 2D continue modes. */
+    for (unsigned ytype = 0; ytype < 3; ytype++) {
+        configure(qts, 0, 0x60000000, 0x60000000, 0, 0);
+        qtest_writel(qts, CH(0) + 12, 0x00200400 | (ytype << 12));
+        qtest_writel(qts, CH(0) + 32, 4 << 16);
+        qtest_writel(qts, CH(0) + 0x3c, 0x10001);
+        qtest_writel(qts, CH(0), 1);
+        qtest_clock_step(qts, 1);
+        g_assert_cmphex(qtest_readl(qts, CH(0) + 4), ==, 0x10001);
+    }
+    qtest_writel(qts, SRC, 0x12345678);
+    configure(qts, 0, SRC + 1, DST + 3, 1, 2);
+    qtest_writel(qts, CH(0), 1);
+    qtest_clock_step(qts, 1);
+    g_assert_cmphex(qtest_readl(qts, DST), ==, 0x12345678);
+    qtest_quit(qts);
+}
+
+static void test_link_fill_2d(void)
+{
+    QTestState *qts = start();
+    const uint32_t desc = SRC + 0x3000;
+    uint32_t header = 1 | (1 << 3) | (1 << 6) | (1 << 8) |
+                      (1 << 11) | (1 << 12) | (1 << 14) | (1 << 30);
+    uint32_t words[] = {
+        header, 0x00200602, DST, 4 << 16, 0, 1 << 16, 0x11223344, 0,
+    };
+
+    for (unsigned i = 0; i < ARRAY_SIZE(words); i++) {
+        qtest_writel(qts, desc + i * 4, words[i]);
+    }
+    /* Empty command, then fetch descriptor. */
+    qtest_writel(qts, CH(0) + 12, 0);
+    qtest_writel(qts, CH(0) + 0x78, desc | 1);
+    qtest_writel(qts, CH(0), 1);
+    qtest_clock_step(qts, 10);
+    g_assert_cmphex(qtest_readl(qts, CH(0) + 4), ==, 0x10000);
+    for (unsigned i = 0; i < 4; i++) {
+        g_assert_cmphex(qtest_readl(qts, DST + i * 4), ==, 0x11223344);
+    }
+
+    qtest_writel(qts, SRC, 0x04030201);
+    qtest_writel(qts, SRC + 8, 0x08070605);
+    configure(qts, 0, SRC, DST, 4, 0);
+    qtest_writel(qts, CH(0) + 12, 0x00201200);
+    qtest_writel(qts, CH(0) + 0x20, 0x00080004);
+    qtest_writel(qts, CH(0) + 0x34, 8);
+    qtest_writel(qts, CH(0) + 0x3c, 0x00010002);
+    qtest_writel(qts, CH(0), 1);
+    qtest_clock_step(qts, 10);
+    g_assert_cmphex(qtest_readl(qts, DST), ==, 0x04030201);
+    g_assert_cmphex(qtest_readl(qts, DST + 4), ==, 0x08070605);
+    g_assert_cmphex(qtest_readl(qts, CH(0) + 4), ==, 0x10001);
+
+    configure(qts, 0, SRC, DST, 1, 0);
+    qtest_writel(qts, CH(0) + 12, 0);
+    qtest_writel(qts, desc, 0);
+    qtest_writel(qts, CH(0) + 0x78, desc | 1);
+    qtest_writel(qts, CH(0), 1);
+    qtest_clock_step(qts, 10);
+    g_assert_cmphex(qtest_readl(qts, CH(0) + 0x90), ==, 0x01000002);
+    qtest_quit(qts);
+}
+
+static void test_wrap_restart_trigger(void)
+{
+    QTestState *qts = start();
+
+    qtest_writel(qts, SRC, 0x44332211);
+    configure(qts, 0, SRC, DST, 4, 0);
+    qtest_writel(qts, CH(0) + 12, 0x00200400);
+    qtest_writel(qts, CH(0) + 0x20, 0x00080004);
+    qtest_writel(qts, CH(0), 1);
+    qtest_clock_step(qts, 10);
+    g_assert_cmphex(qtest_readl(qts, DST), ==, 0x44332211);
+    g_assert_cmphex(qtest_readl(qts, DST + 4), ==, 0x44332211);
+
+    configure(qts, 0, SRC, DST, 1, 2);
+    qtest_memset(qts, DST, 0, 16);
+    qtest_writel(qts, CH(0) + 12, 0x002c0202); /* Reload sizes + source. */
+    qtest_writel(qts, CH(0) + 0x74, 3);
+    qtest_writel(qts, CH(0), 1);
+    qtest_clock_step(qts, 10);
+    for (unsigned i = 0; i < 4; i++) {
+        g_assert_cmphex(qtest_readl(qts, DST + i * 4), ==, 0x44332211);
+    }
+
+    configure(qts, 0, SRC, DST, 1, 2);
+    qtest_writel(qts, DST, 0);
+    qtest_writel(qts, CH(0) + 8, 0x703);
+    qtest_writel(qts, CH(0) + 12, 0x0e200202);
+    qtest_writel(qts, CH(0), 1);
+    qtest_clock_step(qts, 10);
+    g_assert_cmphex(qtest_readl(qts, CH(0) + 4), ==, 0x03000300);
+    g_assert_cmphex(qtest_readl(qts, DST), ==, 0);
+    qtest_writel(qts, CH(0), (1 << 16) | (1 << 20));
+    qtest_clock_step(qts, 10);
+    g_assert_cmphex(qtest_readl(qts, DST), ==, 0x44332211);
+    g_assert_cmphex(qtest_readl(qts, CH(0) + 4), ==, 0x04000400);
+    qtest_writel(qts, CH(0), 1 << 24);
+    qtest_clock_step(qts, 10);
+    g_assert_cmphex(qtest_readl(qts, CH(0) + 4), ==, 0x00010001);
+    qtest_quit(qts);
+}
+
+static void test_peripheral(void)
+{
+    QTestState *qts = start();
+
+    qtest_writel(qts, 0x58101030, 0x381); /* PL011 internal loopback. */
+    qtest_writel(qts, 0x5810102c, 0x70);
+    qtest_writel(qts, SRC, 0x44332211);
+    configure(qts, 0, SRC, 0x58101000, 4, 0);
+    qtest_writel(qts, CH(0) + 0x30, 1);
+    qtest_writel(qts, CH(0), 1);
+    qtest_clock_step(qts, 10);
+    g_assert_cmphex(qtest_readl(qts, CH(0) + 4), ==, 0x10001);
+    configure(qts, 0, 0x58101000, DST, 4, 0);
+    qtest_writel(qts, CH(0) + 0x30, 1 << 16);
+    qtest_writel(qts, CH(0), 1);
+    qtest_clock_step(qts, 10);
+    g_assert_cmphex(qtest_readl(qts, DST), ==, 0x44332211);
+    /* Self-directed MMIO cannot enter the DMA recursively. */
+    configure(qts, 0, SRC, CH(0), 1, 2);
+    qtest_writel(qts, CH(0), 1);
+    qtest_clock_step(qts, 10);
+    g_assert_cmphex(qtest_readl(qts, CH(0) + 0x90), ==, 0x20001);
+    qtest_quit(qts);
+}
+
+static void test_template_global(void)
+{
+    QTestState *q = start();
+    uint8_t input[16], output[16];
+
+    for (unsigned i = 0; i < sizeof(input); i++) {
+        input[i] = i;
+    }
+    qtest_memwrite(q, SRC, input, sizeof(input));
+    configure(q, 0, SRC, DST, 8, 0);
+    qtest_writel(q, CH(0) + 0x40, 3 << 8); /* Four address positions. */
+    qtest_writel(q, CH(0) + 0x44, 5); /* Copy positions zero and two. */
+    qtest_writel(q, CH(0), 1);
+    qtest_writel(q, DMA + 0x10c, 0x20e); /* Pause all; unit IRQ enables. */
+    qtest_clock_step(q, 10);
+    g_assert_cmphex(qtest_readl(q, DMA + 0x108), ==, 0x80008);
+    g_assert_true(qtest_get_irq(q, 0));
+    qtest_writel(q, CH(0) + 0x88, 5);
+    g_assert_cmphex(qtest_readl(q, CH(0) + 0x8c), ==, 8);
+    qtest_writel(q, CH(0), 32); /* SW RESUME cannot revoke global pause. */
+    qtest_clock_step(q, 10);
+    g_assert_cmphex(qtest_readl(q, CH(0) + 4) & 0x100000, ==, 0x100000);
+    qtest_writel(q, DMA + 0x108, 0x80000);
+    qtest_clock_step(q, 10);
+    g_assert_cmphex(qtest_readl(q, DMA + 0x108), ==, 0x20002);
+    qtest_memread(q, DST, output, 8);
+    for (unsigned i = 0; i < 8; i++) {
+        g_assert_cmpuint(output[i], ==, 2 * i);
+    }
+    qtest_writel(q, DMA + 0x108, 0x20000);
+    g_assert_false(qtest_get_irq(q, 0));
+
+    qtest_writel(q, DMA + 0x10c, 0x104);
+    configure(q, 0, SRC, DST, 8, 0);
+    qtest_writel(q, CH(0), 1);
+    g_assert_cmphex(qtest_readl(q, CH(0)), ==, 0);
+    g_assert_cmphex(qtest_readl(q, CH(0) + 4) & 0x80000, ==, 0x80000);
+    g_assert_cmphex(qtest_readl(q, DMA + 0x108) & 0x40004, ==, 0x40004);
+    qtest_writel(q, DMA + 0x108, 0x40000);
+    g_assert_cmphex(qtest_readl(q, DMA + 0x10c), ==, 4);
+    qtest_quit(q);
+}
+
+int main(int argc, char **argv)
+{
+    g_test_init(&argc, &argv, NULL);
+    qtest_add_func("/arm-dma350/copy-irq", test_copy_irq);
+    qtest_add_func("/arm-dma350/errors", test_error);
+    qtest_add_func("/arm-dma350/pause-stop-reset", test_pause_stop_reset);
+    qtest_add_func("/arm-dma350/increments", test_increment);
+    qtest_add_func("/arm-dma350/empty-alignment", test_empty_and_alignment);
+    qtest_add_func("/arm-dma350/link-fill-2d", test_link_fill_2d);
+    qtest_add_func("/arm-dma350/wrap-restart-trigger",
+                   test_wrap_restart_trigger);
+    qtest_add_func("/arm-dma350/peripheral", test_peripheral);
+    qtest_add_func("/arm-dma350/template-global", test_template_global);
+    return g_test_run();
+}

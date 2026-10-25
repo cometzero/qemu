@@ -22,6 +22,7 @@
 #include "hw/core/qdev-clock.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/cpu/cluster.h"
+#include "hw/dma/arm-dma350.h"
 #include "hw/misc/tz-mpc.h"
 #include "hw/misc/tz-ppc.h"
 #include "hw/timer/sse-counter.h"
@@ -71,7 +72,7 @@ struct ZenaRSEDomain {
     MemoryRegion vm[2];
     MemoryRegion tcm[2];
     MemoryRegion rom;
-    MemoryRegion aliases[9];
+    MemoryRegion aliases[10];
     MemoryRegion sacfg;
     MemoryRegion nsacfg;
     MemoryRegion sysinfo;
@@ -80,6 +81,7 @@ struct ZenaRSEDomain {
     Clock *clock;
     DeviceState *timers[4];
     DeviceState *uart;
+    DeviceState *dma;
     bool initialized;
     bool local_reset_pending;
     GPtrArray *reset_devices;
@@ -407,8 +409,8 @@ static uint64_t rse_sysinfo_read(void *opaque, hwaddr addr, unsigned size)
         return (3 << 16) | (18 << 4) | 2;
     case 8:
         return 0;
-    case 12: /* No DMA. */
-        return 0;
+    case 12: /* SYS_CONFIG2.DMA_TYPE: DMA-350. */
+        return 1 << 12;
     case 0xfc8: /* Local model, no hardware revision claim. */
         return 0;
     case 0xfd0 ... 0xffc:
@@ -705,6 +707,21 @@ static void rse_domain_init(ZenaRSEDomain *s, Object *device_parent,
     memory_region_add_subregion(sysmem, 0x58020000, &s->sysinfo);
     /* SYSINFO is accessible irrespective of transaction security. */
     rse_alias(s, 8, &s->sysinfo, 0x48020000, "zena-rse.sysinfo-ns");
+
+    s->dma = qdev_new(TYPE_ARM_DMA350);
+    object_property_add_child(device_parent, "dma350", OBJECT(s->dma));
+    object_property_set_link(OBJECT(s->dma), "memory", OBJECT(sysmem),
+                             &error_abort);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(s->dma), &error_fatal);
+    mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(s->dma), 0);
+    /* DMA-350 has its own TrustZone register checks, outside the PPC. */
+    memory_region_add_subregion(sysmem, 0x50002000, mr);
+    rse_alias(s, 9, mr, 0x40002000, "zena-rse.dma-ns");
+    for (i = 0; i < 3; i++) {
+        sysbus_connect_irq(SYS_BUS_DEVICE(s->dma), i,
+                            qdev_get_gpio_in(DEVICE(&s->armv7m), 24 + i));
+    }
+    zena_rse_register_reset_device(s, s->dma);
 
     /* Neither image loading nor reset may use the machine's first CPU. */
     address_space_init(&s->loader_as, root, "zena-rse.loader");

@@ -7,6 +7,9 @@ config PL080
 config PL330
     bool
 
+config ARM_DMA350
+    bool
+
 config I82374
     bool
     select I8257
