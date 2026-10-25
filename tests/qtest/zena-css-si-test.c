@@ -9,6 +9,9 @@
 #define CL1 0x30200000
 #define TIMER 0x2a720000
 #define SYSCTL 0x2a6b0000
+#define FMU0 0x2a510000
+#define FMU4 0x2a550000
+#define GIC_FMU 0x32020000
 
 static void topology(void)
 {
@@ -135,6 +138,186 @@ static void management_view(void)
     qtest_quit(q);
 }
 
+static void fmu_write(QTestState *q, uint64_t base, unsigned offset,
+                      uint32_t value)
+{
+    qtest_writel(q, base + (base == GIC_FMU ? 0xf20 : 0x8bfc), 0xbe);
+    qtest_writel(q, base + offset, value);
+}
+
+static void fmu_ack(QTestState *q, uint64_t base, unsigned node)
+{
+    unsigned offset = 0x8000 + node * 8;
+
+    fmu_write(q, base, offset, qtest_readl(q, base + offset) | 0xc);
+}
+
+static void fmu_hierarchy(void)
+{
+    QTestState *q = qtest_init("-M zena-css-si -nodefaults");
+
+    g_assert_cmphex(qtest_readl(q, GIC_FMU + 0xfc8), ==, 12);
+    g_assert_cmphex(qtest_readl(q, GIC_FMU + 0x184), ==, 1); /* Two GCIs. */
+    g_assert_cmphex(qtest_readl(q, GIC_FMU + 0x200), ==, 0); /* No ITS. */
+    g_assert_cmphex(qtest_readl(q, FMU4 + 204 * 64), ==, 0x800002);
+    g_assert_cmphex(qtest_readl(q, FMU4 + 203 * 64), ==, 0x800282);
+    g_assert_cmphex(qtest_readl(q, FMU4 + 202 * 64), ==, 0x800002);
+    fmu_write(q, GIC_FMU, 8, 0x2003);
+    fmu_write(q, GIC_FMU, 0x48, 7);
+    fmu_write(q, GIC_FMU, 0xf04, 0x100); /* GICD critical SM1. */
+    g_assert_cmphex(qtest_readl(q, FMU4 + 204 * 64 + 0x10), ==, 0x40081001);
+    g_assert_cmphex(qtest_readl(q, FMU0 + 6 * 64 + 0x10), ==, 0x40081001);
+    g_assert_cmphex(qtest_readl(q, FMU4 + 0xe018), ==, 1U << 12);
+    g_assert_cmphex(qtest_readl(q, FMU0 + 0xe000), ==, 1U << 6);
+    g_assert_cmphex(qtest_readl(q, CL0 + 0x210) & 3, ==, 1);
+
+    fmu_write(q, GIC_FMU, 0xf04, 0x1800); /* GICD noncritical SM24. */
+    g_assert_cmphex(qtest_readl(q, FMU4 + 203 * 64 + 0x10), ==, 0x60001001);
+    g_assert_cmphex(qtest_readl(q, FMU0 + 7 * 64 + 0x10), ==, 0x60001001);
+    g_assert_cmphex(qtest_readl(q, CL0 + 0x210) & 3, ==, 3);
+
+    /* Parent ACK must not swallow a live child fault. */
+    fmu_ack(q, FMU4, 204);
+    fmu_ack(q, FMU0, 6);
+    fmu_write(q, FMU4, 204 * 64 + 0x10, UINT32_MAX);
+    fmu_write(q, FMU0, 6 * 64 + 0x10, UINT32_MAX);
+    g_assert_cmphex(qtest_readl(q, CL0 + 0x210) & 3, ==, 3);
+    fmu_write(q, GIC_FMU, 0x10, 0x60000000);
+    fmu_ack(q, FMU4, 204);
+    fmu_ack(q, FMU0, 6);
+    g_assert_cmphex(qtest_readl(q, CL0 + 0x210) & 3, ==, 2);
+    fmu_write(q, GIC_FMU, 0x50, 0x60000000);
+    fmu_ack(q, FMU4, 203);
+    fmu_ack(q, FMU0, 7);
+    g_assert_cmphex(qtest_readl(q, CL0 + 0x210) & 3, ==, 0);
+    g_assert_cmphex(qtest_readl(q, FMU4 + 0xe018), ==, 0);
+    g_assert_cmphex(qtest_readl(q, FMU0 + 0xe000), ==, 0);
+    qtest_quit(q);
+}
+
+static void fmu_controls(void)
+{
+    QTestState *q = qtest_init("-M zena-css-si -nodefaults");
+    unsigned nc = 0x8000 + 203 * 8;
+
+    /* The second noncritical event crosses threshold one. */
+    fmu_write(q, FMU4, nc, 0x01000181 | 0x2000);
+    g_assert_cmphex(qtest_readl(q, FMU4 + nc), ==, 0x01010181);
+    g_assert_cmphex(qtest_readl(q, CL0 + 0x210) & 3, ==, 2);
+    fmu_ack(q, FMU4, 203);
+    fmu_ack(q, FMU0, 7);
+    fmu_write(q, FMU4, nc, 0x01010181 | 0x2000);
+    g_assert_cmphex(qtest_readl(q, FMU4 + nc), ==, 0x01020181);
+    g_assert_cmphex(qtest_readl(q, FMU4 + 203 * 64 + 0x10), ==, 0x40081001);
+    g_assert_cmphex(qtest_readl(q, CL0 + 0x210) & 3, ==, 1);
+    fmu_ack(q, FMU4, 203);
+    fmu_ack(q, FMU0, 6);
+
+    /* Disabling detection suppresses injection and leaves the count alone. */
+    fmu_write(q, FMU4, nc, 0xfffe0000 | 0x2000);
+    g_assert_cmphex(qtest_readl(q, FMU4 + nc), ==, 0xfffe0000);
+    g_assert_cmphex(qtest_readl(q, CL0 + 0x210) & 3, ==, 0);
+    fmu_ack(q, FMU4, 203);
+    fmu_write(q, FMU4, nc, 0xfffe0180 | 0x2000);
+    fmu_ack(q, FMU4, 203);
+    fmu_ack(q, FMU0, 7);
+    fmu_write(q, FMU4, nc, 0xffff0180 | 0x2000);
+    g_assert_cmphex(qtest_readl(q, FMU4 + nc), ==, 0xffff0180);
+
+    /* Locked writes are rejected and report the internal sequence fault. */
+    qtest_writel(q, FMU0 + 6 * 64 + 8, 0);
+    g_assert_cmphex(qtest_readl(q, FMU0 + 6 * 64 + 8), ==, 0x2001);
+    g_assert_cmphex(qtest_readl(q, FMU0 + 383 * 64 + 0x10), ==, 0x60000201);
+    g_assert_cmphex(qtest_readl(q, FMU0 + 0xe02c), ==, 1U << 31);
+    fmu_write(q, FMU0, 383 * 64 + 0x10, 0x60000000);
+    g_assert_cmphex(qtest_readl(q, FMU0 + 0xe02c), ==, 0);
+
+    qtest_qmp_assert_success(q, "{'execute':'system_reset'}");
+    qtest_qmp_eventwait(q, "RESET");
+    g_assert_cmphex(qtest_readl(q, FMU4 + nc), ==, 0x180);
+    g_assert_cmphex(qtest_readl(q, FMU4 + 0xe018), ==, 0);
+    g_assert_cmphex(qtest_readl(q, FMU0 + 0xe000), ==, 0);
+    g_assert_cmphex(qtest_readl(q, CL0 + 0x210) & 3, ==, 0);
+    qtest_quit(q);
+}
+
+static void fmu_partial_clear(void)
+{
+    QTestState *q = qtest_init("-M zena-css-si -nodefaults");
+    unsigned status = 203 * 64 + 0x10;
+
+    qtest_irq_intercept_out_named(q, "/machine/si/fmu4", "sysbus-irq");
+    qtest_set_irq_in(q, "/machine/si/fmu4", NULL, 1, 1);
+    qtest_set_irq_in(q, "/machine/si/fmu4", NULL, 1, 0);
+    g_assert_true(qtest_get_irq(q, 1));
+    fmu_write(q, FMU4, status, 1U << 29); /* Clear UE, retain V. */
+    g_assert_cmphex(qtest_readl(q, FMU4 + status), ==, 1U << 30);
+    g_assert_cmphex(qtest_readl(q, FMU4 + 0xe018), ==, 1U << 11);
+    g_assert_false(qtest_get_irq(q, 0));
+    g_assert_false(qtest_get_irq(q, 1));
+    fmu_write(q, FMU4, status, 1U << 30);
+
+    /* Clearing CI from an upgraded NC record must not create an NC IRQ. */
+    fmu_write(q, FMU4, 0x8000 + 203 * 8, 0x181);
+    qtest_set_irq_in(q, "/machine/si/fmu4", NULL, 1, 1);
+    qtest_set_irq_in(q, "/machine/si/fmu4", NULL, 1, 0);
+    g_assert_true(qtest_get_irq(q, 0));
+    g_assert_false(qtest_get_irq(q, 1));
+    fmu_write(q, FMU4, status, 1U << 19); /* Clear CI, retain V. */
+    g_assert_cmphex(qtest_readl(q, FMU4 + status), ==, 1U << 30);
+    g_assert_false(qtest_get_irq(q, 0));
+    g_assert_false(qtest_get_irq(q, 1));
+    qtest_quit(q);
+}
+
+static void fmu_tree(void)
+{
+    QTestState *q = qtest_init("-M zena-css-si -nodefaults");
+
+    for (unsigned unit = 0; unit < 5; unit++) {
+        uint64_t base = FMU0 + unit * 0x10000;
+        unsigned count = unit ? 256 : 8;
+
+        for (unsigned record = 0; record < 384; record++) {
+            uint32_t fr = qtest_readl(q, base + record * 64);
+
+            if (record < count || record == 383) {
+                g_assert_cmphex(fr & 0x800002, ==, 0x800002);
+                g_assert_cmphex(qtest_readl(q, base + 0x8000 + record * 8),
+                                ==, record == 383 ? 0x70 : 0x180);
+            } else {
+                g_assert_cmphex(fr, ==, 0);
+            }
+        }
+    }
+    for (unsigned child = 1; child < 5; child++) {
+        uint64_t base = FMU0 + child * 0x10000;
+        unsigned record = child == 4 ? 1 : 0;
+        unsigned root_cr = 2 * (child - 1), root_nc = root_cr + 1;
+        unsigned impdef = 0x8000 + record * 8;
+
+        fmu_write(q, base, impdef, 0x2180); /* Noncritical source injection. */
+        g_assert_cmphex(qtest_readl(q, base + record * 64 + 16),
+                        ==, 0x60001001);
+        g_assert_cmphex(qtest_readl(q, FMU0 + root_nc * 64 + 16),
+                        ==, 0x60001001);
+        g_assert_cmphex(qtest_readl(q, CL0 + 0x210) & 3, ==, 2);
+        fmu_ack(q, base, record);
+        fmu_ack(q, FMU0, root_nc);
+
+        fmu_write(q, base, impdef, 0x2181); /* Upgrade routes to CR parent. */
+        g_assert_cmphex(qtest_readl(q, base + record * 64 + 16),
+                        ==, 0x40081001);
+        g_assert_cmphex(qtest_readl(q, FMU0 + root_cr * 64 + 16),
+                        ==, 0x40081001);
+        g_assert_cmphex(qtest_readl(q, CL0 + 0x210) & 3, ==, 1);
+        fmu_ack(q, base, record);
+        fmu_ack(q, FMU0, root_cr);
+        g_assert_cmphex(qtest_readl(q, CL0 + 0x210) & 3, ==, 0);
+    }
+    qtest_quit(q);
+}
+
 static void reset(void)
 {
     QTestState *q = qtest_init("-M zena-css-si -nodefaults");
@@ -222,6 +405,10 @@ int main(int argc, char **argv)
     qtest_add_func("zena-css-si/topology", topology);
     qtest_add_func("zena-css-si/views", views);
     qtest_add_func("zena-css-si/management-view", management_view);
+    qtest_add_func("zena-css-si/fmu-hierarchy", fmu_hierarchy);
+    qtest_add_func("zena-css-si/fmu-controls", fmu_controls);
+    qtest_add_func("zena-css-si/fmu-partial-clear", fmu_partial_clear);
+    qtest_add_func("zena-css-si/fmu-tree", fmu_tree);
     qtest_add_func("zena-css-si/timer", timer);
     qtest_add_func("zena-css-si/reset", reset);
     qtest_add_func("zena-css-si/cl1-only", cl1_only);

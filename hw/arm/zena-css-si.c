@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
  * Local development: CL0 SCP and CL1 Zephyr, without the AP/RSE boot chain.
- * Physical lockstep, safety diagnostics, ATU and retention are not modeled.
+ * Physical lockstep, ATU and retention are not modeled.
  */
 #include "qemu/osdep.h"
 #include "qemu/error-report.h"
@@ -24,6 +24,8 @@
 #include "hw/cpu/cluster.h"
 #include "hw/char/pl011.h"
 #include "hw/intc/arm_gicv3.h"
+#include "hw/intc/arm-gic720ae-fmu.h"
+#include "hw/intc/arm-zena-fmu.h"
 #include "hw/intc/gicv3_internal.h"
 #include "migration/blocker.h"
 #include "system/address-spaces.h"
@@ -769,6 +771,42 @@ static void si_region(ZenaSIDomain *s, SIRegion *r, unsigned index,
     memory_region_add_subregion(s->root, base, &r->mr);
 }
 
+static void si_create_fmu(ZenaSIDomain *s)
+{
+    DeviceState *fmu[5];
+    DeviceState *gic = qdev_new(TYPE_ARM_GIC720AE_FMU);
+
+    for (unsigned i = 0; i < ARRAY_SIZE(fmu); i++) {
+        g_autofree char *name = g_strdup_printf("fmu%u", i);
+
+        fmu[i] = qdev_new(TYPE_ARM_ZENA_FMU);
+        qdev_prop_set_uint32(fmu[i], "fmu-number", i);
+        qdev_prop_set_uint32(fmu[i], "critical-index", i == 4 ? 204 : 0);
+        qdev_prop_set_uint32(fmu[i], "noncritical-index", i == 4 ? 203 : 1);
+        object_property_add_child(OBJECT(s), name, OBJECT(fmu[i]));
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(fmu[i]), &error_fatal);
+        memory_region_add_subregion(s->root, 0x2a510000 + i * 0x10000,
+            sysbus_mmio_get_region(SYS_BUS_DEVICE(fmu[i]), 0));
+    }
+    /* This SI GIC has two GCIs and no ITS. */
+    qdev_prop_set_uint32(gic, "present-mask", 0x2f);
+    qdev_prop_set_uint32(gic, "gci-count", 2);
+    object_property_add_child(OBJECT(s), "gic-fmu", OBJECT(gic));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(gic), &error_fatal);
+    memory_region_add_subregion(s->root, 0x32020000,
+        sysbus_mmio_get_region(SYS_BUS_DEVICE(gic), 0));
+    for (unsigned i = 0; i < 2; i++) {
+        sysbus_connect_irq(SYS_BUS_DEVICE(gic), i,
+                           qdev_get_gpio_in(fmu[4], i));
+        for (unsigned child = 1; child < ARRAY_SIZE(fmu); child++) {
+            sysbus_connect_irq(SYS_BUS_DEVICE(fmu[child]), i,
+                qdev_get_gpio_in_named(fmu[0], "record", 2 * (child - 1) + i));
+        }
+        sysbus_connect_irq(SYS_BUS_DEVICE(fmu[0]), i,
+                           qdev_get_gpio_in(DEVICE(s->gic), 128 - 32 + i));
+    }
+}
+
 static void si_load(ZenaSIDomain *s, unsigned cluster)
 {
     g_autofree char *buf = NULL;
@@ -1036,6 +1074,9 @@ static ZenaSIDomain *si_create(Object *parent, MemoryRegion *root,
                       i ? 0x28840000 + (i - 1) * 0x100000 : 0x28810000,
                       0x1000);
         }
+    }
+    if (!cl1_only) {
+        si_create_fmu(s);
     }
     qemu_register_resettable(OBJECT(s));
     s->initialized = true;
