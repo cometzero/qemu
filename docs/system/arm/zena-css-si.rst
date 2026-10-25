@@ -1,15 +1,17 @@
-Zena CSS standalone Safety Island (``zena-css-si``)
-===================================================
+Zena CSS standalone Safety Island
+=================================
 
 This local development machine runs SCP-firmware on CL0 and four-core Zephyr
 on CL1 in one AArch64 TCG process. CL1 follows the reference FVP Cfg2 extension.
 The machine has five Cortex-R82AE execution CPUs; lockstep checker cores are
 not separate execution CPUs. It does not instantiate the AP or RSE domain.
 
-The CPU profile implements AArch64-only Secure EL2/EL1/EL0, 40-bit physical
-addresses, and 32 PMSAv8-64 regions at each of EL1 and EL2. Optional EL1 VMSA,
-TCM, PMU and RAS are not part of this profile. This is functional emulation,
-not a lockstep, timing, cache coherence or functional safety model.
+The ``zena-css-si`` CPU profile implements AArch64-only Secure EL2/EL1/EL0,
+40-bit physical addresses, and 32 PMSAv8-64 regions at each of EL1 and EL2.
+Optional EL1 VMSA, TCM, PMU and RAS are not part of this five-CPU profile.
+The separate ``zena-css-si-cl1`` machine described below provides a CL1-only
+runtime with private TCMs. Both machines provide functional emulation, not
+a lockstep, timing, cache coherence or functional safety model.
 
 Loading firmware
 ----------------
@@ -54,6 +56,55 @@ Runtime devices
   CL0 RVBAR, debug access control and its reset-cleared lock.
 
 System reset restores firmware contents and restarts the selected boot mode.
-Runtime core power-off, retention, CL1-only restart, ATU, TCM, safety devices,
-AP/RSE protocols and migration are not implemented. The supplied standalone
-firmware ports explicitly exclude dependencies on these facilities.
+The five-CPU ``zena-css-si`` profile does not implement runtime core power-off,
+retention, CL1-only restart, ATU, TCM, safety devices, AP/RSE protocols or
+migration. Its standalone firmware ports exclude these dependencies.
+
+CL1-only runtime (``zena-css-si-cl1``)
+--------------------------------------
+
+This machine instantiates only the four Cortex-R82AE CL1 CPUs. It omits CL0,
+its LLRAM and UART, the SCP release path, and the AP/RSE domains. One ELF64
+little-endian AArch64 image is required::
+
+  qemu-system-aarch64 \
+    -M zena-css-si-cl1,cl1-firmware=zephyr.elf \
+    -accel tcg -smp 4 -display none -monitor none -serial stdio
+
+``boot-mode=direct`` is the default and the only supported boot mode. All
+four CPUs enter the ELF entry at EL2; the guest performs its EL1 transition
+and secondary-CPU handshake. ``cl0-firmware`` and other CPU counts are
+rejected. This profile does not instantiate an idle or powered-off CL0 CPU.
+
+The CL1 ELF load constraints are unchanged: all load segments must fit in
+the 8 MiB LLRAM at ``0x140000000``. The two 8 MiB SRAM banks remain at
+``0x40000000`` and ``0x48000000``, giving 24 MiB of fixed shared RAM.
+The first serial backend is the CL1 PL011 at ``0x2a410000``, INTID 39.
+CL1 affinity values remain ``0x10000 + n * 0x100``. Only GIC view 2 is
+mapped; its distributor is at ``0x30200000`` and its first visible
+redistributor at ``0x30260000``, with a 128 KiB stride. The 100 MHz
+architectural counter and MMIO timer remain available; INTID 34 belongs
+to CL1 in this profile. CL0 SPP aliases, system-control and PPU blocks
+are absent.
+
+Selecting this machine also enables an experimental private TCM profile:
+
+* Each CPU has separate 128 KiB ITCM and 128 KiB DTCM backing memories,
+  at CPU-local addresses ``0x100000000`` and ``0x100100000`` respectively.
+  These are not shared aliases of the same RAM. Their capacity is an
+  experimental configuration, not a claim about an actual CL1 integration.
+* ``IMP_ITCMREGIONR_EL1`` and ``IMP_DTCMREGIONR_EL1`` expose the fixed
+  base and size. EL2 can write ENABLEEL2 and ENABLEEL10; EL1 can write
+  ENABLEEL10 only, subject to ``ACTLR_EL2.REGIONS`` and ``HCR_EL2.TIDCP``.
+  Both enable bits reset to zero in this integration. Disabled accesses
+  abort, MPU permissions still apply, and instruction fetches from DTCM
+  are rejected even when the corresponding MPU region permits execution.
+* TCM accesses are Normal Non-cacheable and Non-shareable. The model does
+  not implement TCM bank timing, ECC, ACELS external access, or lockstep
+  TCM sharing. Cache identification reports 64 KiB L1I/L1D and 512 KiB L2;
+  QEMU does not simulate their performance.
+
+The TCM extension is confined to ``zena-css-si-cl1``. It does not change
+the CPU or TCM configuration used by ``zena-css-si`` or ``zena-css-full``.
+System reset is supported; runtime power management, ATU, authenticated
+boot, safety qualification and migration remain unsupported.

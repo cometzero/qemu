@@ -31,11 +31,13 @@
 #include "system/qtest.h"
 #include "system/tcg.h"
 #include "target/arm/cpu.h"
+#include "target/arm/cpu-features.h"
 #include "target/arm/arm-powerctl.h"
 #include "target/arm/gtimer.h"
 #include "elf.h"
 
 #define TYPE_ZENA_SI MACHINE_TYPE_NAME("zena-css-si")
+#define TYPE_ZENA_SI_CL1 MACHINE_TYPE_NAME("zena-css-si-cl1")
 OBJECT_DECLARE_SIMPLE_TYPE(ZenaSIState, ZENA_SI)
 #define TYPE_ZENA_SI_DOMAIN "zena-css-si-domain"
 OBJECT_DECLARE_SIMPLE_TYPE(ZenaSIDomain, ZENA_SI_DOMAIN)
@@ -45,6 +47,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(ZenaSIDomain, ZENA_SI_DOMAIN)
 #define SI_RAM_SIZE (32 * MiB)
 #define SI_CL0_RAM 0x120000000ULL
 #define SI_CL1_RAM 0x140000000ULL
+#define SI_ITCM 0x100000000ULL
+#define SI_DTCM 0x100100000ULL
+#define SI_TCM_SIZE (128 * KiB)
 #define SI_GIC_BASE 0x30000000
 #define SI_GIC_VIEW_SIZE 0x100000
 #define SI_GIC_RD 0x40000
@@ -59,6 +64,7 @@ struct ZenaSIState {
     MachineState parent_obj;
     ZenaSIDomain *domain;
     bool direct;
+    bool cl1_only;
     char *firmware[2];
     Error *migration_blocker;
 };
@@ -69,6 +75,7 @@ struct ZenaSIDomain {
     AddressSpace root_as;
     ARMCPU *cpu[SI_CPUS];
     MemoryRegion ram[4], cpu_mem[2], cpu_alias[2], denied[2];
+    MemoryRegion cl1_mem[4], cl1_alias[4], tcm[4][2];
     AddressSpace cpu_as[2];
     MemoryRegion backend;
     AddressSpace backend_as;
@@ -85,6 +92,7 @@ struct ZenaSIDomain {
     uint32_t rvbar_lo[SI_CPUS], rvbar_hi[SI_CPUS];
     bool released[SI_CPUS];
     bool direct;
+    unsigned first_slot;
     bool initialized;
     char *firmware[2];
 };
@@ -272,7 +280,7 @@ static const MemoryRegionOps si_timer_ops = {
 static bool si_view_enabled(void *opaque, unsigned cpu, unsigned group)
 {
     ZenaSIDomain *s = opaque;
-    unsigned view = s->cpu_view[cpu];
+    unsigned view = s->cpu_view[cpu + s->first_slot];
     uint32_t bit = group == GICV3_G0 ? 1 : 2;
 
     return view && (s->view_ctl[0] & s->view_ctl[view] & bit);
@@ -282,6 +290,8 @@ static bool si_sgi_allowed(void *opaque, unsigned source, unsigned target)
 {
     ZenaSIDomain *s = opaque;
 
+    source += s->first_slot;
+    target += s->first_slot;
     return s->cpu_view[source] && s->cpu_view[source] == s->cpu_view[target];
 }
 
@@ -289,6 +299,7 @@ static bool si_irq_allowed(void *opaque, unsigned cpu, unsigned irq)
 {
     ZenaSIDomain *s = opaque;
 
+    cpu += s->first_slot;
     return s->irq_view[irq] && s->irq_view[irq] == s->cpu_view[cpu];
 }
 
@@ -384,14 +395,15 @@ static MemTxResult si_gic_read(void *opaque, hwaddr addr, uint64_t *value,
     if (addr >= SI_GIC_RD && addr < SI_GIC_RD + SI_CPUS * 0x20000) {
         unsigned cpu = (addr - SI_GIC_RD) / 0x20000;
         hwaddr offset = (addr - SI_GIC_RD) % 0x20000;
-        if (view && s->cpu_view[cpu] != view) {
+        if (cpu < s->first_slot || (view && s->cpu_view[cpu] != view)) {
             return MEMTX_OK; /* Inaccessible redistributors are RAZ/WI. */
         }
         if (offset == 0x2c) {
             *value = s->cpu_view[cpu];
             return MEMTX_OK;
         }
-        ret = si_backend_read(s, addr, value, size, attrs);
+        ret = si_backend_read(s, addr - s->first_slot * 0x20000,
+                              value, size, attrs);
         if (offset == 8) {
             /* Last marks the last redistributor visible in this view. */
             *value &= ~0x10ULL;
@@ -465,7 +477,7 @@ static MemTxResult si_gic_write(void *opaque, hwaddr addr, uint64_t value,
     if (addr >= SI_GIC_RD && addr < SI_GIC_RD + SI_CPUS * 0x20000) {
         unsigned cpu = (addr - SI_GIC_RD) / 0x20000;
         hwaddr offset = (addr - SI_GIC_RD) % 0x20000;
-        if (view && s->cpu_view[cpu] != view) {
+        if (cpu < s->first_slot || (view && s->cpu_view[cpu] != view)) {
             return MEMTX_OK;
         }
         if (offset == 0x2c) {
@@ -475,7 +487,8 @@ static MemTxResult si_gic_write(void *opaque, hwaddr addr, uint64_t value,
             }
             return MEMTX_OK;
         }
-        return si_backend_write(s, addr, value, size, attrs);
+        return si_backend_write(s, addr - s->first_slot * 0x20000,
+                                 value, size, attrs);
     }
     if (addr >= 0x10000) {
         return MEMTX_ERROR;
@@ -537,7 +550,7 @@ static MemTxResult si_gic_write(void *opaque, hwaddr addr, uint64_t value,
         si_backend_read(s, addr & ~7ULL, &old, 8, attrs);
         route = size == 8 ? value : deposit64(old, (addr & 4) * 8, 32, value);
         /* This subset supports explicit affinity, not 1-of-N selection. */
-        for (unsigned cpu = 0; cpu < SI_CPUS; cpu++) {
+        for (unsigned cpu = s->first_slot; cpu < SI_CPUS; cpu++) {
             if (route == si_affinity(cpu) &&
                 (!view || s->cpu_view[cpu] == view)) {
                 return si_backend_write(s, addr & ~7ULL, route, 8, attrs);
@@ -649,10 +662,12 @@ static MemTxResult si_control_write(void *opaque, hwaddr addr, uint64_t value,
     if (addr == 0x600) {
         if (!(s->safectlr & (1U << 16))) {
             s->safectlr = value & 0x10001;
-            for (unsigned i = 0; i < 2; i++) {
+            for (unsigned i = s->first_slot; i < 2; i++) {
                 memory_region_set_enabled(s->uart[i], s->safectlr & 1);
             }
-            memory_region_set_enabled(&s->aliases[0], s->safectlr & 1);
+            if (!s->first_slot) {
+                memory_region_set_enabled(&s->aliases[0], s->safectlr & 1);
+            }
         }
         return MEMTX_OK;
     }
@@ -680,19 +695,25 @@ static void si_reset(void *opaque)
     s->cntnsar = 0;
     si_timer_update(s);
     s->safectlr = 1; /* Standalone loader enables UART/debug. */
-    for (unsigned i = 0; i < 2; i++) {
+    for (unsigned i = s->first_slot; i < 2; i++) {
         memory_region_set_enabled(s->uart[i], true);
     }
-    memory_region_set_enabled(&s->aliases[0], true);
+    if (!s->first_slot) {
+        memory_region_set_enabled(&s->aliases[0], true);
+    }
     for (unsigned i = 0; i < ARRAY_SIZE(s->ppu_state); i++) {
         s->ppu_state[i] = s->direct ? 8 : 0;
     }
     memset(s->irq_enable, 0, sizeof(s->irq_enable));
     memset(s->irq_view, 1, sizeof(s->irq_view));
     s->irq_view[39] = 2;
+    if (s->first_slot) {
+        /* The standalone CL1 owns the optional memory-mapped timer. */
+        s->irq_view[34] = 2;
+    }
     s->view_ctl[0] = 3;
     s->view_ctl[1] = s->view_ctl[2] = 0;
-    for (unsigned i = 0; i < SI_CPUS; i++) {
+    for (unsigned i = s->first_slot; i < SI_CPUS; i++) {
         unsigned cluster = i != 0;
         CPUState *cs = CPU(s->cpu[i]);
         s->cpu_view[i] = cluster + 1;
@@ -729,8 +750,8 @@ static void si_load(ZenaSIDomain *s, unsigned cluster)
     s->entry[cluster] = base;
     if (!s->firmware[cluster]) {
         if (!qtest_enabled()) {
-            error_report("zena-css-si requires cl0-firmware and cl1-firmware "
-                         "ELF files");
+            error_report("zena-css-si requires a cl%u-firmware ELF file",
+                         cluster);
             exit(1);
         }
         return;
@@ -798,10 +819,10 @@ static void si_load(ZenaSIDomain *s, unsigned cluster)
     }
 }
 
-ZenaSIDomain *zena_si_create(Object *parent, MemoryRegion *root,
-                            unsigned first_cpu_index, unsigned cluster_base,
-                            unsigned serial_base, const char *scp,
-                            const char *zephyr, bool direct)
+static ZenaSIDomain *si_create(Object *parent, MemoryRegion *root,
+                              unsigned first_cpu_index, unsigned cluster_base,
+                              unsigned serial_base, const char *scp,
+                              const char *zephyr, bool direct, bool cl1_only)
 {
     ZenaSIDomain *s = ZENA_SI_DOMAIN(object_new(TYPE_ZENA_SI_DOMAIN));
     static const hwaddr ram_base[] = {
@@ -818,18 +839,21 @@ ZenaSIDomain *zena_si_create(Object *parent, MemoryRegion *root,
     object_unref(OBJECT(s));
     s->root = root;
     s->direct = direct;
+    s->first_slot = cl1_only ? 1 : 0;
     s->firmware[0] = g_strdup(scp);
     s->firmware[1] = g_strdup(zephyr);
     address_space_init(&s->root_as, root, "zena-si");
-    for (unsigned i = 0; i < 4; i++) {
+    for (unsigned i = s->first_slot; i < 4; i++) {
         g_autofree char *name = g_strdup_printf("zena-si.ram%u", i);
         memory_region_init_ram_flags_nomigrate(&s->ram[i], OBJECT(s), name,
                                                8 * MiB, 0, &error_fatal);
         memory_region_add_subregion(root, ram_base[i], &s->ram[i]);
     }
-    si_load(s, 0);
+    if (!cl1_only) {
+        si_load(s, 0);
+    }
     si_load(s, 1);
-    for (unsigned c = 0; c < 2; c++) {
+    for (unsigned c = s->first_slot; c < 2; c++) {
         g_autofree char *name = g_strdup_printf("cluster%u", c);
         clusters[c] = qdev_new(TYPE_CPU_CLUSTER);
         object_property_add_child(OBJECT(s), name, OBJECT(clusters[c]));
@@ -846,15 +870,44 @@ ZenaSIDomain *zena_si_create(Object *parent, MemoryRegion *root,
                                     &s->denied[c]);
         address_space_init(&s->cpu_as[c], &s->cpu_mem[c], name);
     }
-    for (unsigned i = 0; i < SI_CPUS; i++) {
+    for (unsigned i = s->first_slot; i < SI_CPUS; i++) {
         unsigned c = i != 0;
         g_autofree char *name = g_strdup_printf("cpu%u", i);
+        MemoryRegion *cpu_memory = &s->cpu_mem[c];
+
         s->cpu[i] = ARM_CPU(object_new(ARM_CPU_TYPE_NAME("cortex-r82ae")));
         object_property_add_child(OBJECT(clusters[c]), name, OBJECT(s->cpu[i]));
+        if (cl1_only) {
+            unsigned core = i - 1;
+            static const hwaddr tcm_base[] = { SI_ITCM, SI_DTCM };
+
+            memory_region_init(&s->cl1_mem[core], OBJECT(s), name,
+                               UINT64_MAX);
+            memory_region_init_alias(&s->cl1_alias[core], OBJECT(s),
+                                     "cl1-bus", cpu_memory, 0, UINT64_MAX);
+            memory_region_add_subregion_overlap(&s->cl1_mem[core], 0,
+                                                &s->cl1_alias[core], -1);
+            cpu_memory = &s->cl1_mem[core];
+            for (unsigned j = 0; j < 2; j++) {
+                g_autofree char *tcm_name =
+                    g_strdup_printf("cl1-cpu%u-%ctcm", core, j ? 'd' : 'i');
+
+                memory_region_init_ram_flags_nomigrate(&s->tcm[core][j],
+                    OBJECT(s), tcm_name, SI_TCM_SIZE, 0, &error_fatal);
+                memory_region_add_subregion(cpu_memory, tcm_base[j],
+                                            &s->tcm[core][j]);
+                s->cpu[i]->r82_tcm_base[j] = tcm_base[j];
+            }
+            s->cpu[i]->r82_tcm_size = SI_TCM_SIZE;
+            SET_IDREG_DEMUX(&s->cpu[i]->isar, CCSIDR_EL1, 0,
+                make_ccsidr(CCSIDR_FORMAT_LEGACY, 4, 64, 64 * KiB, 7));
+            SET_IDREG_DEMUX(&s->cpu[i]->isar, CCSIDR_EL1, 1,
+                make_ccsidr(CCSIDR_FORMAT_LEGACY, 4, 64, 64 * KiB, 2));
+        }
         object_property_set_link(OBJECT(s->cpu[i]), "memory",
-                                 OBJECT(&s->cpu_mem[c]), &error_fatal);
+                                 OBJECT(cpu_memory), &error_fatal);
         object_property_set_link(OBJECT(s->cpu[i]), "secure-memory",
-                                 OBJECT(&s->cpu_mem[c]), &error_fatal);
+                                 OBJECT(cpu_memory), &error_fatal);
         object_property_set_int(OBJECT(s->cpu[i]), "mp-affinity",
                                 si_affinity(i), &error_fatal);
         object_property_set_int(OBJECT(s->cpu[i]), "rvbar", s->entry[c],
@@ -864,20 +917,21 @@ ZenaSIDomain *zena_si_create(Object *parent, MemoryRegion *root,
         object_property_set_bool(OBJECT(s->cpu[i]), "start-powered-off",
                                  i && !s->direct, &error_fatal);
         qdev_realize(DEVICE(s->cpu[i]), NULL, &error_fatal);
-        assert(CPU(s->cpu[i])->cpu_index == first_cpu_index + i);
+        assert(CPU(s->cpu[i])->cpu_index ==
+               first_cpu_index + i - s->first_slot);
     }
-    for (unsigned c = 0; c < 2; c++) {
+    for (unsigned c = s->first_slot; c < 2; c++) {
         qdev_realize(clusters[c], NULL, &error_fatal);
     }
     s->gic = ARM_GICV3_COMMON(qdev_new(TYPE_ARM_GIC720AE));
     object_property_add_child(OBJECT(s), "gic", OBJECT(s->gic));
     qdev_prop_set_uint32(DEVICE(s->gic), "revision", 3);
-    qdev_prop_set_uint32(DEVICE(s->gic), "num-cpu", SI_CPUS);
+    qdev_prop_set_uint32(DEVICE(s->gic), "num-cpu", SI_CPUS - s->first_slot);
     qdev_prop_set_uint32(DEVICE(s->gic), "first-cpu-index", first_cpu_index);
     qdev_prop_set_uint32(DEVICE(s->gic), "num-irq", SI_IRQS);
     qdev_prop_set_bit(DEVICE(s->gic), "has-security-extensions", false);
     qdev_prop_set_bit(DEVICE(s->gic), "has-lpi", false);
-    qlist_append_int(counts, SI_CPUS);
+    qlist_append_int(counts, SI_CPUS - s->first_slot);
     qdev_prop_set_array(DEVICE(s->gic), "redist-region-count", counts);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(s->gic), &error_fatal);
     memory_region_init(&s->backend, OBJECT(s), "si-gic-backend",
@@ -893,23 +947,26 @@ ZenaSIDomain *zena_si_create(Object *parent, MemoryRegion *root,
     s->gic->irq_allowed = si_irq_allowed;
     s->gic->sgi_allowed = si_sgi_allowed;
     s->gic->view_opaque = s;
-    for (unsigned v = 0; v < 3; v++) {
+    for (unsigned v = cl1_only ? 2 : 0; v < 3; v++) {
         si_region(s, &s->views[v], v, &si_gic_ops, "si-gic-view",
                   SI_GIC_BASE + v * MiB, MiB);
     }
-    for (unsigned i = 0; i < SI_CPUS; i++) {
-        unsigned base = SI_IRQS - 32 + i * 32;
+    for (unsigned i = s->first_slot; i < SI_CPUS; i++) {
+        unsigned backend_cpu = i - s->first_slot;
+        unsigned num_cpus = SI_CPUS - s->first_slot;
+        unsigned base = SI_IRQS - 32 + backend_cpu * 32;
         for (unsigned j = 0; j < ARRAY_SIZE(timer_irq); j++) {
             qdev_connect_gpio_out(DEVICE(s->cpu[i]), j,
                                   qdev_get_gpio_in(DEVICE(s->gic),
                                                    base + timer_irq[j]));
         }
         for (unsigned j = 0; j < ARRAY_SIZE(cpu_irq); j++) {
-            sysbus_connect_irq(SYS_BUS_DEVICE(s->gic), i + j * SI_CPUS,
+            sysbus_connect_irq(SYS_BUS_DEVICE(s->gic),
+                               backend_cpu + j * num_cpus,
                                qdev_get_gpio_in(DEVICE(s->cpu[i]), cpu_irq[j]));
         }
     }
-    for (unsigned i = 0; i < 2; i++) {
+    for (unsigned i = s->first_slot; i < 2; i++) {
         DeviceState *uart = qdev_new(TYPE_PL011);
         Clock *clk = clock_new(OBJECT(s), i ? "uart1-clock" : "uart0-clock");
 
@@ -917,7 +974,8 @@ ZenaSIDomain *zena_si_create(Object *parent, MemoryRegion *root,
                                   OBJECT(uart));
         clock_set_hz(clk, 24000000);
         qdev_connect_clock_in(uart, "clk", clk);
-        qdev_prop_set_chr(uart, "chardev", serial_hd(serial_base + i));
+        qdev_prop_set_chr(uart, "chardev",
+                          serial_hd(serial_base + i - s->first_slot));
         sysbus_realize_and_unref(SYS_BUS_DEVICE(uart), &error_fatal);
         s->uart[i] = sysbus_mmio_get_region(SYS_BUS_DEVICE(uart), 0);
         memory_region_add_subregion(root, 0x2a400000 + i * 0x10000,
@@ -936,18 +994,30 @@ ZenaSIDomain *zena_si_create(Object *parent, MemoryRegion *root,
               0x2a720000, 0x10000);
     si_region(s, &s->timer_ctl, 1, &si_timer_ops, "si-timer-control",
               0x2a6f0000, 0x10000);
-    memory_region_init_alias(&s->aliases[1], OBJECT(s), "cl0-timer-spp",
-                             &s->timer_frame.mr, 0, 0x10000);
-    memory_region_add_subregion(root, 0x170720000ULL, &s->aliases[1]);
-    si_region(s, &s->sysctl, 99, &si_control_ops, "si-system-control",
-              0x2a6b0000, 0x10000);
-    for (unsigned i = 0; i < 5; i++) {
-        si_region(s, &s->ppu[i], i, &si_control_ops, "si-cl1-ppu",
-                  i ? 0x28840000 + (i - 1) * 0x100000 : 0x28810000, 0x1000);
+    if (!cl1_only) {
+        memory_region_init_alias(&s->aliases[1], OBJECT(s), "cl0-timer-spp",
+                                 &s->timer_frame.mr, 0, 0x10000);
+        memory_region_add_subregion(root, 0x170720000ULL, &s->aliases[1]);
+        si_region(s, &s->sysctl, 99, &si_control_ops, "si-system-control",
+                  0x2a6b0000, 0x10000);
+        for (unsigned i = 0; i < 5; i++) {
+            si_region(s, &s->ppu[i], i, &si_control_ops, "si-cl1-ppu",
+                      i ? 0x28840000 + (i - 1) * 0x100000 : 0x28810000,
+                      0x1000);
+        }
     }
     qemu_register_reset(si_reset, s);
     s->initialized = true;
     return s;
+}
+
+ZenaSIDomain *zena_si_create(Object *parent, MemoryRegion *root,
+                            unsigned first_cpu_index, unsigned cluster_base,
+                            unsigned serial_base, const char *scp,
+                            const char *zephyr, bool direct)
+{
+    return si_create(parent, root, first_cpu_index, cluster_base, serial_base,
+                     scp, zephyr, direct, false);
 }
 
 static void si_domain_finalize(Object *obj)
@@ -959,7 +1029,7 @@ static void si_domain_finalize(Object *obj)
         timer_del(s->timer);
         timer_free(s->timer);
         address_space_destroy(&s->backend_as);
-        for (unsigned c = 0; c < ARRAY_SIZE(s->cpu_as); c++) {
+        for (unsigned c = s->first_slot; c < ARRAY_SIZE(s->cpu_as); c++) {
             address_space_destroy(&s->cpu_as[c]);
         }
         address_space_destroy(&s->root_as);
@@ -977,20 +1047,29 @@ qemu_irq zena_si_get_irq(ZenaSIDomain *s, unsigned intid)
 static void si_init(MachineState *ms)
 {
     ZenaSIState *s = ZENA_SI(ms);
+    unsigned cpus = s->cl1_only ? 4 : SI_CPUS;
+    uint64_t ram_size = s->cl1_only ? 24 * MiB : SI_RAM_SIZE;
 
-    if ((!tcg_enabled() && !qtest_enabled()) || ms->smp.cpus != SI_CPUS ||
-        ms->smp.max_cpus != SI_CPUS || ms->ram_size != SI_RAM_SIZE ||
+    if ((!tcg_enabled() && !qtest_enabled()) || ms->smp.cpus != cpus ||
+        ms->smp.max_cpus != cpus || ms->ram_size != ram_size ||
         ms->maxram_size != ms->ram_size ||
         ms->kernel_filename || ms->firmware || ms->dtb || ms->initrd_filename ||
         (ms->kernel_cmdline && *ms->kernel_cmdline)) {
-        error_report("zena-css-si requires TCG, 5 CPUs, 32M fixed RAM "
-                     "and dedicated firmware properties");
+        error_report("zena-css-si%s requires TCG, %u CPUs, %uM fixed RAM "
+                     "and dedicated firmware properties", s->cl1_only ?
+                     "-cl1" : "", cpus, (unsigned)(ram_size / MiB));
+        exit(1);
+    }
+    if (s->cl1_only && (s->firmware[0] || !s->direct)) {
+        error_report("zena-css-si-cl1 requires boot-mode=direct and no "
+                     "cl0-firmware");
         exit(1);
     }
     error_setg(&s->migration_blocker, "zena-css-si does not support migration");
     migrate_add_blocker(&s->migration_blocker, &error_fatal);
-    s->domain = zena_si_create(OBJECT(s), get_system_memory(), 0, 0, 0,
-                              s->firmware[0], s->firmware[1], s->direct);
+    s->domain = si_create(OBJECT(s), get_system_memory(), 0, 0, 0,
+                         s->firmware[0], s->firmware[1], s->direct,
+                         s->cl1_only);
 }
 
 static char *si_get_cl0(Object *obj, Error **errp)
@@ -1039,21 +1118,25 @@ static void si_finalize(Object *obj)
 
 static const CPUArchIdList *si_possible_cpus(MachineState *ms)
 {
+    unsigned first = ZENA_SI(ms)->cl1_only ? 1 : 0;
+    unsigned count = SI_CPUS - first;
+
     if (!ms->possible_cpus) {
         ms->possible_cpus = g_malloc0(sizeof(CPUArchIdList) +
-                                     SI_CPUS * sizeof(CPUArchId));
-        ms->possible_cpus->len = SI_CPUS;
-        for (unsigned i = 0; i < SI_CPUS; i++) {
+                                     count * sizeof(CPUArchId));
+        ms->possible_cpus->len = count;
+        for (unsigned i = 0; i < count; i++) {
+            unsigned slot = i + first;
             CPUArchId *id = &ms->possible_cpus->cpus[i];
             id->type = ms->cpu_type;
             id->vcpus_count = 1;
-            id->arch_id = si_affinity(i);
+            id->arch_id = si_affinity(slot);
             id->props.has_socket_id = true;
             id->props.socket_id = 0;
             id->props.has_cluster_id = true;
-            id->props.cluster_id = i != 0;
+            id->props.cluster_id = slot != 0;
             id->props.has_core_id = true;
-            id->props.core_id = i ? i - 1 : 0;
+            id->props.core_id = slot ? slot - 1 : 0;
             id->props.has_thread_id = true;
             id->props.thread_id = 0;
         }
@@ -1094,6 +1177,30 @@ static const TypeInfo si_type = {
     .class_init = si_class_init,
     .instance_finalize = si_finalize,
 };
+
+static void si_cl1_instance_init(Object *obj)
+{
+    ZenaSIState *s = ZENA_SI(obj);
+
+    s->cl1_only = true;
+    s->direct = true;
+}
+
+static void si_cl1_class_init(ObjectClass *oc, const void *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+
+    mc->desc = "Zena CSS Safety Island CL1 only (Zephyr SMP4 runtime)";
+    mc->default_cpus = mc->min_cpus = mc->max_cpus = 4;
+    mc->default_ram_size = 24 * MiB;
+}
+
+static const TypeInfo si_cl1_type = {
+    .name = TYPE_ZENA_SI_CL1,
+    .parent = TYPE_ZENA_SI,
+    .instance_init = si_cl1_instance_init,
+    .class_init = si_cl1_class_init,
+};
 static const TypeInfo si_domain_type = {
     .name = TYPE_ZENA_SI_DOMAIN,
     .parent = TYPE_OBJECT,
@@ -1105,5 +1212,6 @@ static void si_register_types(void)
 {
     type_register_static(&si_domain_type);
     type_register_static(&si_type);
+    type_register_static(&si_cl1_type);
 }
 type_init(si_register_types);

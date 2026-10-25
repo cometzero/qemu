@@ -120,6 +120,63 @@ static void reset(void)
     qtest_quit(q);
 }
 
+static void cl1_only(void)
+{
+    QTestState *q = qtest_init("-M zena-css-si-cl1 -nodefaults");
+    QDict *reply = qtest_qmp(q, "{'execute':'query-cpus-fast'}");
+    QList *cpus = qdict_get_qlist(reply, "return");
+    QListEntry *entry;
+    unsigned seen = 0;
+
+    g_assert_cmpuint(qlist_size(cpus), ==, 4);
+    QLIST_FOREACH_ENTRY(cpus, entry) {
+        QDict *cpu = qobject_to(QDict, entry->value);
+        QDict *props = qdict_get_qdict(cpu, "props");
+        unsigned i = qdict_get_int(cpu, "cpu-index");
+        uint64_t typer = qtest_readq(q, CL1 + 0x60008 + i * 0x20000);
+
+        g_assert_cmpuint(i, <, 4);
+        seen |= 1U << i;
+        g_assert_cmpint(qdict_get_int(props, "cluster-id"), ==, 1);
+        g_assert_cmpint(qdict_get_int(props, "core-id"), ==, i);
+        g_assert_cmphex(typer >> 32, ==, 0x10000 + (i << 8));
+        g_assert_cmpuint(!!(typer & 0x10), ==, i == 3);
+    }
+    g_assert_cmphex(seen, ==, 0xf);
+    qobject_unref(reply);
+
+    /* CL0 objects are absent, rather than allocated and powered off. */
+    reply = qtest_qmp(q, "{'execute':'qom-list',"
+                     "'arguments':{'path':'/machine/si'}}");
+    QLIST_FOREACH_ENTRY(qdict_get_qlist(reply, "return"), entry) {
+        const char *name = qdict_get_str(qobject_to(QDict, entry->value),
+                                        "name");
+        g_assert_cmpstr(name, !=, "cluster0");
+        g_assert_cmpstr(name, !=, "uart0");
+    }
+    qobject_unref(reply);
+    g_assert_cmphex(qtest_readq(q, CL1 + 0x40008), ==, 0);
+    g_assert_cmphex(qtest_readl(q, 0x2a400fe0), ==, 0);
+    g_assert_cmphex(qtest_readl(q, 0x2a410fe0), ==, 0x11);
+    qtest_writeq(q, 0x120000000ULL, 0xdeadbeef);
+    g_assert_cmphex(qtest_readq(q, 0x120000000ULL), ==, 0);
+    qtest_writeq(q, 0x140000000ULL, 0x1122334455667788ULL);
+    g_assert_cmphex(qtest_readq(q, 0x140000000ULL), ==, 0x1122334455667788ULL);
+    qtest_writel(q, CL1, 3);
+    qtest_writel(q, CL1 + 0x104, (1U << 2) | (1U << 7) | (1U << 8));
+    g_assert_cmphex(qtest_readl(q, CL1 + 0x104), ==, (1U << 2) | (1U << 7));
+    qtest_writel(q, TIMER + 0x28, 1000);
+    qtest_writel(q, TIMER + 0x2c, 1);
+    qtest_clock_step(q, 10000);
+    g_assert_cmphex(qtest_readl(q, CL1 + 0x204) & 4, ==, 4);
+    qtest_qmp_assert_success(q, "{'execute':'system_reset'}");
+    qtest_qmp_eventwait(q, "RESET");
+    g_assert_cmphex(qtest_readl(q, TIMER + 0x2c), ==, 0);
+    g_assert_cmphex(qtest_readl(q, CL1), ==, 0x50);
+    g_assert_cmphex(qtest_readl(q, 0x2a410fe0), ==, 0x11);
+    qtest_quit(q);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -127,5 +184,6 @@ int main(int argc, char **argv)
     qtest_add_func("zena-css-si/views", views);
     qtest_add_func("zena-css-si/timer", timer);
     qtest_add_func("zena-css-si/reset", reset);
+    qtest_add_func("zena-css-si/cl1-only", cl1_only);
     return g_test_run();
 }
