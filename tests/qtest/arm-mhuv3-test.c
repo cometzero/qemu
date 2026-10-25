@@ -130,11 +130,182 @@ static void high_channels(void)
     qtest_quit(q);
 }
 
+static void fast_disabled(void)
+{
+    QTestState *q = qtest_init("-M zena-css-full -smp 10 -nodefaults");
+    static const unsigned registers[] = { 0x40, 0x140, 0x144, 0x470, 0x480,
+                                          0x3000, 0x3ffc };
+
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x10), ==, 1);
+    for (unsigned i = 0; i < ARRAY_SIZE(registers); i++) {
+        qtest_writel(q, AP_TX + registers[i], UINT32_MAX);
+        qtest_writel(q, AP_RX + registers[i], UINT32_MAX);
+        g_assert_cmphex(qtest_readl(q, AP_TX + registers[i]), ==, 0);
+        g_assert_cmphex(qtest_readl(q, AP_RX + registers[i]), ==, 0);
+    }
+    qtest_quit(q);
+}
+
+static void fast_transmit(void)
+{
+    QTestState *q = qtest_init("-M zena-css-full -smp 10 -nodefaults "
+                              "-global arm-mhuv3.num-fast-channels=1024");
+    static const unsigned channels[] = { 0, 31, 32, 1023 };
+    uint32_t config = (32U << 21) | (31U << 16) | (31U << 11) | 1023;
+
+    qtest_irq_intercept_out_named(q, "/machine/ap-to-si", "sysbus-irq");
+    g_assert_cmphex(qtest_readl(q, AP_TX + 0x10), ==, 0x101);
+    g_assert_cmphex(qtest_readl(q, AP_TX + 0x40), ==, config);
+    g_assert_cmphex(si_read(q, SI_RX + 0x40), ==, config | (1U << 10));
+    g_assert_cmphex(si_read(q, SI_RX + 0x140), ==, 4);
+    g_assert_cmphex(si_read(q, SI_RX + 0x144), ==, UINT32_MAX);
+    for (unsigned i = 0; i < ARRAY_SIZE(channels); i++) {
+        unsigned ch = channels[i];
+
+        qtest_writel(q, AP_TX + 0x3000 + ch * 4, 0x1000 + ch);
+        qtest_writel(q, AP_TX + 0x3000 + ch * 4, 0x2000 + ch);
+        g_assert_cmphex(qtest_readl(q, AP_TX + 0x3000 + ch * 4), ==,
+                        0x2000 + ch);
+    }
+    g_assert_true(qtest_get_irq(q, 1));
+    g_assert_false(qtest_get_irq(q, 0));
+    g_assert_cmphex(si_read(q, SI_RX + 0x470), ==, 0x80000003);
+    g_assert_cmphex(si_read(q, SI_RX + 0x480), ==, 0x80000001);
+    g_assert_cmphex(si_read(q, SI_RX + 0x484), ==, 1);
+    g_assert_cmphex(si_read(q, SI_RX + 0x4fc), ==, 0x80000000);
+    for (unsigned i = 0; i < ARRAY_SIZE(channels); i++) {
+        unsigned ch = channels[i];
+
+        g_assert_cmphex(si_read(q, SI_RX + 0x3000 + ch * 4), ==,
+                        0x2000 + ch);
+        g_assert_cmphex(si_read(q, SI_RX + 0x480 + (ch / 32) * 4) &
+                        (1U << (ch % 32)), ==, 0);
+    }
+    g_assert_false(qtest_get_irq(q, 1));
+    g_assert_cmphex(si_read(q, SI_RX + 0x470), ==, 0);
+    qtest_writel(q, AP_TX + 0x3000, 0x12345678);
+    qtest_qmp_assert_success(q, "{'execute':'system_reset'}");
+    g_assert_false(qtest_get_irq(q, 1));
+    g_assert_cmphex(si_read(q, SI_RX + 0x470), ==, 0);
+    g_assert_cmphex(qtest_readl(q, AP_TX + 0x3000), ==, 0);
+    qtest_quit(q);
+}
+
+static void fast_receive(void)
+{
+    QTestState *q = qtest_init("-M zena-css-full -smp 10 -nodefaults "
+        "-global arm-mhuv3.num-fast-channels=65 "
+        "-device loader,id=fc0,addr=0x38003000,data=0xaa,data-len=4,cpu-num=4 "
+        "-device loader,id=fc32,addr=0x38003080,data=0xbb,data-len=4,cpu-num=4 "
+        "-device loader,id=fc64,addr=0x38003100,data=0xcc,data-len=4,cpu-num=4");
+    static const char *loaders[] = { "fc0", "fc32", "fc64" };
+
+    qtest_irq_intercept_out_named(q, "/machine/si-to-ap", "sysbus-irq");
+    for (unsigned i = 0; i < ARRAY_SIZE(loaders); i++) {
+        g_autofree char *path = g_strdup_printf("/machine/peripheral/%s",
+                                               loaders[i]);
+        qtest_qom_set_bool(q, path, "realized", false);
+        qtest_qom_set_bool(q, path, "realized", true);
+    }
+    qtest_qmp_assert_success(q, "{'execute':'system_reset'}");
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x40), ==,
+                    (32U << 21) | (31U << 16) | (2U << 11) | (1U << 10) | 64);
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x144), ==, 7);
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x470), ==, 7);
+    g_assert_true(qtest_get_irq(q, 1));
+    qtest_writel(q, AP_RX + 0x470, UINT32_MAX);
+    qtest_writel(q, AP_RX + 0x480, UINT32_MAX);
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x470), ==, 7);
+
+    qtest_writel(q, AP_RX + 0x140, 0);
+    g_assert_false(qtest_get_irq(q, 1));
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x470), ==, 0);
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x480), ==, 1);
+    qtest_writel(q, AP_RX + 0x144, 2);
+    qtest_writel(q, AP_RX + 0x140, UINT32_MAX);
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x140), ==, 4);
+    g_assert_true(qtest_get_irq(q, 1));
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x470), ==, 2);
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x3080), ==, 0xbb);
+    g_assert_false(qtest_get_irq(q, 1));
+
+    /* Receiver writes update local payload without a transfer or sender ACK. */
+    qtest_writel(q, AP_RX + 0x3080, 0xdd);
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x3080), ==, 0xdd);
+    g_assert_cmphex(si_read(q, SI_TX + 0x3080), ==, 0xbb);
+    g_assert_false(qtest_get_irq(q, 0));
+    g_assert_false(qtest_get_irq(q, 1));
+    qtest_writel(q, AP_RX + 0x3000, 0xee);
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x480), ==, 1);
+    qtest_writel(q, AP_RX + 0x144, UINT32_MAX);
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x144), ==, 7);
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x470), ==, 5);
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x3000), ==, 0xee);
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x3100), ==, 0xcc);
+    g_assert_false(qtest_get_irq(q, 1));
+
+    /* The incomplete final group has only one implemented payload. */
+    qtest_writel(q, AP_RX + 0x3104, UINT32_MAX);
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x3104), ==, 0);
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x488), ==, 0);
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x48c), ==, 0);
+    qtest_quit(q);
+}
+
+static void fast_group_interrupts(void)
+{
+    QTestState *q = qtest_init("-M zena-css-full -smp 10 -nodefaults "
+        "-global arm-mhuv3.num-fast-channels=1024 "
+        "-device loader,id=fc,addr=0x38003ffc,data=1,data-len=4,cpu-num=4");
+
+    qtest_irq_intercept_out_named(q, "/machine/si-to-ap", "fast-irq");
+    qtest_qom_set_bool(q, "/machine/peripheral/fc", "realized", false);
+    qtest_qom_set_bool(q, "/machine/peripheral/fc", "realized", true);
+    qtest_qmp_assert_success(q, "{'execute':'system_reset'}");
+    g_assert_true(qtest_get_irq(q, 31));
+    g_assert_false(qtest_get_irq(q, 0));
+    qtest_writel(q, AP_RX + 0x144, 0);
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x470), ==, 0);
+    g_assert_true(qtest_get_irq(q, 31));
+    qtest_writel(q, AP_RX + 0x140, 0);
+    g_assert_false(qtest_get_irq(q, 31));
+    qtest_writel(q, AP_RX + 0x140, 4);
+    g_assert_true(qtest_get_irq(q, 31));
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x3ffc), ==, 1);
+    g_assert_false(qtest_get_irq(q, 31));
+    qtest_quit(q);
+}
+
+static void fast_wide(void)
+{
+    QTestState *q = qtest_init("-M zena-css-full -smp 10 -nodefaults "
+        "-global arm-mhuv3.num-fast-channels=512 "
+        "-global arm-mhuv3.fast-channel-width=64");
+
+    qtest_irq_intercept_out_named(q, "/machine/ap-to-si", "sysbus-irq");
+    g_assert_cmphex(qtest_readl(q, AP_TX + 0x40), ==,
+                    (64U << 21) | (31U << 16) | (15U << 11) | 511);
+    qtest_writeq(q, AP_TX + 0x3ff8, UINT64_C(0x123456789abcdef0));
+    g_assert_cmphex(qtest_readq(q, AP_TX + 0x3ff8), ==,
+                    UINT64_C(0x123456789abcdef0));
+    g_assert_cmphex(si_read(q, SI_RX + 0x4bc), ==, 0x80000000);
+    g_assert_true(qtest_get_irq(q, 1));
+    g_assert_cmphex(si_read(q, SI_RX + 0x3ff8), ==, 0x9abcdef0);
+    g_assert_cmphex(si_read(q, SI_RX + 0x3ffc), ==, 0x12345678);
+    g_assert_false(qtest_get_irq(q, 1));
+    qtest_quit(q);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("/arm-mhuv3/transmit", tx);
     qtest_add_func("/arm-mhuv3/receive-mask-ack", rx);
     qtest_add_func("/arm-mhuv3/high-channels", high_channels);
+    qtest_add_func("/arm-mhuv3/fast-disabled", fast_disabled);
+    qtest_add_func("/arm-mhuv3/fast-transmit", fast_transmit);
+    qtest_add_func("/arm-mhuv3/fast-receive", fast_receive);
+    qtest_add_func("/arm-mhuv3/fast-group-interrupts", fast_group_interrupts);
+    qtest_add_func("/arm-mhuv3/fast-wide", fast_wide);
     return g_test_run();
 }
