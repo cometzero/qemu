@@ -256,6 +256,7 @@ struct GICv3State {
     bool (*view_enabled)(void *opaque, unsigned cpu, unsigned group);
     bool (*irq_allowed)(void *opaque, unsigned cpu, unsigned irq);
     bool (*sgi_allowed)(void *opaque, unsigned source, unsigned target);
+    bool (*lpi_allowed)(void *opaque, unsigned cpu);
     void *view_opaque;
 
     int dev_fd; /* kvm device fd if backed by kvm vgic support */

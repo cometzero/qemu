@@ -22,6 +22,7 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/intc/arm_gicv3.h"
 #include "hw/intc/arm_gicv3_its_common.h"
+#include "hw/intc/arm-gic720ae-multiview.h"
 #include "hw/misc/arm-dsu120ae.h"
 #include "hw/virtio/virtio-mmio.h"
 #include "migration/blocker.h"
@@ -48,7 +49,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(ZenaCSSMachineState, ZENA_CSS_MACHINE)
 #define ZENA_RTC_BASE       0x300d0000
 #define ZENA_COUNTER_HZ     125000000
 #define ZENA_UART_CLOCK_HZ  24000000
-#define ZENA_NUM_SPI        480
+#define ZENA_NUM_SPI        960
 #define ZENA_UART_SPI       52
 #define ZENA_RTC_SPI        268
 #define ZENA_PMU_INTID      23
@@ -289,7 +290,7 @@ static void zena_create_gic(ZenaAPDomain *s)
 {
     MachineState *ms = s->ms;
     unsigned ncpu = s->ncpu;
-    DeviceState *its;
+    DeviceState *its, *views;
     SysBusDevice *gicbus;
     QList *counts = qlist_new();
     void *fdt = ms->fdt;
@@ -327,10 +328,6 @@ static void zena_create_gic(ZenaAPDomain *s)
     qdev_prop_set_array(s->gic, "redist-region-count", counts);
     gicbus = SYS_BUS_DEVICE(s->gic);
     sysbus_realize_and_unref(gicbus, &error_fatal);
-    memory_region_add_subregion(s->root, ZENA_GIC_DIST_BASE,
-                                sysbus_mmio_get_region(gicbus, 0));
-    memory_region_add_subregion(s->root, ZENA_GIC_REDIST_BASE,
-                                sysbus_mmio_get_region(gicbus, 1));
 
     for (unsigned i = 0; i < ncpu; i++) {
         DeviceState *cpu = DEVICE(s->cpu[i]);
@@ -357,8 +354,17 @@ static void zena_create_gic(ZenaAPDomain *s)
     object_property_set_link(OBJECT(its), "parent-gicv3", OBJECT(s->gic),
                              &error_fatal);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(its), &error_fatal);
-    memory_region_add_subregion(s->root, ZENA_GIC_ITS_BASE,
-        sysbus_mmio_get_region(SYS_BUS_DEVICE(its), 0));
+    views = qdev_new(TYPE_ARM_GIC720AE_MULTIVIEW);
+    object_property_add_child(s->parent, "gic-views", OBJECT(views));
+    object_property_set_link(OBJECT(views), "gic", OBJECT(s->gic),
+                             &error_fatal);
+    object_property_set_link(OBJECT(views), "its", OBJECT(its), &error_fatal);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(views), &error_fatal);
+    for (unsigned i = 0; i < 4; i++) {
+        memory_region_add_subregion(s->root,
+            0x20000000 + i * GIC720AE_VIEW_SIZE,
+            sysbus_mmio_get_region(SYS_BUS_DEVICE(views), i));
+    }
 
     qemu_fdt_add_subnode(fdt, node);
     qemu_fdt_setprop_string(fdt, node, "compatible", "arm,gic-v3");

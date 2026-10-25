@@ -232,6 +232,8 @@ static void gicv3_redist_update_noirqset(GICv3CPUState *cs)
     if ((cs->gicr_ctlr & GICR_CTLR_ENABLE_LPIS) && cs->gic->lpi_enable &&
         (cs->gic->gicd_ctlr & GICD_CTLR_EN_GRP1NS) &&
         gicv3_view_group_enabled(cs, GICV3_G1NS) &&
+        (!cs->gic->lpi_allowed ||
+         cs->gic->lpi_allowed(cs->gic->view_opaque, cs - cs->gic->cpu)) &&
         (cs->hpplpi.prio != 0xff)) {
         if (irqbetter(cs, cs->hpplpi.irq, cs->hpplpi.prio, cs->hpplpi.nmi)) {
             cs->hppi.irq = cs->hpplpi.irq;

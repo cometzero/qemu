@@ -119,11 +119,11 @@ static void test_topology(gconstpointer data)
 
     check_cpu_topology(qts, ncpu);
 
-    /* GIC-720AE r2p1 identity, 480 SPIs and physical LPI support. */
+    /* GIC-720AE r2p1 identity, 960 SPIs and physical LPI support. */
     g_assert_cmphex(qtest_readl(qts, GICD_BASE + 8), ==, 0x0702143b);
     g_assert_cmphex(qtest_readl(qts, GITS_BASE + 4), ==, 0x0702143b);
     typer = qtest_readl(qts, GICD_BASE + 4);
-    g_assert_cmpuint(((typer & 0x1f) + 1) * 32, ==, 512);
+    g_assert_cmpuint(((typer & 0x1f) + 1) * 32, ==, 992);
     g_assert_cmphex(typer & (1U << 17), !=, 0);
 
     for (unsigned i = 0; i < ncpu; i++) {
@@ -245,6 +245,98 @@ static void test_invalid_args(gconstpointer data)
     g_assert_nonnull(strstr(err, args->message));
 }
 
+static void test_multiview(void)
+{
+    g_autofree char *kernel = NULL;
+    uint8_t header[64] = { [16] = 64, [56] = 'A', [57] = 'R',
+                           [58] = 'M', [59] = 0x64 };
+    int fd = g_file_open_tmp("zena-view-kernel-XXXXXX", &kernel, NULL);
+    QTestState *qts;
+    uint64_t master = 0x20000000, view2 = 0x21000000, view3 = 0x21800000;
+    uint64_t rd1 = 0x80000 + GICR_STRIDE;
+    uint32_t owner = 0x55565555; /* INTID40 belongs to view 2. */
+
+    g_assert_cmpint(fd, >=, 0);
+    g_assert_cmpint(write(fd, header, sizeof(header)), ==, sizeof(header));
+    close(fd);
+    qts = qtest_initf("-M zena-css -nodefaults -kernel %s", kernel);
+
+    g_assert_cmphex(qtest_readq(qts, master + 0xf000) & (1ULL << 53), !=, 0);
+    g_assert_cmphex(qtest_readl(qts, view2 + 4) & (1U << 17), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, view3 + 8), ==, 0x0702143b);
+    g_assert_cmphex(qtest_readl(qts, master + 0xf600), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, master + rd1 + 0x2c), ==, 1);
+
+    /* Management assigns RD1 while its global group mask is disabled. */
+    qtest_writel(qts, master, 0);
+    qtest_writel(qts, master + rd1 + 0x2c, 2);
+    g_assert_cmphex(qtest_readq(qts, GICD_BASE + rd1 + 8), ==, 0);
+    g_assert_cmphex(qtest_readq(qts, view2 + rd1 + 8) & 0x13, ==, 0x10);
+    qtest_writel(qts, view2 + rd1 + 0x2c, 3);
+    g_assert_cmphex(qtest_readl(qts, master + rd1 + 0x2c), ==, 2);
+    qtest_writel(qts, view2 + rd1, 1); /* No LPI enable in view 2. */
+    g_assert_cmphex(qtest_readl(qts, view2 + rd1) & 1, ==, 0);
+
+    /* A view can only observe and modify its assigned SPI state. */
+    qtest_writel(qts, master + 0xf608, owner);
+    qtest_writel(qts, GICD_BASE + 0x104, 1U << 8);
+    g_assert_cmphex(qtest_readl(qts, view2 + 0x104) & (1U << 8), ==, 0);
+    qtest_writel(qts, view2 + 0x104, 1U << 8);
+    g_assert_cmphex(qtest_readl(qts, view2 + 0x104), ==, 1U << 8);
+    g_assert_cmphex(qtest_readl(qts, GICD_BASE + 0x104) & (1U << 8), ==, 0);
+    qtest_writel(qts, master + 0xf608, 0x55555555);
+    g_assert_cmphex(qtest_readl(qts, master + 0xf608), ==, owner);
+    qtest_writel(qts, view2 + 0x204, 1U << 8);
+    g_assert_cmphex(qtest_readl(qts, GICD_BASE + 0x204) & (1U << 8), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, view2 + 0x204), ==, 1U << 8);
+    qtest_writel(qts, GICD_BASE + 0x284, 1U << 8);
+    g_assert_cmphex(qtest_readl(qts, view2 + 0x204), ==, 1U << 8);
+    qtest_writel(qts, view2 + 0x284, 1U << 8);
+    qtest_writel(qts, view2 + 0x184, 1U << 8);
+    qtest_writel(qts, master + 0xf608, 0x55555555);
+    g_assert_cmphex(qtest_readl(qts, master + 0xf608), ==, 0x55555555);
+
+    qtest_writel(qts, view2, 2);
+    g_assert_cmphex(qtest_readl(qts, view2) & 7, ==, 2);
+    g_assert_cmphex(qtest_readl(qts, GICD_BASE) & 7, ==, 0);
+    /* ITS control is absent in OS views 2/3, including write side effects. */
+    qtest_writel(qts, view2 + 0x40000, 1);
+    g_assert_cmphex(qtest_readl(qts, view2 + 0x40004), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, GITS_BASE) & 1, ==, 0);
+
+    /* Actual ITS queue execution rejects a collection targeting view 2. */
+    qtest_writeq(qts, GITS_BASE + 0x108, (1ULL << 63) | 0x80020200);
+    qtest_writeq(qts, GITS_BASE + 0x80, (1ULL << 63) | 0x80010000);
+    qtest_writel(qts, GITS_BASE, 1);
+    qtest_writeq(qts, 0x80010000, 9); /* MAPC collection 0 -> RD1. */
+    qtest_writeq(qts, 0x80010010, (1ULL << 63) | (1U << 16));
+    qtest_writeq(qts, GITS_BASE + 0x88, 32);
+    g_assert_cmphex(qtest_readq(qts, GITS_BASE + 0x90), ==, 32);
+    g_assert_cmphex(qtest_readw(qts, 0x80020000), ==, 0);
+    qtest_writeq(qts, 0x80010020, 9); /* MAPC collection 0 -> RD0/view 1. */
+    qtest_writeq(qts, 0x80010030, 1ULL << 63);
+    qtest_writeq(qts, GITS_BASE + 0x88, 64);
+    g_assert_cmphex(qtest_readq(qts, GITS_BASE + 0x90), ==, 64);
+    g_assert_cmphex(qtest_readw(qts, 0x80020000), ==, 0x8000);
+
+    /* Exercise the final SPI bank in the FVP's 960-SPI configuration. */
+    qtest_writel(qts, master + 0xf6f4, 0x75555555); /* INTID990 -> view 3. */
+    qtest_writel(qts, view3 + 0x178, 1U << 30);
+    g_assert_cmphex(qtest_readl(qts, view3 + 0x178), ==, 1U << 30);
+    g_assert_cmphex(qtest_readl(qts, GICD_BASE + 0x178), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, master + 0xf6f8), ==, 0);
+    qtest_writeq(qts, view3 + 0x6000 + 990 * 8, 0x100);
+    qtest_writeq(qts, GICD_BASE + 0x6000 + 990 * 8, 0);
+    g_assert_cmphex(qtest_readq(qts, view3 + 0x6000 + 990 * 8), ==, 0x100);
+    g_assert_cmphex(qtest_readq(qts, GICD_BASE + 0x6000 + 990 * 8), ==, 0);
+
+    qtest_system_reset(qts);
+    g_assert_cmphex(qtest_readl(qts, master + rd1 + 0x2c), ==, 1);
+    g_assert_cmphex(qtest_readl(qts, view2) & 7, ==, 0);
+    qtest_quit(qts);
+    unlink(kernel);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -257,6 +349,7 @@ int main(int argc, char **argv)
     }
     qtest_add_func("zena-css/rtc-alarm", test_rtc_alarm);
     qtest_add_func("zena-css/virtio-buses", test_virtio_buses);
+    qtest_add_func("zena-css/multiview", test_multiview);
     for (unsigned i = 0; i < ARRAY_SIZE(invalid_args); i++) {
         g_autofree char *name = g_strdup_printf("zena-css/reject/%s",
                                                 invalid_args[i].name);

@@ -7,6 +7,7 @@ system_ss.add(when: 'CONFIG_ARM_GIC', if_true: files(
   'arm_gicv3_its_common.c',
 ))
 system_ss.add(when: 'CONFIG_ARM_GICV3', if_true: files(
+  'arm-gic720ae-multiview.c',
   'arm_gicv3.c',
   'arm_gicv3_dist.c',
   'arm_gicv3_its.c',

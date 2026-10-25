@@ -508,6 +508,14 @@ static ItsCmdResult lookup_ite(GICv3ITSState *s, const char *who,
  * The string @who is purely for the LOG_GUEST_ERROR messages,
  * and should indicate the name of the calling function or similar.
  */
+/* Multi-view GIC-720AE permits LPIs only on view 1 redistributors. */
+static bool its_valid_rdbase(GICv3ITSState *s, uint64_t cpu)
+{
+    return cpu < s->gicv3->num_cpu &&
+           (!s->gicv3->lpi_allowed ||
+            s->gicv3->lpi_allowed(s->gicv3->view_opaque, cpu));
+}
+
 static ItsCmdResult lookup_cte(GICv3ITSState *s, const char *who,
                                uint32_t icid, CTEntry *cte)
 {
@@ -522,7 +530,7 @@ static ItsCmdResult lookup_cte(GICv3ITSState *s, const char *who,
         qemu_log_mask(LOG_GUEST_ERROR, "%s: invalid CTE\n", who);
         return CMD_CONTINUE;
     }
-    if (cte->rdbase >= s->gicv3->num_cpu) {
+    if (!its_valid_rdbase(s, cte->rdbase)) {
         return CMD_CONTINUE;
     }
     return CMD_CONTINUE_OK;
@@ -554,7 +562,7 @@ static ItsCmdResult lookup_vte(GICv3ITSState *s, const char *who,
         return CMD_CONTINUE;
     }
 
-    if (vte->rdbase >= s->gicv3->num_cpu ||
+    if (!its_valid_rdbase(s, vte->rdbase) ||
         vte->vptsize > FIELD_EX64(s->typer, GITS_TYPER, IDBITS)) {
         return CMD_CONTINUE;
     }
@@ -895,7 +903,7 @@ static ItsCmdResult process_mapc(GICv3ITSState *s, const uint64_t *cmdpkt)
         qemu_log_mask(LOG_GUEST_ERROR, "ITS MAPC: invalid ICID 0x%x\n", icid);
         return CMD_CONTINUE;
     }
-    if (cte.valid && cte.rdbase >= s->gicv3->num_cpu) {
+    if (cte.valid && !its_valid_rdbase(s, cte.rdbase)) {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "ITS MAPC: invalid RDBASE %u\n", cte.rdbase);
         return CMD_CONTINUE;
@@ -974,14 +982,14 @@ static ItsCmdResult process_movall(GICv3ITSState *s, const uint64_t *cmdpkt)
 
     trace_gicv3_its_cmd_movall(rd1, rd2);
 
-    if (rd1 >= s->gicv3->num_cpu) {
+    if (!its_valid_rdbase(s, rd1)) {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "%s: RDBASE1 %" PRId64
                       " out of range (must be less than %d)\n",
                       __func__, rd1, s->gicv3->num_cpu);
         return CMD_CONTINUE;
     }
-    if (rd2 >= s->gicv3->num_cpu) {
+    if (!its_valid_rdbase(s, rd2)) {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "%s: RDBASE2 %" PRId64
                       " out of range (must be less than %d)\n",
@@ -1125,7 +1133,7 @@ static ItsCmdResult process_vmapp(GICv3ITSState *s, const uint64_t *cmdpkt)
         return CMD_CONTINUE;
     }
 
-    if (vte.valid && vte.rdbase >= s->gicv3->num_cpu) {
+    if (vte.valid && !its_valid_rdbase(s, vte.rdbase)) {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "%s: invalid rdbase 0x%x\n", __func__, vte.rdbase);
         return CMD_CONTINUE;
@@ -1222,7 +1230,7 @@ static ItsCmdResult process_vmovp(GICv3ITSState *s, const uint64_t *cmdpkt)
 
     trace_gicv3_its_cmd_vmovp(cbdata.vpeid, cbdata.rdbase);
 
-    if (cbdata.rdbase >= s->gicv3->num_cpu) {
+    if (!its_valid_rdbase(s, cbdata.rdbase)) {
         return CMD_CONTINUE;
     }
 
