@@ -276,6 +276,106 @@ static void fast_group_interrupts(void)
     qtest_quit(q);
 }
 
+static void loader_reset_after_devices(QTestState *q, const char *id)
+{
+    g_autofree char *path = g_strdup_printf("/machine/peripheral/%s", id);
+
+    qtest_qom_set_bool(q, path, "realized", false);
+    qtest_qom_set_bool(q, path, "realized", true);
+}
+
+static void fifo_transmit(void)
+{
+    QTestState *q = qtest_init("-M zena-css-full -smp 10 -nodefaults "
+        "-global arm-mhuv3.num-fifo-channels=2 "
+        "-global arm-mhuv3.fifo-depth=8 "
+        "-device loader,id=ra,addr=0x38042020,data=5,data-len=4,cpu-num=4");
+
+    loader_reset_after_devices(q, "ra");
+    qtest_qmp_assert_success(q, "{'execute':'system_reset'}");
+    qtest_irq_intercept_out_named(q, "/machine/ap-to-si", "sysbus-irq");
+    g_assert_cmphex(qtest_readl(q, AP_TX + 0x10), ==, 0x11);
+    g_assert_cmphex(qtest_readl(q, AP_TX + 0x30), ==, 0x70401);
+    g_assert_cmphex(qtest_readl(q, AP_TX + 0x2024), ==, 8);
+    qtest_writel(q, AP_TX + 0x2018, 7); /* ACK, low/high tidemark interrupts. */
+    qtest_writel(q, AP_TX + 0x2008, 7); /* One transfer, request ACK. */
+    qtest_writel(q, AP_TX + 0x2000, 0x44332211);
+    qtest_writel(q, AP_TX + 0x2004, 0x88776655);
+    g_assert_cmphex(qtest_readl(q, AP_TX + 0x2024), ==, 0);
+    g_assert_cmphex(si_read(q, SI_RX + 0x2024), ==, 8);
+    g_assert_true(qtest_get_irq(q, 0)); /* Crossed high tide at 4 bytes. */
+    g_assert_true(qtest_get_irq(q, 1)); /* EOT + ACK received. */
+    qtest_writel(q, AP_TX + 0x2000, 0xffffffff); /* Full: atomic push fails. */
+    g_assert_cmphex(qtest_readl(q, AP_TX + 0x2000), ==, 0x80000000);
+    g_assert_cmphex(si_read(q, SI_RX + 0x2000), ==, 0x44332211);
+    g_assert_cmphex(si_read(q, SI_RX + 0x2008), ==, 0x00806445);
+    g_assert_cmphex(qtest_readl(q, AP_TX + 0x2028), ==, 1);
+    g_assert_cmphex(qtest_readl(q, AP_TX + 0x2028), ==, 0);
+    g_assert_cmphex(si_read(q, SI_RX + 0x2000), ==, 0x88776655);
+    g_assert_cmphex(qtest_readl(q, AP_TX + 0x2010) & 7, ==, 7);
+    qtest_writel(q, AP_TX + 0x2014, 7);
+    g_assert_false(qtest_get_irq(q, 0));
+
+    /* Partial delineation tracks the next SOT from the preceding EOT. */
+    qtest_writel(q, AP_TX + 0x2020, 5);
+    g_assert_cmphex(qtest_readl(q, AP_TX + 0x2008), ==, 3);
+    qtest_writel(q, AP_TX + 0x2008, 1);
+    g_assert_cmphex(qtest_readl(q, AP_TX + 0x2008), ==, 3);
+    qtest_writel(q, AP_TX + 0x2000, 0xaabbccdd);
+    g_assert_cmphex(qtest_readl(q, AP_TX + 0x2008), ==, 1);
+    qtest_writel(q, AP_TX + 0x2008, 5);
+    qtest_writel(q, AP_TX + 0x2000, 0x12345678);
+    g_assert_cmphex(qtest_readl(q, AP_TX + 0x2008), ==, 3);
+
+    qtest_writel(q, AP_TX + 0x2020, 0x80000005);
+    g_assert_cmphex(qtest_readl(q, AP_TX + 0x2024), ==, 0x80000008);
+    g_assert_cmphex(si_read(q, SI_RX + 0x2024), ==, 0);
+    g_assert_cmphex(si_read(q, SI_RX + 0x2010), ==, 0x80000000);
+    qtest_writel(q, AP_TX + 0x2020, 5);
+    g_assert_cmphex(qtest_readl(q, AP_TX + 0x2024), ==, 8);
+    qtest_qmp_assert_success(q, "{'execute':'system_reset'}");
+    g_assert_cmphex(qtest_readl(q, AP_TX + 0x2008), ==, 2);
+    qtest_quit(q);
+}
+
+static void fifo_receive(void)
+{
+    QTestState *q = qtest_init("-M zena-css-full -smp 10 -nodefaults "
+        "-global arm-mhuv3.num-fifo-channels=1 "
+        "-global arm-mhuv3.fifo-depth=16 "
+        "-global arm-mhuv3.fifo-64bit=on "
+        "-device loader,id=fl,addr=0x38002008,data=7,data-len=4,cpu-num=4 "
+        "-device loader,id=d0,addr=0x38002000,data=0x44332211,data-len=4,cpu-num=4 "
+        "-device loader,id=d1,addr=0x38002000,data=0x88776655,data-len=4,cpu-num=4 "
+        "-device loader,id=d2,addr=0x38002000,data=0xabcdef01,data-len=4,cpu-num=4");
+    static const char *ids[] = { "fl", "d0", "d1", "d2" };
+
+    for (unsigned i = 0; i < ARRAY_SIZE(ids); i++) {
+        loader_reset_after_devices(q, ids[i]);
+    }
+    qtest_qmp_assert_success(q, "{'execute':'system_reset'}");
+    qtest_irq_intercept_out_named(q, "/machine/si-to-ap", "sysbus-irq");
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x2024), ==, 12);
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x2000), ==, 0x44332211);
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x2024), ==, 12); /* Peek. */
+    qtest_writel(q, AP_RX + 0x2028, 0); /* Unsupported pop count: no-op. */
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x2024), ==, 12);
+    qtest_writel(q, AP_RX + 0x2028, 3);
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x2024), ==, 8);
+    g_assert_cmphex(si_read(q, SI_TX + 0x2028), ==, 1);
+    qtest_writel(q, AP_RX + 0x2020, 13); /* RA_EN + FTAB. */
+    g_assert_cmphex(qtest_readq(q, AP_RX + 0x2000), ==, 0x88776655);
+    g_assert_cmphex(qtest_readq(q, AP_RX + 0x2008), ==,
+                    UINT64_C(0x0080000000006445));
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x2024), ==, 4);
+    qtest_writel(q, AP_RX + 0x2020, 7); /* Read ACK, most significant first. */
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x2000), ==, 0x01efcdab);
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x2008), ==, 0x5446);
+    g_assert_cmphex(si_read(q, SI_TX + 0x2028), ==, 2);
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x2024), ==, 0);
+    qtest_quit(q);
+}
+
 static void fast_wide(void)
 {
     QTestState *q = qtest_init("-M zena-css-full -smp 10 -nodefaults "
@@ -306,6 +406,8 @@ int main(int argc, char **argv)
     qtest_add_func("/arm-mhuv3/fast-transmit", fast_transmit);
     qtest_add_func("/arm-mhuv3/fast-receive", fast_receive);
     qtest_add_func("/arm-mhuv3/fast-group-interrupts", fast_group_interrupts);
+    qtest_add_func("/arm-mhuv3/fifo-transmit", fifo_transmit);
+    qtest_add_func("/arm-mhuv3/fifo-receive", fifo_receive);
     qtest_add_func("/arm-mhuv3/fast-wide", fast_wide);
     return g_test_run();
 }

@@ -1,13 +1,14 @@
 /*
  * MHUv3 transport for local Zena CSS integration experiments.
  * Register contract: Arm MHU-320AE TRM 107612_0001, PBX/MBX DBE/FCE pages.
- * FIFO, DMA, TrustZone extension and RAS are not implemented
+ * TrustZone extension and RAS are not implemented
  * or advertised. Both ends are in an always-powered functional domain.
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "qemu/module.h"
+#include "qemu/host-utils.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/misc/arm-mhuv3.h"
@@ -16,6 +17,24 @@
 #define CHANNELS 128
 #define FAST_CHANNELS 1024
 #define FAST_GROUPS (FAST_CHANNELS / 32)
+#define FIFO_CHANNELS 64
+#define FIFO_BYTES 1024
+#define FIFO_INT_MASK 0x80000007U
+
+typedef struct MHUFifo {
+    uint8_t data[FIFO_BYTES];
+    uint8_t flags[FIFO_BYTES];
+    uint8_t history[8];
+    uint32_t head;
+    uint32_t count;
+    uint32_t tx_flags;
+    uint32_t ack_count;
+    uint32_t control[2];
+    uint32_t status[2];
+    uint32_t enable[2];
+    uint32_t tide[2];
+    bool push_error;
+} MHUFifo;
 
 typedef struct MHUFrame {
     MemoryRegion mr;
@@ -45,6 +64,13 @@ struct ARMMHUv3State {
     bool fast_migrated;
     uint32_t fast_channel_width;
     bool wide_migrated;
+    uint32_t num_fifo_channels;
+    uint32_t fifo_depth;
+    bool fifo_64bit;
+    bool fifo_migrated;
+    bool fifo_64bit_expected;
+    MHUFifo fifo[FIFO_CHANNELS];
+    qemu_irq fifo_irq[2][FIFO_CHANNELS];
 };
 
 static unsigned mhu_fast_groups(ARMMHUv3State *s)
@@ -79,6 +105,11 @@ static bool mhu_pending(ARMMHUv3State *s, unsigned ch, bool rx)
                 s->ack[ch] && s->ack_enable[ch] && s->tx_combine[ch];
 }
 
+static bool mhu_fifo_pending(MHUFifo *f, bool rx)
+{
+    return f->status[rx] & f->enable[rx];
+}
+
 static void mhu_update(ARMMHUv3State *s)
 {
     bool tx = false, rx = mhu_fast_status(s) != 0;
@@ -86,6 +117,18 @@ static void mhu_update(ARMMHUv3State *s)
     for (unsigned i = 0; i < s->num_channels; i++) {
         tx |= mhu_pending(s, i, false);
         rx |= mhu_pending(s, i, true);
+    }
+    for (unsigned i = 0; i < FIFO_CHANNELS; i++) {
+        MHUFifo *f = &s->fifo[i];
+        bool pending[2] = {
+            i < s->num_fifo_channels && mhu_fifo_pending(f, 0),
+            i < s->num_fifo_channels && mhu_fifo_pending(f, 1),
+        };
+
+        tx |= pending[0] && (f->control[0] & 1);
+        rx |= pending[1] && (f->control[1] & 1);
+        qemu_set_irq(s->fifo_irq[0][i], pending[0]);
+        qemu_set_irq(s->fifo_irq[1][i], pending[1]);
     }
     for (unsigned i = 0; i < FAST_GROUPS; i++) {
         qemu_set_irq(s->fast_irq[i], (s->fast_control & 4) &&
@@ -106,12 +149,205 @@ void arm_mhuv3_doorbell(ARMMHUv3State *s, bool assert)
     mhu_update(s);
 }
 
+/* The FIFO contains byte data and SOT/EOT/ACK metadata in wire order. */
+static void mhu_fifo_tide(MHUFifo *f, unsigned before)
+{
+    for (unsigned side = 0; side < 2; side++) {
+        unsigned low = f->tide[side] & 0x3ff;
+        unsigned high = (f->tide[side] >> 16) & 0x3ff;
+
+        if (before <= high && f->count > high) {
+            f->status[side] |= 4;
+        }
+        if (before > low && f->count <= low) {
+            f->status[side] |= 2;
+        }
+    }
+}
+
+static void mhu_fifo_pop(ARMMHUv3State *s, MHUFifo *f, unsigned size)
+{
+    unsigned before = f->count;
+    unsigned mask = pow2ceil(s->fifo_depth / 4 + 1) - 1;
+
+    size = MIN(size, f->count);
+    for (unsigned i = 0; i < size; i++) {
+        if ((f->flags[f->head] & 5) == 5) {
+            unsigned count = f->ack_count & mask;
+
+            if (!count) {
+                f->status[0] |= 1;
+            }
+            f->ack_count = (f->ack_count & 0x800) | ((count + 1) & mask) |
+                           (count == mask ? 0x800 : 0);
+        }
+        f->head = (f->head + 1) % s->fifo_depth;
+    }
+    f->count -= size;
+    mhu_fifo_tide(f, before);
+}
+
+static uint64_t mhu_fifo_read(ARMMHUv3State *s, MHUFifo *f, bool rx,
+                              unsigned reg, unsigned size)
+{
+    uint64_t value = 0;
+    bool msbf = f->control[rx] & 2;
+
+    switch (reg) {
+    case 0:
+    case 4:
+        if (!rx) {
+            return ((uint64_t)f->push_error << (size * 8 - 1)) |
+                   (s->fifo_depth - f->count);
+        }
+        memset(f->history, 0, sizeof(f->history));
+        unsigned count = MIN(size, f->count);
+        for (unsigned i = 0; i < count; i++) {
+            unsigned pos = (f->head + i) % s->fifo_depth;
+            unsigned shift = (msbf ? size - 1 - i : i) * 8;
+
+            value |= (uint64_t)f->data[pos] << shift;
+            f->history[i] = 4 | (f->flags[pos] >> 1);
+            if ((f->control[1] & 12) == 12 && (f->flags[pos] & 4)) {
+                count = i + 1;
+                break;
+            }
+        }
+        if (f->control[1] & 4) {
+            mhu_fifo_pop(s, f, count);
+        }
+        break;
+    case 8:
+    case 12:
+        if (!rx) {
+            return reg == 8 ? f->tx_flags : 0;
+        }
+        value = (uint64_t)f->count << (size * 8 - 11);
+        for (unsigned i = 0; i < size; i++) {
+            value |= (uint64_t)f->history[i] << ((msbf ? size - 1 - i : i) * 4);
+        }
+        break;
+    case 0x10:
+        return f->status[rx];
+    case 0x18:
+        return f->enable[rx];
+    case 0x20:
+        return f->control[rx];
+    case 0x24:
+        return (f->control[rx] & (1U << 31)) |
+               (rx ? f->count : (s->fifo_depth - f->count) |
+                                ((uint32_t)f->push_error << 16));
+    case 0x28:
+        if (!rx) {
+            value = f->ack_count;
+            f->ack_count = 0;
+        }
+        break;
+    case 0x2c:
+        return f->tide[rx];
+    }
+    return value;
+}
+
+static void mhu_fifo_write(ARMMHUv3State *s, MHUFifo *f, bool rx,
+                           unsigned reg, uint64_t value, unsigned size)
+{
+    unsigned mode = (f->control[0] >> 2) & 3;
+    unsigned before = f->count;
+
+    switch (reg) {
+    case 0:
+    case 4:
+        if (rx) {
+            if (!(f->control[1] & 4)) {
+                mhu_fifo_pop(s, f, size);
+            }
+            break;
+        }
+        f->push_error = s->fifo_depth - f->count < size ||
+                        (size == 8 && !s->fifo_64bit);
+        if (f->push_error || ((f->control[0] | f->control[1]) & (1U << 31))) {
+            break;
+        }
+        for (unsigned i = 0; i < size; i++) {
+            unsigned pos = (f->head + f->count++) % s->fifo_depth;
+            unsigned shift = ((f->control[0] & 2) ? size - 1 - i : i) * 8;
+
+            f->data[pos] = value >> shift;
+            f->flags[pos] = (i == 0 ? f->tx_flags & 2 : 0) |
+                            (i == size - 1 ? f->tx_flags & 5 : 0);
+        }
+        if ((f->tx_flags & 5) == 5) {
+            f->status[1] |= 1;
+        }
+        if (mode == 1) {
+            f->tx_flags = (f->tx_flags & 1) | ((f->tx_flags & 4) >> 1);
+        } else if (mode == 2) {
+            f->tx_flags ^= 6;
+        }
+        mhu_fifo_tide(f, before);
+        break;
+    case 8:
+        if (!rx) {
+            if (!mode || (mode == 1 && (value & 6))) {
+                f->tx_flags = value & 7;
+            } else {
+                f->tx_flags = (f->tx_flags & 6) | (value & 1);
+            }
+        }
+        break;
+    case 0x14:
+        f->status[rx] &= ~(value & FIFO_INT_MASK);
+        break;
+    case 0x18:
+        f->enable[rx] = value & FIFO_INT_MASK;
+        break;
+    case 0x20:
+        if (!rx && ((value >> 2) & 3) != mode && (value & 12)) {
+            f->tx_flags = (f->tx_flags & 1) | 2;
+        }
+        if ((value & (1U << 31)) && !(f->control[rx] & (1U << 31))) {
+            f->head = f->count = f->ack_count = 0;
+            memset(f->history, 0, sizeof(f->history));
+            f->tx_flags = 2;
+            f->push_error = false;
+            /* Both always-powered ends complete the flush immediately. */
+            f->status[0] = f->status[1] = 1U << 31;
+        }
+        f->control[rx] = value & 0x8000000fU;
+        break;
+    case 0x28:
+        if (rx && !(f->control[1] & 4) &&
+            ((value & 7) == 3 || ((value & 7) == 7 && s->fifo_64bit))) {
+            mhu_fifo_pop(s, f, (value & 7) + 1);
+        }
+        break;
+    case 0x2c: {
+        unsigned mask = (pow2ceil(s->fifo_depth) - 1) & 0x3fc;
+
+        f->tide[rx] = value & (mask | (mask << 16));
+        break;
+    }
+    }
+}
+
 static uint64_t mhu_read(void *opaque, hwaddr addr, unsigned size)
 {
     MHUFrame *f = opaque;
     ARMMHUv3State *s = f->link;
     bool rx = f->receiver;
 
+    if (addr >= 0x2000 && addr < 0x3000) {
+        unsigned ch = (addr - 0x2000) / 64;
+        uint64_t value;
+
+        if (ch >= s->num_fifo_channels) {
+            return 0;
+        }
+        value = mhu_fifo_read(s, &s->fifo[ch], rx, addr & 63, size);
+        mhu_update(s);
+        return value;
+    }
     if (addr >= 0x3000 && addr < 0x4000) {
         unsigned word = (addr - 0x3000) / 4;
         unsigned ch = word / (s->fast_channel_width / 32);
@@ -126,6 +362,18 @@ static uint64_t mhu_read(void *opaque, hwaddr addr, unsigned size)
         }
         return payload[word] |
                (size == 8 ? (uint64_t)payload[word + 1] << 32 : 0);
+    }
+    if (addr >= 0x410 && addr < 0x418) {
+        unsigned first = (addr - 0x410) * 8;
+        uint32_t bits = 0;
+
+        for (unsigned i = 0; i < 32 && first + i < s->num_fifo_channels; i++) {
+            MHUFifo *fifo = &s->fifo[first + i];
+
+            bits |= (uint32_t)(mhu_fifo_pending(fifo, rx) &&
+                               (fifo->control[rx] & 1)) << i;
+        }
+        return bits;
     }
     if (rx && addr >= 0x480 && addr < 0x500) {
         return s->fast_pending[(addr - 0x480) / 4];
@@ -164,9 +412,14 @@ static uint64_t mhu_read(void *opaque, hwaddr addr, unsigned size)
     case 0x000:
         return rx ? 1 : 0;
     case 0x010:
-        return 1 | (s->num_fast_channels ? 0x100 : 0);
+        return 1 | (s->num_fast_channels ? 0x100 : 0) |
+               (s->num_fifo_channels ? 0x10 : 0);
     case 0x020:
         return s->num_channels - 1;
+    case 0x030:
+        return s->num_fifo_channels ? ((s->fifo_depth - 1) << 16) |
+               (s->fifo_64bit ? 0x800 : 0) | 0x400 |
+               (s->num_fifo_channels - 1) : 0;
     case 0x040:
         return s->num_fast_channels ?
                (s->fast_channel_width << 21) | (31U << 16) |
@@ -195,7 +448,13 @@ static void mhu_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
     ARMMHUv3State *s = f->link;
     bool rx = f->receiver;
 
-    if (addr >= 0x3000 && addr < 0x4000) {
+    if (addr >= 0x2000 && addr < 0x3000) {
+        unsigned ch = (addr - 0x2000) / 64;
+
+        if (ch < s->num_fifo_channels) {
+            mhu_fifo_write(s, &s->fifo[ch], rx, addr & 63, value, size);
+        }
+    } else if (addr >= 0x3000 && addr < 0x4000) {
         unsigned word = (addr - 0x3000) / 4;
         unsigned ch = word / (s->fast_channel_width / 32);
 
@@ -276,6 +535,10 @@ static bool mhu_valid(void *opaque, hwaddr addr, unsigned size,
     if (size == 4) {
         return true;
     }
+    if (addr >= 0x2000 && addr < 0x3000) {
+        return (addr & 63) == 8 ? f->receiver :
+               (addr & 63) == 0 && s->fifo_64bit;
+    }
     return addr >= 0x3000 && addr < 0x4000 && s->fast_channel_width == 64;
 }
 
@@ -300,6 +563,16 @@ static void mhu_reset(DeviceState *dev)
     memset(s->fast_tx, 0, sizeof(s->fast_tx));
     memset(s->fast_rx, 0, sizeof(s->fast_rx));
     memset(s->fast_pending, 0, sizeof(s->fast_pending));
+    memset(s->fifo, 0, sizeof(s->fifo));
+    for (unsigned i = 0; i < FIFO_CHANNELS; i++) {
+        MHUFifo *f = &s->fifo[i];
+
+        f->tx_flags = 2;
+        f->control[0] = f->control[1] = 1;
+        f->enable[0] = 1U << 31;
+        f->enable[1] = 0x80000001U;
+        f->tide[0] = f->tide[1] = ((s->fifo_depth - 1) & ~3U) << 16;
+    }
     s->fast_control = 4;
     s->fast_enable = mhu_fast_mask(s);
     for (unsigned i = 0; i < CHANNELS; i++) {
@@ -322,13 +595,19 @@ static void mhu_realize(DeviceState *dev, Error **errp)
                    "or width 64/count <= 512");
         return;
     }
+    if (s->num_fifo_channels > FIFO_CHANNELS ||
+        s->fifo_depth < 4 || s->fifo_depth > FIFO_BYTES) {
+        error_setg(errp, "MHUv3 FIFO count must be 0..64 and "
+                   "depth 4..1024 bytes");
+    }
 }
 
 static int mhu_pre_load(void *opaque)
 {
     ARMMHUv3State *s = opaque;
 
-    s->fast_migrated = s->wide_migrated = false;
+    s->fast_migrated = s->wide_migrated = s->fifo_migrated = false;
+    s->fifo_64bit_expected = s->fifo_64bit;
     return 0;
 }
 
@@ -337,7 +616,8 @@ static int mhu_post_load(void *opaque, int version_id)
     ARMMHUv3State *s = opaque;
 
     if (!!s->num_fast_channels != s->fast_migrated ||
-        (s->fast_channel_width == 64) != s->wide_migrated) {
+        (s->fast_channel_width == 64) != s->wide_migrated ||
+        !!s->num_fifo_channels != s->fifo_migrated) {
         return -EINVAL;
     }
     mhu_update(s);
@@ -397,6 +677,66 @@ static const VMStateDescription vmstate_mhu_wide = {
     },
 };
 
+static const VMStateDescription vmstate_mhu_fifo_channel = {
+    .name = TYPE_ARM_MHUV3 "/fifo-channel",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8_ARRAY(data, MHUFifo, FIFO_BYTES),
+        VMSTATE_UINT8_ARRAY(flags, MHUFifo, FIFO_BYTES),
+        VMSTATE_UINT8_ARRAY(history, MHUFifo, 8),
+        VMSTATE_UINT32(head, MHUFifo),
+        VMSTATE_UINT32(count, MHUFifo),
+        VMSTATE_UINT32(tx_flags, MHUFifo),
+        VMSTATE_UINT32(ack_count, MHUFifo),
+        VMSTATE_UINT32_ARRAY(control, MHUFifo, 2),
+        VMSTATE_UINT32_ARRAY(status, MHUFifo, 2),
+        VMSTATE_UINT32_ARRAY(enable, MHUFifo, 2),
+        VMSTATE_UINT32_ARRAY(tide, MHUFifo, 2),
+        VMSTATE_BOOL(push_error, MHUFifo),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static bool mhu_fifo_needed(void *opaque)
+{
+    return ((ARMMHUv3State *)opaque)->num_fifo_channels != 0;
+}
+
+static int mhu_fifo_post_load(void *opaque, int version_id)
+{
+    ARMMHUv3State *s = opaque;
+
+    if (s->fifo_64bit != s->fifo_64bit_expected) {
+        return -EINVAL;
+    }
+
+    for (unsigned i = 0; i < s->num_fifo_channels; i++) {
+        if (s->fifo[i].head >= s->fifo_depth ||
+            s->fifo[i].count > s->fifo_depth) {
+            return -EINVAL;
+        }
+    }
+    s->fifo_migrated = true;
+    return 0;
+}
+
+static const VMStateDescription vmstate_mhu_fifo = {
+    .name = TYPE_ARM_MHUV3 "/fifo-channels",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = mhu_fifo_needed,
+    .post_load = mhu_fifo_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_EQUAL(num_fifo_channels, ARMMHUv3State),
+        VMSTATE_UINT32_EQUAL(fifo_depth, ARMMHUv3State),
+        VMSTATE_BOOL(fifo_64bit, ARMMHUv3State),
+        VMSTATE_STRUCT_ARRAY(fifo, ARMMHUv3State, FIFO_CHANNELS, 1,
+                             vmstate_mhu_fifo_channel, MHUFifo),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription vmstate_mhu = {
     .name = TYPE_ARM_MHUV3,
     .version_id = 1,
@@ -416,6 +756,7 @@ static const VMStateDescription vmstate_mhu = {
     .subsections = (const VMStateDescription * const []) {
         &vmstate_mhu_fast,
         &vmstate_mhu_wide,
+        &vmstate_mhu_fifo,
         NULL
     },
 };
@@ -426,6 +767,10 @@ static const Property mhu_properties[] = {
                        num_fast_channels, 0),
     DEFINE_PROP_UINT32("fast-channel-width", ARMMHUv3State,
                        fast_channel_width, 32),
+    DEFINE_PROP_UINT32("num-fifo-channels", ARMMHUv3State,
+                       num_fifo_channels, 0),
+    DEFINE_PROP_UINT32("fifo-depth", ARMMHUv3State, fifo_depth, 32),
+    DEFINE_PROP_BOOL("fifo-64bit", ARMMHUv3State, fifo_64bit, false),
 };
 
 static void mhu_init(Object *obj)
@@ -433,6 +778,10 @@ static void mhu_init(Object *obj)
     ARMMHUv3State *s = ARM_MHUV3(obj);
 
     qdev_init_gpio_out_named(DEVICE(obj), s->fast_irq, "fast-irq", FAST_GROUPS);
+    qdev_init_gpio_out_named(DEVICE(obj), s->fifo_irq[0], "fifo-tx-irq",
+                             FIFO_CHANNELS);
+    qdev_init_gpio_out_named(DEVICE(obj), s->fifo_irq[1], "fifo-rx-irq",
+                             FIFO_CHANNELS);
     for (unsigned i = 0; i < 2; i++) {
         s->frame[i].link = s;
         s->frame[i].receiver = i;
