@@ -24,6 +24,7 @@
 #include "hw/intc/arm_gicv3_its_common.h"
 #include "hw/intc/arm-gic720ae-multiview.h"
 #include "hw/misc/arm-dsu120ae.h"
+#include "hw/misc/arm-cmn-s3.h"
 #include "hw/virtio/virtio-mmio.h"
 #include "migration/blocker.h"
 #include "qobject/qlist.h"
@@ -498,6 +499,7 @@ ZenaAPDomain *zena_ap_create(MachineState *ms, Object *parent,
                             unsigned serial_index, bool clusters)
 {
     ZenaAPDomain *s = g_new0(ZenaAPDomain, 1);
+    DeviceState *cmn = qdev_new(TYPE_ARM_CMN_S3);
 
     assert(ncpu == 4 || ncpu == 16);
     s->ms = ms;
@@ -510,6 +512,12 @@ ZenaAPDomain *zena_ap_create(MachineState *ms, Object *parent,
     zena_create_fdt(s);
     zena_create_cpus(s);
     zena_create_gic(s);
+    object_property_add_child(parent, "cmn", OBJECT(cmn));
+    object_property_set_link(OBJECT(cmn), "downstream", OBJECT(root),
+                             &error_fatal);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(cmn), &error_fatal);
+    memory_region_add_subregion(root, 0x100000000ULL,
+        sysbus_mmio_get_region(SYS_BUS_DEVICE(cmn), 0));
     zena_create_uart(s);
     zena_create_rtc(s);
     zena_create_virtio(s);

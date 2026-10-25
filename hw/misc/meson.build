@@ -185,3 +185,4 @@ system_ss.add(when: 'CONFIG_ARM_MHUV3', if_true: files('arm-mhuv3.c'))
 system_ss.add(when: 'CONFIG_QCOM_QDSP6SS_CLK', if_true: files('qcom-qdsp6ss-clk.c'))
 
 system_ss.add(when: 'CONFIG_ZENA_RSE_ATU', if_true: files('zena-rse-atu.c'))
+system_ss.add(when: 'CONFIG_ZENA_CSS', if_true: files('arm-cmn-s3.c'))
