@@ -35,7 +35,9 @@ static void topology(void)
     }
     g_assert_cmphex(seen, ==, 0x1f);
     qobject_unref(reply);
-    g_assert_cmphex(qtest_readq(q, CL0 + 0xf000), ==, 1ULL << 53);
+    g_assert_cmphex(qtest_readq(q, CL0 + 0xf000), ==,
+                    (1ULL << 53) | (3ULL << 48) | (30 << 15) | 1);
+    g_assert_cmphex(qtest_readl(q, CL0 + 4) & 0x1f, ==, 30);
     g_assert_cmphex(qtest_readq(q, CL0 + 0x60008), ==, 0);
     g_assert_cmphex(qtest_readq(q, CL1 + 0x40008), ==, 0);
     qtest_writeq(q, 0x120000000ULL, 0x1122334455667788ULL);
@@ -71,6 +73,12 @@ static void views(void)
     g_assert_cmphex(qtest_readl(q, CL0 + 0x104), ==, 1U << 2);
     qtest_writel(q, MASTER, 0);
     g_assert_cmphex(qtest_readl(q, CL0 + 0x104), ==, 1U << 2);
+    /* The final SPI bank extends IROUTER beyond offset 0x7000. */
+    qtest_writeq(q, MASTER + 0x6000 + 990 * 8, 0x10000);
+    g_assert_cmphex(qtest_readq(q, MASTER + 0x6000 + 990 * 8), ==, 0x10000);
+    g_assert_cmphex(qtest_readq(q, CL0 + 0x6000 + 990 * 8), ==, 0x10000);
+    qtest_writeq(q, CL0 + 0x6000 + 990 * 8, 0);
+    g_assert_cmphex(qtest_readq(q, MASTER + 0x6000 + 990 * 8), ==, 0);
     qtest_quit(q);
 }
 
@@ -93,6 +101,37 @@ static void timer(void)
     qtest_writel(q, TIMER + 0x28, 500);
     g_assert_cmphex(qtest_readl(q, TIMER + 0x2c), ==, 3);
     g_assert_cmphex(qtest_readq(q, TIMER), ==, qtest_readq(q, 0x170720000ULL));
+    qtest_quit(q);
+}
+
+static void management_view(void)
+{
+    QTestState *q = qtest_init("-M zena-css-si -nodefaults");
+    uint32_t power = qtest_readl(q, MASTER + 0x40024);
+
+    g_assert_cmphex(power & 0xf, ==, 0);
+    g_assert_cmphex(qtest_readl(q, MASTER + 0x4002c), ==, 1);
+    g_assert_cmphex(qtest_readl(q, CL0 + 0x4002c), ==, 0);
+    g_assert_cmphex(qtest_readl(q, CL0 + 0x40024), ==, 0);
+    qtest_writel(q, CL0 + 0x40024, power ^ 1);
+    g_assert_cmphex(qtest_readl(q, MASTER + 0x40024), ==, power);
+    qtest_writel(q, MASTER, 0);
+    qtest_writel(q, CL0 + 0x4002c, 2);
+    g_assert_cmphex(qtest_readl(q, MASTER + 0x4002c), ==, 1);
+    /* IVIEWR0/1 cover SGIs/PPIs and are unimplemented. */
+    qtest_writel(q, MASTER + 0xf600, UINT32_MAX);
+    qtest_writel(q, MASTER + 0xf604, UINT32_MAX);
+    g_assert_cmphex(qtest_readl(q, MASTER + 0xf600), ==, 0);
+    g_assert_cmphex(qtest_readl(q, MASTER + 0xf604), ==, 0);
+    /* Reassign SPI40 from CL0 to CL1 through management view. */
+    uint32_t views = qtest_readl(q, MASTER + 0xf608);
+
+    views = (views & ~(3U << 16)) | (2U << 16);
+    qtest_writel(q, MASTER + 0xf608, views);
+    qtest_writeb(q, MASTER + 0x400 + 40, 0x40);
+    g_assert_cmphex(qtest_readb(q, CL0 + 0x400 + 40), ==, 0);
+    qtest_writeb(q, CL0 + 0x400 + 40, 0x80);
+    g_assert_cmphex(qtest_readb(q, MASTER + 0x400 + 40), ==, 0x40);
     qtest_quit(q);
 }
 
@@ -182,6 +221,7 @@ int main(int argc, char **argv)
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("zena-css-si/topology", topology);
     qtest_add_func("zena-css-si/views", views);
+    qtest_add_func("zena-css-si/management-view", management_view);
     qtest_add_func("zena-css-si/timer", timer);
     qtest_add_func("zena-css-si/reset", reset);
     qtest_add_func("zena-css-si/cl1-only", cl1_only);

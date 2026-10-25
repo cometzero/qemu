@@ -42,7 +42,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(ZenaSIState, ZENA_SI)
 #define TYPE_ZENA_SI_DOMAIN "zena-css-si-domain"
 OBJECT_DECLARE_SIMPLE_TYPE(ZenaSIDomain, ZENA_SI_DOMAIN)
 #define SI_CPUS 5
-#define SI_IRQS 512
+#define SI_IRQS 992
 #define SI_HZ 100000000
 #define SI_RAM_SIZE (32 * MiB)
 #define SI_CL0_RAM 0x120000000ULL
@@ -71,6 +71,7 @@ struct ZenaSIState {
 
 struct ZenaSIDomain {
     Object parent_obj;
+    ResettableState reset_state;
     MemoryRegion *root;
     AddressSpace root_as;
     ARMCPU *cpu[SI_CPUS];
@@ -86,7 +87,7 @@ struct ZenaSIDomain {
     QEMUTimer *timer;
     uint64_t cval, entry[2];
     uint32_t timer_control, cntacr, cntnsar;
-    uint32_t view_ctl[3], irq_enable[16];
+    uint32_t view_ctl[3], irq_enable[SI_IRQS / 32];
     uint8_t irq_view[SI_IRQS], cpu_view[SI_CPUS];
     uint32_t ppu_state[5], safectlr;
     uint32_t rvbar_lo[SI_CPUS], rvbar_hi[SI_CPUS];
@@ -389,7 +390,7 @@ static MemTxResult si_gic_read(void *opaque, hwaddr addr, uint64_t *value,
 
     *value = 0;
     if (size == 8 && addr < SI_GIC_RD &&
-        !(addr >= 0x6000 && addr < 0x7000) && addr != 0xf000) {
+        !(addr >= 0x6000 && addr < 0x8000) && addr != 0xf000) {
         return MEMTX_ERROR;
     }
     if (addr >= SI_GIC_RD && addr < SI_GIC_RD + SI_CPUS * 0x20000) {
@@ -398,8 +399,13 @@ static MemTxResult si_gic_read(void *opaque, hwaddr addr, uint64_t *value,
         if (cpu < s->first_slot || (view && s->cpu_view[cpu] != view)) {
             return MEMTX_OK; /* Inaccessible redistributors are RAZ/WI. */
         }
+        if (view && (offset == 0x24 || offset == 0x2c)) {
+            return MEMTX_OK; /* PWRR and VIEWR belong to management view 0. */
+        }
         if (offset == 0x2c) {
-            *value = s->cpu_view[cpu];
+            if (attrs.secure || attrs.unspecified) {
+                *value = s->cpu_view[cpu];
+            }
             return MEMTX_OK;
         }
         ret = si_backend_read(s, addr - s->first_slot * 0x20000,
@@ -425,15 +431,16 @@ static MemTxResult si_gic_read(void *opaque, hwaddr addr, uint64_t *value,
         return MEMTX_OK;
     }
     if (addr == 0xf000 || addr == 0xf004) {
-        *value = addr == 0xf004 ? (1U << 21) :
-                 size == 8 ? (1ULL << 53) : 0;
-        return MEMTX_OK;
+        ret = si_backend_read(s, addr, value, size, attrs);
+        *value |= addr == 0xf004 ? (1U << 21) :
+                  size == 8 ? (1ULL << 53) : 0;
+        return ret;
     }
-    if (addr >= 0xf600 && addr < 0xf680) {
+    if (addr >= 0xf600 && addr < 0xf600 + SI_IRQS / 4) {
         if (size != 4 || (addr & 3)) {
             return MEMTX_ERROR;
         }
-        if (!view) {
+        if (!view && addr >= 0xf608) {
             for (unsigned i = 0; i < 16; i++) {
                 *value |= (uint32_t)s->irq_view[(addr - 0xf600) * 4 + i] <<
                           (i * 2);
@@ -441,7 +448,7 @@ static MemTxResult si_gic_read(void *opaque, hwaddr addr, uint64_t *value,
         }
         return MEMTX_OK;
     }
-    if (addr >= 0x6000 && addr < 0x7000) {
+    if (addr >= 0x6000 && addr < 0x8000) {
         unsigned irq = (addr - 0x6000) / 8;
         if (irq >= SI_IRQS || (view && s->irq_view[irq] != view)) {
             return MEMTX_OK;
@@ -471,7 +478,7 @@ static MemTxResult si_gic_write(void *opaque, hwaddr addr, uint64_t value,
     unsigned view = r->index, first, bits;
 
     if (size == 8 && addr < SI_GIC_RD &&
-        !(addr >= 0x6000 && addr < 0x7000) && addr != 0xf000) {
+        !(addr >= 0x6000 && addr < 0x8000) && addr != 0xf000) {
         return MEMTX_ERROR;
     }
     if (addr >= SI_GIC_RD && addr < SI_GIC_RD + SI_CPUS * 0x20000) {
@@ -480,8 +487,12 @@ static MemTxResult si_gic_write(void *opaque, hwaddr addr, uint64_t value,
         if (cpu < s->first_slot || (view && s->cpu_view[cpu] != view)) {
             return MEMTX_OK;
         }
+        if (view && (offset == 0x24 || offset == 0x2c)) {
+            return MEMTX_OK;
+        }
         if (offset == 0x2c) {
-            if (!view && value > 0 && value < 3 && !(s->view_ctl[0] & 3)) {
+            if (!view && (attrs.secure || attrs.unspecified) &&
+                value > 0 && value < 3 && !(s->view_ctl[0] & 3)) {
                 s->cpu_view[cpu] = value;
                 si_gic_update(s);
             }
@@ -498,15 +509,18 @@ static MemTxResult si_gic_write(void *opaque, hwaddr addr, uint64_t value,
         si_gic_update(s);
         return MEMTX_OK;
     }
-    if (addr >= 0xf600 && addr < 0xf680) {
+    if (addr >= 0xf600 && addr < 0xf600 + SI_IRQS / 4) {
         if (size != 4 || (addr & 3)) {
             return MEMTX_ERROR;
         }
-        if (!view && !(s->view_ctl[0] & 3)) {
+        if (!view && addr >= 0xf608) {
             for (unsigned i = 0; i < 16; i++) {
                 unsigned owner = (value >> (i * 2)) & 3;
-                if (owner < 3) {
-                    s->irq_view[(addr - 0xf600) * 4 + i] = owner;
+                unsigned irq = (addr - 0xf600) * 4 + i;
+
+                if (owner < 3 &&
+                    !(s->irq_enable[irq / 32] & (1U << (irq % 32)))) {
+                    s->irq_view[irq] = owner;
                 }
             }
             si_gic_update(s);
@@ -541,7 +555,7 @@ static MemTxResult si_gic_write(void *opaque, hwaddr addr, uint64_t value,
         return si_backend_write(s, aligned, (old & ~mask) | (value & mask),
                                 4, attrs);
     }
-    if (addr >= 0x6000 && addr < 0x7000) {
+    if (addr >= 0x6000 && addr < 0x8000) {
         unsigned irq = (addr - 0x6000) / 8;
         uint64_t old, route;
         if (irq >= SI_IRQS || (view && s->irq_view[irq] != view)) {
@@ -685,9 +699,9 @@ static const MemoryRegionOps si_control_ops = {
     .valid.max_access_size = 4,
 };
 
-static void si_reset(void *opaque)
+static void si_reset_hold(Object *obj, ResetType type)
 {
-    ZenaSIDomain *s = opaque;
+    ZenaSIDomain *s = ZENA_SI_DOMAIN(obj);
 
     s->timer_control = 0;
     s->cval = 0;
@@ -726,6 +740,23 @@ static void si_reset(void *opaque)
         cs->halted = !s->released[i];
     }
     si_gic_update(s);
+}
+
+static void si_reset_exit(Object *obj, ResetType type)
+{
+    ZenaSIDomain *s = ZENA_SI_DOMAIN(obj);
+
+    /* Supply the loader's power-on step after the backend GIC reset. */
+    for (unsigned i = 0; i < SI_CPUS - s->first_slot; i++) {
+        si_backend_write(s, SI_GIC_RD + i * 0x20000 + 0x24,
+                         0, 4, MEMTXATTRS_UNSPECIFIED);
+    }
+    si_gic_update(s);
+}
+
+static ResettableState *si_reset_state(Object *obj)
+{
+    return &ZENA_SI_DOMAIN(obj)->reset_state;
 }
 
 static void si_region(ZenaSIDomain *s, SIRegion *r, unsigned index,
@@ -1006,7 +1037,7 @@ static ZenaSIDomain *si_create(Object *parent, MemoryRegion *root,
                       0x1000);
         }
     }
-    qemu_register_reset(si_reset, s);
+    qemu_register_resettable(OBJECT(s));
     s->initialized = true;
     return s;
 }
@@ -1025,7 +1056,7 @@ static void si_domain_finalize(Object *obj)
     ZenaSIDomain *s = ZENA_SI_DOMAIN(obj);
 
     if (s->initialized) {
-        qemu_unregister_reset(si_reset, s);
+        qemu_unregister_resettable(obj);
         timer_del(s->timer);
         timer_free(s->timer);
         address_space_destroy(&s->backend_as);
@@ -1201,11 +1232,25 @@ static const TypeInfo si_cl1_type = {
     .instance_init = si_cl1_instance_init,
     .class_init = si_cl1_class_init,
 };
+static void si_domain_class_init(ObjectClass *oc, const void *data)
+{
+    ResettableClass *rc = RESETTABLE_CLASS(oc);
+
+    rc->get_state = si_reset_state;
+    rc->phases.hold = si_reset_hold;
+    rc->phases.exit = si_reset_exit;
+}
+
 static const TypeInfo si_domain_type = {
     .name = TYPE_ZENA_SI_DOMAIN,
     .parent = TYPE_OBJECT,
     .instance_size = sizeof(ZenaSIDomain),
     .instance_finalize = si_domain_finalize,
+    .class_init = si_domain_class_init,
+    .interfaces = (const InterfaceInfo[]) {
+        { TYPE_RESETTABLE_INTERFACE },
+        { }
+    },
 };
 
 static void si_register_types(void)

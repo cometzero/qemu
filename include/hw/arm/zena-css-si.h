@@ -20,7 +20,7 @@ ZenaSIDomain *zena_si_create(Object *parent, MemoryRegion *root,
                             unsigned serial_base, const char *scp,
                             const char *zephyr, bool direct);
 
-/* Get a shared peripheral input by architectural interrupt ID (32..511). */
+/* Get a shared peripheral input by architectural interrupt ID (32..991). */
 qemu_irq zena_si_get_irq(ZenaSIDomain *s, unsigned intid);
 
 #endif
