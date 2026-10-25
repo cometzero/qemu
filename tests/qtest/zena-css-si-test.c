@@ -318,6 +318,43 @@ static void fmu_tree(void)
     qtest_quit(q);
 }
 
+static void dma64(void)
+{
+    QTestState *q = qtest_init("-M zena-css-si -nodefaults");
+    uint64_t dma = 0x08000000, ch = dma + 0x1000;
+    uint64_t src = 0x120001000ULL, dst = 0x140002000ULL;
+    uint8_t data[128], copy[128];
+
+    for (unsigned i = 0; i < sizeof(data); i++) {
+        data[i] = i ^ 0xa5;
+    }
+    qtest_memwrite(q, src, data, sizeof(data));
+    qtest_memset(q, dst, 0, sizeof(data));
+    /* One SI channel with address registers above 32 bits. */
+    g_assert_cmphex(qtest_readl(q, dma + 0xfb0) & 0x30, ==, 0);
+    g_assert_cmphex(qtest_readl(q, dma + 0x1100 + 0xfc), ==, 0);
+    qtest_writel(q, dma + 0x10c, 1);
+    qtest_writel(q, ch + 8, 3);
+    qtest_writel(q, ch + 12, 0x00200203);
+    qtest_writel(q, ch + 16, src);
+    qtest_writel(q, ch + 20, src >> 32);
+    qtest_writel(q, ch + 24, dst);
+    qtest_writel(q, ch + 28, dst >> 32);
+    qtest_writel(q, ch + 32, 0x00100010);
+    qtest_writel(q, ch + 40, 0);
+    qtest_writel(q, ch + 44, 0);
+    qtest_writel(q, ch + 48, 0x00010001);
+    qtest_writel(q, ch, 1);
+    qtest_clock_step(q, 10);
+    qtest_memread(q, dst, copy, sizeof(copy));
+    g_assert_cmpmem(data, sizeof(data), copy, sizeof(copy));
+    g_assert_cmphex(qtest_readl(q, ch + 4), ==, 0x10001);
+    g_assert_cmphex(qtest_readl(q, CL0 + 0x210) & (1U << 10), ==, 1U << 10);
+    qtest_writel(q, ch + 4, 0x10000);
+    g_assert_cmphex(qtest_readl(q, CL0 + 0x210) & (1U << 10), ==, 0);
+    qtest_quit(q);
+}
+
 static void reset(void)
 {
     QTestState *q = qtest_init("-M zena-css-si -nodefaults");
@@ -409,6 +446,7 @@ int main(int argc, char **argv)
     qtest_add_func("zena-css-si/fmu-controls", fmu_controls);
     qtest_add_func("zena-css-si/fmu-partial-clear", fmu_partial_clear);
     qtest_add_func("zena-css-si/fmu-tree", fmu_tree);
+    qtest_add_func("zena-css-si/dma64", dma64);
     qtest_add_func("zena-css-si/timer", timer);
     qtest_add_func("zena-css-si/reset", reset);
     qtest_add_func("zena-css-si/cl1-only", cl1_only);

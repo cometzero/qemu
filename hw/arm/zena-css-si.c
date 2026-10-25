@@ -21,6 +21,8 @@
 #include "hw/core/loader.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-clock.h"
+#include "hw/core/or-irq.h"
+#include "hw/dma/arm-dma350.h"
 #include "hw/cpu/cluster.h"
 #include "hw/char/pl011.h"
 #include "hw/intc/arm_gicv3.h"
@@ -807,6 +809,28 @@ static void si_create_fmu(ZenaSIDomain *s)
     }
 }
 
+static void si_create_dma(ZenaSIDomain *s)
+{
+    DeviceState *dma = qdev_new(TYPE_ARM_DMA350);
+    DeviceState *irqs = qdev_new(TYPE_OR_IRQ);
+
+    object_property_add_child(OBJECT(s), "dma350", OBJECT(dma));
+    object_property_add_child(OBJECT(s), "dma350-irqs", OBJECT(irqs));
+    qdev_prop_set_uint16(irqs, "num-lines", 3);
+    qdev_realize_and_unref(irqs, NULL, &error_fatal);
+    qdev_prop_set_uint32(dma, "num-channels", 1);
+    qdev_prop_set_uint32(dma, "address-width", 64);
+    object_property_set_link(OBJECT(dma), "memory", OBJECT(s->root),
+                             &error_fatal);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dma), &error_fatal);
+    memory_region_add_subregion(s->root, 0x08000000,
+        sysbus_mmio_get_region(SYS_BUS_DEVICE(dma), 0));
+    for (unsigned i = 0; i < 3; i++) {
+        sysbus_connect_irq(SYS_BUS_DEVICE(dma), i, qdev_get_gpio_in(irqs, i));
+    }
+    qdev_connect_gpio_out(irqs, 0, qdev_get_gpio_in(DEVICE(s->gic), 138 - 32));
+}
+
 static void si_load(ZenaSIDomain *s, unsigned cluster)
 {
     g_autofree char *buf = NULL;
@@ -1078,6 +1102,7 @@ static ZenaSIDomain *si_create(Object *parent, MemoryRegion *root,
     if (!cl1_only) {
         si_create_fmu(s);
     }
+    si_create_dma(s);
     qemu_register_resettable(OBJECT(s));
     s->initialized = true;
     return s;
