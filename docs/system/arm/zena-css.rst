@@ -13,8 +13,11 @@ Supported configuration
 * Four cores per DSU-120AE cluster: one cluster or four clusters.
 * MPIDR affinity ``(cluster << 16) | (core << 8)``; one thread per core.
 * Exactly 2 GiB of RAM at ``0x80000000``.
-* GIC-720AE with GICv4.1, 480 SPIs and one ITS.
+* GIC-720AE with GICv4.1, 960 SPIs and one ITS.
 * A 125 MHz architectural counter and timer.
+* A functional SMMUv3 instance at ``0x1c0000000``, combined SPI 65.
+* The FVP 6x4 CMN discovery topology at ``0x100000000`` and per-RN SAM.
+* One generic PCIe ECAM host with SMMUv3 translation and ITS MSI support.
 * AP PL011 UART at ``0x1a400000``, SPI 52 (INTID 84).
 * RoS PL031 RTC at ``0x300d0000``, SPI 268 (INTID 300).
 * Three modern virtio-mmio transports at the FVP RoS addresses below.
@@ -99,9 +102,35 @@ the machine has no reset ROM when no kernel is supplied.
 Limitations
 -----------
 
-There is no RSE, Safety Island, SCMI server, FF-A service, OP-TEE, PFDI, PCIe,
-SMMU, high DRAM bank, hardware CPU hotplug or migration support. Linux CPU
+There is no RSE, Safety Island, SCMI server, FF-A service, OP-TEE, PFDI,
+high DRAM bank, hardware CPU hotplug or migration support. Linux CPU
 online/offline through PSCI is distinct from adding CPU devices.
+
+The SMMU reuses QEMU's SMMUv3 translation and command/event queue engine,
+with both translation stages enabled. Its 128 KiB register bank and combined
+edge interrupt use the reference platform address and SPI. It retains
+QEMU's architectural capability identifiers; it does not claim MMU-720AE
+implementation registers, TBU topology, RAS or safety behavior. PCI devices
+on ``pcie.0`` use their 16-bit Requester ID as the Stream ID. The generated
+``iommu-map`` and ``msi-map`` describe this contract. FVP RoS virtio-mmio
+devices continue to use the AP DMA address space.
+
+The PCI host uses the developer guide's example ECAM0 address
+``0x10000000000`` (256 MiB), low MMIO at ``0x60000000`` (512 MiB), and high
+MMIO at ``0x10100000000`` (512 MiB). It supports MSI/MSI-X endpoints;
+legacy INTx, port I/O and the other PCI controllers are not wired. This is
+a generic QEMU host, not an emulation of the FVP PCI controller registers.
+Attach a device with, for example, ``-device virtio-rng-pci,bus=pcie.0``.
+
+SMMU table walks, command/event queues and translated PCI transactions use
+the CMN RN-I 344 requester. The board's direct-boot policy enables its
+default route to HN-D 4; programming its SAM can deny subsequent DMA.
+The choice of RN-I 344 is a local functional integration contract: the FVP
+PCI-to-RN wiring has not been established. CPU and RoS accesses still use
+the AP root address space directly.
+
+The CMN discovery and SAM behavior are described in :doc:`zena-cmn-s3`.
+See :doc:`zena-css-fvp-gaps` for the comparison and remaining IP integration.
 
 The existing CPU model reports a 1 MiB L2 cache and the functional DSU does
 not implement a physical L3 cache. The DT does not invent an L3 cache.

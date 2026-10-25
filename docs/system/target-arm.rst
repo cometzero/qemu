@@ -110,6 +110,7 @@ Board-specific documentation
    arm/zena-css-rse
    arm/zena-css-si
    arm/zena-css-full
+   arm/zena-css-fvp-gaps
 
 Emulated CPU architecture support
 =================================

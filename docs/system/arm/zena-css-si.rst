@@ -41,11 +41,13 @@ it does not emulate authenticated boot or the original safety boot CRC chain.
 Runtime devices
 ---------------
 
-* One GIC-720AE backend, GICv3 single-security configuration, 512 INTIDs,
+* One GIC-720AE backend, GICv3 single-security configuration, 992 INTIDs,
   with view 0/1/2 at ``0x30000000``/``0x30100000``/``0x30200000``.
   Redistributors have a 128 KiB stride, with no LPI or ITS support.
   CL0 accesses views 0/1; CL1 accesses view 2. View ownership filters SPI,
   redistributor and SGI access. IROUTER supports explicit affinity only.
+  ``PWRR`` and ``VIEWR`` are restricted to management view 0; the runtime
+  loader powers the redistributors on before entering the loaded firmware.
 * MPIDRs are ``0`` for CL0 and ``0x10000 + n * 0x100`` for CL1.
 * PL011 UARTs at ``0x2a400000`` (INTID 40) and ``0x2a410000`` (INTID 39),
   clocked at 24 MHz. The CL0 UART also has an SPP alias at ``0x170400000``.
@@ -54,10 +56,15 @@ Runtime devices
   frame 0 is at ``0x2a720000``, with SPP alias ``0x170720000`` and INTID 34.
 * A restricted SI system-control block at ``0x2a6b0000`` provides identity,
   CL0 RVBAR, debug access control and its reset-cleared lock.
+* GIC FMU at ``0x32020000``, with software fault injection propagated through
+  System FMU4 (``0x2a550000``, nodes 204/203), System FMU0 (``0x2a510000``,
+  nodes 6/7), and SI INTIDs 128/129. See ``zena-gic-fmu.rst`` for the
+  supported record subset and remaining reference-platform differences.
 
 System reset restores firmware contents and restarts the selected boot mode.
 The five-CPU ``zena-css-si`` profile does not implement runtime core power-off,
-retention, CL1-only restart, ATU, TCM, safety devices, AP/RSE protocols or
+retention, CL1-only restart, ATU, TCM, the complete safety-device tree,
+AP/RSE protocols or
 migration. Its standalone firmware ports exclude these dependencies.
 
 CL1-only runtime (``zena-css-si-cl1``)

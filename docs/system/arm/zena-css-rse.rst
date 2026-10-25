@@ -1,5 +1,5 @@
 Zena CSS RSE domain (``zena-css-rse``)
-============================================
+======================================
 
 This machine supports local experiments with a TF-M Secure runtime and a
 Non-secure application on the Zena CSS RSE domain. It models one Cortex-M55
@@ -24,8 +24,11 @@ Supported devices
   this frequency and the priority width are choices of the runtime profile.
 * A restricted RSE SACFG/NSACFG implementation controlling the timer PPC,
   the counter-control privilege gate, and IDAU NSC permission.
+* Four-channel DMA-350 with linked, 1D/2D and peripheral transfers,
+  combined Secure/Non-secure and security-violation IRQs 24, 25 and 26.
+  See ``zena-dma350.rst`` for register behavior and remaining restrictions.
 * SYSINFO reporting the implemented memory and CPU configuration, with
-  cryptographic acceleration and DMA absent.
+  DMA-350 present and cryptographic acceleration absent.
 
 Memory map
 ----------
@@ -38,6 +41,7 @@ ROM                    0x11000000    --            128 KiB
 DTCM                   0x30000000    0x20000000    32 KiB, NS blocked
 VM0                    0x31000000    0x21000000    256 KiB
 VM1                    0x31040000    0x21040000    256 KiB
+DMA-350                0x50002000    0x40002000    8 KiB
 MPC0 registers         0x50083000    --            4 KiB
 MPC1 registers         0x50084000    --            4 KiB
 SACFG / NSACFG         0x50080000    0x40080000    4 KiB each
@@ -100,7 +104,7 @@ A system reset or CPU SYSRESETREQ resets the modeled devices and restarts the
 Secure vector. It does not model the hardware's separate warm/cold reset
 fanouts, AON retention, power states or clock switching. Migration is blocked.
 
-SYSCTRL, CPU security/power controls, ATU, MHUv3, DMA-350, LCM/OTP, KMU, SAM,
+SYSCTRL, CPU security/power controls, ATU, MHUv3, LCM/OTP, KMU, SAM,
 cryptographic accelerators, provisioning and BL1/BL2 are not implemented.
 Runtime software must use a dedicated platform with matching memory,
 interrupt and console settings, software crypto and explicit development

@@ -1,5 +1,5 @@
 Zena CSS integrated development machine (``zena-css-full``)
-============================================================
+===========================================================
 
 This local TCG machine combines AP Cortex-A720AE CPUs, five Safety Island
 Cortex-R82AE CPUs and one RSE Cortex-M55 in one AArch64 QEMU process.
@@ -43,8 +43,10 @@ Development communication
 
 Two MHUv3 doorbell links connect AP and SI CL0. Sender and receiver frames
 share channel state, with receiver masking, write-one clear and sender
-acknowledgement interrupts. Only the doorbell extension is advertised;
-FIFO, fast channels, DMA, TZE and RAS are not implemented.
+acknowledgement interrupts. Doorbells are advertised by default; optional
+32-bit fast channels can be enabled with
+``-global arm-mhuv3.num-fast-channels=32``. See :doc:`zena-mhu320` for the
+implemented contract. FIFO, MHU DMA, TZE and RAS are not implemented.
 
 ======================= ========== ========== ================
 Link                    AP frame   SI frame   Interrupts
