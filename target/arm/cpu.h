@@ -795,6 +795,8 @@ typedef struct CPUArchState {
         uint64_t prbar[2][32];
         uint64_t prlar[2][32];
         uint32_t prselr[2];
+        uint64_t tcmregion[2];
+        uint64_t actlr_el2;
     } pmsav8r64;
 
     /* Fields up to this point are cleared by a CPU reset */
@@ -1179,6 +1181,9 @@ struct ArchCPU {
     uint64_t mp_affinity;
     uint64_t reset_cbar;
     uint32_t reset_auxcr;
+    /* Optional local R82AE TCM profile, supplied by the owning board. */
+    uint64_t r82_tcm_base[2];
+    uint32_t r82_tcm_size;
     bool reset_hivecs;
     uint8_t reset_l0gptsz;
 

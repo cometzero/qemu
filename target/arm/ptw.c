@@ -3949,6 +3949,7 @@ static bool get_phys_addr_pmsav8r64(CPUARMState *env, S1Translate *ptw,
                                   ARMMMUFaultInfo *fi)
 {
     ARMMMUIdx idx = ptw->in_mmu_idx;
+    ARMCPU *cpu = env_archcpu(env);
     bool s2 = regime_is_stage2(idx);
     bool user = s2 ? ptw->in_s1_is_el0 : regime_is_user(idx);
     unsigned el = s2 ? 2 : regime_el(idx);
@@ -3991,6 +3992,22 @@ static bool get_phys_addr_pmsav8r64(CPUARMState *env, S1Translate *ptw,
             ((ipa_secure && second.f.attrs.secure) ||
              !(env->cp15.vtcr_el2 & (1ULL << 30)));
         result->f.attrs.space = arm_secure_to_space(result->f.attrs.secure);
+    }
+    for (unsigned i = 0; i < 2 && cpu->r82_tcm_size; i++) {
+        if (result->f.phys_addr - cpu->r82_tcm_base[i] < cpu->r82_tcm_size) {
+            unsigned enable = !s2 && el == 2 ? 2 : 1;
+
+            if (!(env->pmsav8r64.tcmregion[i] & enable) ||
+                (i && access_type == MMU_INST_FETCH)) {
+                fi->type = ARMFault_Permission;
+                return false;
+            }
+            result->cacheattrs.attrs = 0x44;
+            result->cacheattrs.shareability = 0;
+            if (i) {
+                result->f.prot &= ~PAGE_EXEC;
+            }
+        }
     }
     return true;
 }

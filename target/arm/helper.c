@@ -18,6 +18,7 @@
 #include "qemu/main-loop.h"
 #include "qemu/timer.h"
 #include "qemu/bitops.h"
+#include "qemu/units.h"
 #include "qemu/qemu-print.h"
 #include "exec/cputlb.h"
 #include "exec/translation-block.h"
@@ -2897,8 +2898,64 @@ static void pmsav8r64_vtcr_write(CPUARMState *env, const ARMCPRegInfo *ri,
     tlb_flush(env_cpu(env));
 }
 
+static CPAccessResult r82_tcm_access(CPUARMState *env, const ARMCPRegInfo *ri,
+                                    bool isread)
+{
+    if (arm_current_el(env) == 1 &&
+        ((arm_hcr_el2_eff(env) & HCR_TIDCP) ||
+         (!isread && !(env->pmsav8r64.actlr_el2 & 1)))) {
+        return CP_ACCESS_TRAP_EL2;
+    }
+    return CP_ACCESS_OK;
+}
+
+static void r82_tcm_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                          uint64_t value)
+{
+    unsigned index = ri->opc2 - 1;
+    uint64_t mask = arm_current_el(env) == 2 ? 3 : 1;
+
+    /* Base/size are pins; EL2 enable is writable only from EL2. */
+    env->pmsav8r64.tcmregion[index] =
+        (env->pmsav8r64.tcmregion[index] & ~mask) | (value & mask);
+    tlb_flush(env_cpu(env));
+}
+
+static void r82_actlr_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                            uint64_t value)
+{
+    env->pmsav8r64.actlr_el2 = value & 1; /* REGIONS only. */
+}
+
 static void define_pmsav8r64_regs(ARMCPU *cpu)
 {
+    if (cpu->r82_tcm_size) {
+        ARMCPRegInfo actlr = {
+            .name = "ACTLR_EL2", .state = ARM_CP_STATE_AA64,
+            .opc0 = 3, .opc1 = 4, .crn = 1, .crm = 0, .opc2 = 1,
+            .type = ARM_CP_OVERRIDE, .access = PL2_RW,
+            .fieldoffset = offsetof(CPUARMState, pmsav8r64.actlr_el2),
+            .writefn = r82_actlr_write, .raw_writefn = raw_write,
+        };
+
+        /* Local fixed 128 KiB integration, not a generic TCM device. */
+        assert(cpu->r82_tcm_size == 128 * KiB);
+        define_one_arm_cp_reg(cpu, &actlr);
+        for (unsigned i = 0; i < 2; i++) {
+            ARMCPRegInfo tcm = {
+                .name = i ? "IMP_DTCMREGIONR_EL1" : "IMP_ITCMREGIONR_EL1",
+                .state = ARM_CP_STATE_AA64,
+                .opc0 = 3, .opc1 = 0, .crn = 15, .crm = 0, .opc2 = i + 1,
+                .access = PL1_RW, .accessfn = r82_tcm_access,
+                .fieldoffset = offsetof(CPUARMState, pmsav8r64.tcmregion) +
+                               i * sizeof(uint64_t),
+                .resetvalue = cpu->r82_tcm_base[i] | (8 << 2),
+                .writefn = r82_tcm_write, .raw_writefn = raw_write,
+            };
+
+            define_one_arm_cp_reg(cpu, &tcm);
+        }
+    }
     for (unsigned bank = 0; bank < 2; bank++) {
         unsigned op1 = bank ? 4 : 0;
         unsigned access = bank ? PL2_RW : PL1_RW;
