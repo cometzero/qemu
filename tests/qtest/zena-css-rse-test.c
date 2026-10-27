@@ -106,10 +106,31 @@ static void test_peripherals(void)
         g_assert_cmpuint(qtest_readl(qts, timer + 0x10), ==, 100000000 + i);
         g_assert_cmpuint(qtest_readl(qts, timer + 0x2c), ==, 0);
     }
-    g_assert_cmphex(qtest_readl(qts, 0x58020004), ==, 0x30122);
-    g_assert_cmphex(qtest_readl(qts, 0x48020004), ==, 0x30122);
+    g_assert_cmphex(qtest_readl(qts, 0x58020004), ==, 0x30322);
+    g_assert_cmphex(qtest_readl(qts, 0x48020004), ==, 0x30322);
     qtest_writel(qts, 0x58020004, 0xffffffff);
-    g_assert_cmphex(qtest_readl(qts, 0x48020004), ==, 0x30122);
+    g_assert_cmphex(qtest_readl(qts, 0x48020004), ==, 0x30322);
+    qtest_quit(qts);
+}
+
+static void test_flash(void)
+{
+    QTestState *qts = start_rse();
+    uint64_t addr = 0xb3000042;
+
+    g_assert_cmphex(qtest_readb(qts, addr), ==, 0xff);
+    qtest_writeb(qts, addr, 0x40);
+    qtest_writeb(qts, addr, 0x5a);
+    qtest_writeb(qts, addr, 0x70);
+    g_assert_cmphex(qtest_readb(qts, addr) & 0x80, ==, 0x80);
+    qtest_writeb(qts, addr, 0xff);
+    g_assert_cmphex(qtest_readb(qts, addr), ==, 0x5a);
+    qtest_system_reset(qts);
+    g_assert_cmphex(qtest_readb(qts, addr), ==, 0x5a);
+    qtest_writeb(qts, addr, 0x20);
+    qtest_writeb(qts, addr, 0xd0);
+    qtest_writeb(qts, addr, 0xff);
+    g_assert_cmphex(qtest_readb(qts, addr), ==, 0xff);
     qtest_quit(qts);
 }
 
@@ -151,7 +172,7 @@ static const struct InvalidArgs {
     { "smp", "-smp", "2", "Invalid SMP CPUs" },
     { "ram", "-m", "1M", "fixed 576 KiB" },
     { "cpu", "-cpu", "cortex-m33", "Invalid CPU model" },
-    { "rom-mode", "-M", "zena-css-rse,boot-mode=rom", "boot-mode=runtime" },
+    { "rom-kernel", "-M", "zena-css-rse,boot-mode=rom", "requires -bios" },
     { "bl2-mode", "-M", "zena-css-rse,boot-mode=bl2", "boot-mode=runtime" },
     { "vector-align", "-M", "zena-css-rse,init-svtor=0x31000004",
       "128-byte aligned" },
@@ -193,6 +214,7 @@ int main(int argc, char **argv)
     qtest_add_func("zena-css-rse/topology", test_topology);
     qtest_add_func("zena-css-rse/memory", test_memory);
     qtest_add_func("zena-css-rse/peripherals", test_peripherals);
+    qtest_add_func("zena-css-rse/flash", test_flash);
     qtest_add_func("zena-css-rse/security-config-reset",
                    test_security_config_reset);
     for (unsigned i = 0; i < ARRAY_SIZE(invalid); i++) {

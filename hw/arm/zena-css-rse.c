@@ -1,5 +1,5 @@
 /*
- * Zena CSS RSE domain, for local TF-M runtime experiments.
+ * Zena CSS RSE domain, for local ROM and TF-M experiments.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -16,6 +16,7 @@
 #include "hw/arm/armv7m.h"
 #include "hw/arm/zena-css-rse.h"
 #include "hw/char/pl011.h"
+#include "hw/block/flash.h"
 #include "hw/core/boards.h"
 #include "hw/core/irq.h"
 #include "hw/core/loader.h"
@@ -24,6 +25,9 @@
 #include "hw/cpu/cluster.h"
 #include "hw/dma/arm-dma350.h"
 #include "hw/misc/tz-mpc.h"
+#include "hw/misc/zena-rse-bootctrl.h"
+#include "hw/misc/zena-rse-crypto.h"
+#include "hw/misc/zena-rse-atu.h"
 #include "hw/misc/tz-ppc.h"
 #include "hw/timer/sse-counter.h"
 #include "hw/timer/sse-timer.h"
@@ -72,16 +76,17 @@ struct ZenaRSEDomain {
     MemoryRegion vm[2];
     MemoryRegion tcm[2];
     MemoryRegion rom;
-    MemoryRegion aliases[10];
+    MemoryRegion aliases[12];
     MemoryRegion sacfg;
     MemoryRegion nsacfg;
     MemoryRegion sysinfo;
-    RSESecureFilter filters[7];
+    RSESecureFilter filters[8];
     unsigned nfilters;
     Clock *clock;
     DeviceState *timers[4];
     DeviceState *uart;
     DeviceState *dma;
+    ZenaRSEBootCtrl *bootctrl;
     bool initialized;
     bool local_reset_pending;
     GPtrArray *reset_devices;
@@ -102,6 +107,11 @@ struct ZenaRSEState {
     ZenaRSEDomain domain;
     Error *migration_blocker;
     uint32_t init_svtor;
+    bool init_svtor_set;
+    bool rom_boot;
+    char *flash_image;
+    char *otp_image;
+    char *otp_output;
 };
 
 static MemTxResult rse_block_read(void *opaque, hwaddr addr, uint64_t *value,
@@ -284,6 +294,9 @@ static MemTxResult rse_sacfg_read(void *opaque, hwaddr addr, uint64_t *value,
     case 0x0c0:
         *value = s->ppc_exp_sp;
         break;
+    case 0x0d0: /* DMA master defaults to Secure. */
+        *value = 0;
+        break;
     case 0xfd0 ... 0xffc:
         *value = rse_id_read(addr, 0xc0);
         break;
@@ -341,6 +354,11 @@ static MemTxResult rse_sacfg_write(void *opaque, hwaddr addr, uint64_t value,
     case 0x0c0:
         if (!s->spcsecctrl) {
             s->ppc_exp_sp = value & (1 << 9);
+        }
+        break;
+    case 0x0d0:
+        if (value) {
+            return MEMTX_ERROR; /* NS master override is not modeled. */
         }
         break;
     default:
@@ -405,8 +423,8 @@ static uint64_t rse_sysinfo_read(void *opaque, hwaddr addr, unsigned size)
     case 0: /* Zena SoC integration identity. */
         return 0x7e20043b;
     case 4:
-        /* M55, basic power infrastructure, no crypto/debug, 2 x 256 KiB. */
-        return (3 << 16) | (18 << 4) | 2;
+        /* M55, basic power infrastructure, crypto, no debug, 2 x 256 KiB. */
+        return (3 << 16) | (1 << 9) | (18 << 4) | 2;
     case 8:
         return 0;
     case 12: /* SYS_CONFIG2.DMA_TYPE: DMA-350. */
@@ -478,6 +496,9 @@ static void rse_cpu_reset(void *opaque)
 {
     ZenaRSEDomain *s = opaque;
 
+    object_property_set_int(OBJECT(s->armv7m.cpu), "init-svtor",
+                             zena_rse_bootctrl_reset_vector(s->bootctrl),
+                             &error_abort);
     cpu_reset(CPU(s->armv7m.cpu));
 }
 
@@ -516,7 +537,7 @@ static void rse_local_reset(CPUState *cpu, run_on_cpu_data data)
                                    NULL);
     rse_reset(s);
     /* RAM is retained; only the RSE CPU reloads its reset vectors. */
-    cpu_reset(cpu);
+    rse_cpu_reset(s);
 }
 
 static void rse_sysresetreq(void *opaque, int n, int level)
@@ -633,6 +654,7 @@ static void rse_domain_init(ZenaRSEDomain *s, Object *device_parent,
         mr = rse_secure_filter(s, &s->tcm[i], false, name);
         memory_region_add_subregion(sysmem, base, mr);
         rse_alias(s, 2 + i, mr, base + 0x10000000, name);
+        rse_alias(s, 10 + i, mr, i ? 0x34000000 : 0x1a000000, name);
     }
     memory_region_init_ram_flags_nomigrate(&s->rom, OBJECT(s), "zena-rse.rom",
                                             128 * KiB, 0, &error_fatal);
@@ -732,6 +754,70 @@ static void rse_domain_init(ZenaRSEDomain *s, Object *device_parent,
     s->initialized = true;
 }
 
+static void rse_add_boot_devices(Object *parent, ZenaRSEDomain *s,
+                                  uint32_t init_svtor, const char *otp_image,
+                                  const char *otp_output)
+{
+    DeviceState *ctrl = qdev_new(TYPE_ZENA_RSE_BOOTCTRL);
+    DeviceState *crypto = qdev_new(TYPE_ZENA_RSE_CRYPTO);
+    DeviceState *kmu = qdev_new(TYPE_ZENA_RSE_KMU);
+    static const hwaddr control_base[] = {
+        0x58021000, 0x50010000, 0x500a0000, 0x5009f000, 0x58110000,
+        0x58100000,
+    };
+
+    s->bootctrl = ZENA_RSE_BOOTCTRL(ctrl);
+    object_property_add_child(parent, "bootctrl", OBJECT(ctrl));
+    object_property_set_link(OBJECT(ctrl), "cpu", OBJECT(s->armv7m.cpu),
+                             &error_fatal);
+    qdev_prop_set_uint32(ctrl, "init-svtor", init_svtor);
+    if (otp_image) {
+        qdev_prop_set_string(ctrl, "otp-image", otp_image);
+        qdev_prop_set_string(kmu, "otp-image", otp_image);
+    }
+    if (otp_output) {
+        qdev_prop_set_string(ctrl, "otp-output", otp_output);
+    }
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(ctrl), &error_fatal);
+    for (unsigned i = 0; i < ARRAY_SIZE(control_base); i++) {
+        memory_region_add_subregion(s->root, control_base[i],
+            sysbus_mmio_get_region(SYS_BUS_DEVICE(ctrl), i));
+    }
+    sysbus_connect_irq(SYS_BUS_DEVICE(ctrl), 0,
+                       qemu_allocate_irq(rse_sysresetreq, s, 0));
+    sysbus_connect_irq(SYS_BUS_DEVICE(ctrl), 1, zena_rse_get_irq(s, 33));
+    sysbus_connect_irq(SYS_BUS_DEVICE(ctrl), 2, zena_rse_get_irq(s, 32));
+    sysbus_connect_irq(SYS_BUS_DEVICE(ctrl), 3,
+        qdev_get_gpio_in_named(DEVICE(&s->armv7m), "NMI", 0));
+    zena_rse_register_reset_device(s, ctrl);
+
+    object_property_add_child(parent, "crypto", OBJECT(crypto));
+    object_property_set_link(OBJECT(crypto), "memory", OBJECT(s->root),
+                             &error_fatal);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(crypto), &error_fatal);
+    memory_region_add_subregion(s->root, 0x50154000,
+        sysbus_mmio_get_region(SYS_BUS_DEVICE(crypto), 0));
+    memory_region_add_subregion(s->root, 0x5015d000,
+        sysbus_mmio_get_region(SYS_BUS_DEVICE(crypto), 1));
+    memory_region_add_subregion(s->root, 0x5015c000,
+        sysbus_mmio_get_region(SYS_BUS_DEVICE(crypto), 2));
+    sysbus_connect_irq(SYS_BUS_DEVICE(crypto), 0, zena_rse_get_irq(s, 58));
+    sysbus_connect_irq(SYS_BUS_DEVICE(crypto), 1, zena_rse_get_irq(s, 62));
+    zena_rse_register_reset_device(s, crypto);
+
+    object_property_add_child(parent, "kmu", OBJECT(kmu));
+    object_property_set_link(OBJECT(kmu), "bootctrl", OBJECT(ctrl),
+                             &error_fatal);
+    object_property_set_link(OBJECT(kmu), "memory", OBJECT(s->root),
+                             &error_fatal);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(kmu), &error_fatal);
+    memory_region_add_subregion(s->root, 0x5009e000,
+        sysbus_mmio_get_region(SYS_BUS_DEVICE(kmu), 0));
+    sysbus_connect_irq(SYS_BUS_DEVICE(kmu), 0, zena_rse_get_irq(s, 20));
+    zena_rse_register_reset_device(s, kmu);
+
+}
+
 ZenaRSEDomain *zena_rse_create(Object *parent, MemoryRegion *root,
                               unsigned cluster_id, unsigned serial_index,
                               const char *secure_elf, const char *ns_elf)
@@ -745,6 +831,7 @@ ZenaRSEDomain *zena_rse_create(Object *parent, MemoryRegion *root,
     rse_domain_init(s, OBJECT(s), root, ARM_CPU_TYPE_NAME("cortex-m55"),
                      0x31000000, cluster_id, serial_index, true,
                      secure_elf, ns_elf);
+    rse_add_boot_devices(OBJECT(s), s, 0x31000000, NULL, NULL);
     return s;
 }
 
@@ -790,6 +877,44 @@ static void rse_domain_class_init(ObjectClass *oc, const void *data)
     ic->check = rse_idau_check;
 }
 
+static void rse_add_external_devices(ZenaRSEState *machine)
+{
+    ZenaRSEDomain *s = &machine->domain;
+    ZenaFabric *fabric;
+    DeviceState *flash = qdev_new(TYPE_PFLASH_CFI01);
+    MemoryRegion *flash_mr;
+
+    object_property_add_child(OBJECT(machine), "boot-flash", OBJECT(flash));
+    qdev_prop_set_uint32(flash, "num-blocks", 16384);
+    qdev_prop_set_uint64(flash, "sector-length", 4096);
+    qdev_prop_set_uint8(flash, "width", 1);
+    qdev_prop_set_uint8(flash, "device-width", 1);
+    qdev_prop_set_uint8(flash, "max-device-width", 4);
+    qdev_prop_set_uint16(flash, "id0", 0x89);
+    qdev_prop_set_uint16(flash, "id1", 0x18);
+    qdev_prop_set_string(flash, "name", "zena-rse.flash");
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(flash), &error_fatal);
+    flash_mr = pflash_cfi01_get_memory(PFLASH_CFI01(flash));
+    memset(memory_region_get_ram_ptr(flash_mr), 0xff, 64 * MiB);
+    memory_region_add_subregion(s->root, 0xb0000000,
+        rse_secure_filter(s, flash_mr, false, "zena-rse.flash-secure"));
+    if (machine->flash_image &&
+        load_image_mr(machine->flash_image, flash_mr) < 0) {
+        error_report("Could not load RSE flash image '%s' (maximum 64 MiB)",
+                     machine->flash_image);
+        exit(1);
+    }
+    zena_rse_register_reset_device(s, flash);
+    fabric = zena_fabric_create(OBJECT(machine));
+    zena_fabric_export(fabric, "host-uart", 0x20000d0300000ULL,
+        sysbus_mmio_get_region(SYS_BUS_DEVICE(s->uart), 0), 0, 0x1000,
+        ZENA_FABRIC_NONSECURE);
+    zena_fabric_export(fabric, "boot-flash", 0x8000060000000ULL,
+        flash_mr, 0, 64 * MiB, ZENA_FABRIC_SECURE);
+    zena_rse_register_reset_device(s, DEVICE(zena_rse_atu_create(
+        OBJECT(machine), s->root, fabric, zena_rse_get_irq(s, 39))));
+}
+
 static void rse_init(MachineState *ms)
 {
     ZenaRSEState *s = ZENA_RSE(ms);
@@ -802,14 +927,27 @@ static void rse_init(MachineState *ms)
         error_report("zena-css-rse has fixed 576 KiB RAM (-m 576K)");
         exit(1);
     }
-    if (ms->firmware || ms->dtb || ms->initrd_filename ||
+    if ((!s->rom_boot && ms->firmware) || ms->dtb || ms->initrd_filename ||
         (ms->kernel_cmdline && *ms->kernel_cmdline)) {
         error_report("zena-css-rse supports runtime -kernel only; "
                      "-bios, -dtb, -initrd and -append are unsupported");
         exit(1);
     }
+    if (s->rom_boot) {
+        if (ms->kernel_filename || (!ms->firmware && !qtest_enabled())) {
+            error_report("zena-css-rse boot-mode=rom requires -bios, "
+                         "without -kernel");
+            exit(1);
+        }
+        if (s->init_svtor_set && s->init_svtor != 0x11000000) {
+            error_report("zena-css-rse ROM reset vector is 0x11000000");
+            exit(1);
+        }
+        s->init_svtor = 0x11000000;
+    }
     if ((s->init_svtor & 0x7f) ||
-        !(s->init_svtor == 0x10000000 ||
+        !((s->rom_boot && s->init_svtor == 0x11000000) ||
+          s->init_svtor == 0x10000000 ||
           (s->init_svtor >= 0x31000000 && s->init_svtor < 0x31080000))) {
         error_report("zena-css-rse init-svtor must be 128-byte aligned "
                      "in Secure VM or at Secure ITCM base");
@@ -823,18 +961,30 @@ static void rse_init(MachineState *ms)
     object_initialize_child(OBJECT(s), "rse", &s->domain, TYPE_ZENA_RSE_DOMAIN);
     rse_domain_init(&s->domain, OBJECT(s), get_system_memory(), ms->cpu_type,
                      s->init_svtor, 0, 0, false, ms->kernel_filename, NULL);
+    if (s->rom_boot && ms->firmware &&
+        load_image_targphys_as(ms->firmware, 0x11000000, 128 * KiB,
+                              &s->domain.loader_as, &error_fatal) < 0) {
+        error_report("Could not load RSE ROM '%s' (maximum 128 KiB)",
+                     ms->firmware);
+        exit(1);
+    }
+    rse_add_boot_devices(OBJECT(s), &s->domain, s->init_svtor,
+                          s->otp_image, s->otp_output);
+    rse_add_external_devices(s);
 }
 
 static char *rse_get_boot_mode(Object *obj, Error **errp)
 {
-    return g_strdup("runtime");
+    return g_strdup(ZENA_RSE(obj)->rom_boot ? "rom" : "runtime");
 }
 
 static void rse_set_boot_mode(Object *obj, const char *value, Error **errp)
 {
-    if (strcmp(value, "runtime")) {
-        error_setg(errp, "zena-css-rse only supports boot-mode=runtime");
+    if (strcmp(value, "runtime") && strcmp(value, "rom")) {
+        error_setg(errp, "zena-css-rse supports boot-mode=runtime or rom");
+        return;
     }
+    ZENA_RSE(obj)->rom_boot = !strcmp(value, "rom");
 }
 
 static void rse_get_svtor(Object *obj, Visitor *v, const char *name,
@@ -860,6 +1010,46 @@ static void rse_set_svtor(Object *obj, Visitor *v, const char *name,
         return;
     }
     s->init_svtor = value;
+    s->init_svtor_set = true;
+}
+
+static char *rse_get_flash(Object *obj, Error **errp)
+{
+    return g_strdup(ZENA_RSE(obj)->flash_image);
+}
+
+static void rse_set_flash(Object *obj, const char *value, Error **errp)
+{
+    ZenaRSEState *s = ZENA_RSE(obj);
+
+    g_free(s->flash_image);
+    s->flash_image = g_strdup(value);
+}
+
+static char *rse_get_otp(Object *obj, Error **errp)
+{
+    return g_strdup(ZENA_RSE(obj)->otp_image);
+}
+
+static void rse_set_otp(Object *obj, const char *value, Error **errp)
+{
+    ZenaRSEState *s = ZENA_RSE(obj);
+
+    g_free(s->otp_image);
+    s->otp_image = g_strdup(value);
+}
+
+static char *rse_get_otp_output(Object *obj, Error **errp)
+{
+    return g_strdup(ZENA_RSE(obj)->otp_output);
+}
+
+static void rse_set_otp_output(Object *obj, const char *value, Error **errp)
+{
+    ZenaRSEState *s = ZENA_RSE(obj);
+
+    g_free(s->otp_output);
+    s->otp_output = g_strdup(value);
 }
 
 static void rse_instance_init(Object *obj)
@@ -872,6 +1062,9 @@ static void rse_finalize(Object *obj)
     ZenaRSEState *s = ZENA_RSE(obj);
 
     migrate_del_blocker(&s->migration_blocker);
+    g_free(s->flash_image);
+    g_free(s->otp_image);
+    g_free(s->otp_output);
 }
 
 static void rse_class_init(ObjectClass *oc, const void *data)
@@ -889,6 +1082,11 @@ static void rse_class_init(ObjectClass *oc, const void *data)
     mc->default_ram_size = RSE_RAM_SIZE;
     mc->no_cdrom = true;
     mc->block_default_type = IF_NONE;
+    object_class_property_add_str(oc, "flash-image", rse_get_flash,
+                                   rse_set_flash);
+    object_class_property_add_str(oc, "otp-image", rse_get_otp, rse_set_otp);
+    object_class_property_add_str(oc, "otp-output", rse_get_otp_output,
+                                   rse_set_otp_output);
     object_class_property_add_str(oc, "boot-mode", rse_get_boot_mode,
                                    rse_set_boot_mode);
     object_class_property_add(oc, "init-svtor", "uint64", &uint64_type_info,
