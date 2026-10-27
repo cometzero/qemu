@@ -303,6 +303,14 @@ static bool translator_ld(CPUArchState *env, DisasContextBase *db,
     if (unlikely(tb_page_addr0(tb) == -1)) {
         /* We capped translation with first page MMIO in tb_gen_code. */
         tcg_debug_assert(db->max_insns == 1);
+        if (((db->pc_first ^ last) & TARGET_PAGE_MASK) != 0) {
+            /* record_save() also needs the second page on the slow path. */
+            if (db->pc_second_page == -1) {
+                db->pc_second_page = last & TARGET_PAGE_MASK;
+            } else {
+                assert((last & TARGET_PAGE_MASK) == db->pc_second_page);
+            }
+        }
         return false;
     }
 
