@@ -732,6 +732,24 @@ static bool m_security_needed(void *opaque)
     return arm_feature(env, ARM_FEATURE_M_SECURITY);
 }
 
+static bool m_security_locks_needed(void *opaque)
+{
+    ARMCPU *cpu = opaque;
+
+    return cpu->env.v7m.security_locks != 0;
+}
+
+static const VMStateDescription vmstate_m_security_locks = {
+    .name = "cpu/m/security-locks",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = m_security_locks_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(env.v7m.security_locks, ARMCPU),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription vmstate_m_security = {
     .name = "cpu/m-security",
     .version_id = 1,
@@ -1459,6 +1477,7 @@ const VMStateDescription vmstate_arm_cpu = {
         &vmstate_pmsav8,
         &vmstate_pmsav8r64,
         &vmstate_m_security,
+        &vmstate_m_security_locks,
         &vmstate_sve,
         &vmstate_za,
         &vmstate_zt0,

@@ -626,6 +626,7 @@ typedef struct CPUArchState {
         uint32_t other_ss_msp;
         uint32_t other_ss_psp;
         uint32_t vecbase[M_REG_NUM_BANKS];
+        uint32_t security_locks; /* Integration CPUSECCFG lock inputs */
         uint32_t basepri[M_REG_NUM_BANKS];
         uint32_t control[M_REG_NUM_BANKS];
         uint32_t ccr[M_REG_NUM_BANKS]; /* Configuration and Control */

@@ -2422,6 +2422,22 @@ static MemTxResult nvic_sysreg_write(void *opaque, hwaddr addr,
         return MEMTX_ERROR;
     }
 
+    if (attrs.secure) {
+        uint32_t locks = s->cpu->env.v7m.security_locks;
+
+        if (((locks & 1) && addr == 0xd08) ||
+            ((locks & 2) && addr >= 0xdd0 && addr <= 0xde0) ||
+            ((locks & 4) && addr >= 0xd94 && addr <= 0xdb8)) {
+            return MEMTX_OK;
+        }
+        if ((locks & 1) && addr == 0xd0c) {
+            uint32_t mask = R_V7M_AIRCR_PRIS_MASK |
+                            R_V7M_AIRCR_BFHFNMINS_MASK;
+
+            value = (value & ~mask) | (s->cpu->env.v7m.aircr & mask);
+        }
+    }
+
     switch (offset) {
     case 0x100 ... 0x13f: /* NVIC Set enable */
         offset += 0x80;
