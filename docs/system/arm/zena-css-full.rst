@@ -38,6 +38,13 @@ RSE ``SYSRESETREQ`` resets only the RSE CPU, its runtime peripherals and
 its ATU, while preserving RSE RAM and AP/SI execution. This development
 reset contract does not establish physical warm-reset retention behavior.
 
+The shared RSE domain includes SYSCTRL/CPU security locks, LCM/OTP, KMU,
+SAM, CryptoCell and Integrity Checker register models described in
+:doc:`zena-css-rse`. They use the RSE private address space. Their presence does
+not change this machine's boot profile or connect the external RSE/SCP/SI
+boot handshakes. The standalone RSE flash and host-UART exports are not added
+to the combined machine.
+
 Development communication
 -------------------------
 
