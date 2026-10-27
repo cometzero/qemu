@@ -188,4 +188,4 @@ system_ss.add(when: 'CONFIG_ZENA_RSE_ATU', if_true: files('zena-rse-atu.c'))
 system_ss.add(when: 'CONFIG_ZENA_CSS', if_true: files('arm-cmn-s3.c'))
 
 system_ss.add(when: 'CONFIG_ZENA_CSS_RSE', if_true: files(
-  'zena-rse-bootctrl.c'))
+  'zena-rse-bootctrl.c', 'zena-rse-crypto.c', 'zena-rse-pka.c'))
