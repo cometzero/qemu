@@ -121,6 +121,8 @@ def main():
     parser.add_argument("--expect-symbol", action="append", required=True,
                         metavar="LABEL:SYMBOL")
     parser.add_argument("--expect-uart", action="append", default=[])
+    parser.add_argument("--console", action="store_true",
+                        help="also stream guest UART output to stdout")
     parser.add_argument("--qemu-arg", action="append", default=[],
                         help="additional QEMU argument; use --qemu-arg=-option")
     parser.add_argument("--gdb", default="gdb-multiarch")
@@ -172,10 +174,16 @@ def main():
     with tempfile.TemporaryDirectory(prefix="zena-rse-") as temporary:
         temporary = Path(temporary)
         qmp_path, gdb_path = temporary / "qmp", temporary / "gdb"
+        if args.console:
+            uart_log = str(output / "uart.log").replace(",", ",,")
+            serial = ["-chardev", "stdio,id=rse-uart,signal=off,logfile=" +
+                      uart_log, "-serial", "chardev:rse-uart"]
+        else:
+            serial = ["-serial", f"file:{output / 'uart.log'}"]
         command = [str(qemu), "-M", machine, "-accel", "tcg", "-S",
                    "-kernel" if args.boot_mode == "runtime" else "-bios",
                    str(image), "-display", "none", "-monitor", "none",
-                   "-serial", f"file:{output / 'uart.log'}", "-qmp",
+                   *serial, "-qmp",
                    f"unix:{qmp_path},server=on,wait=off", "-gdb",
                    f"unix:{gdb_path},server=on,wait=off",
                    "-d", "guest_errors,unimp", "-D", str(output / "guest.log"),
@@ -186,7 +194,8 @@ def main():
         try:
             with (output / "qemu.log").open("wb") as log:
                 process = subprocess.Popen(command, stdin=subprocess.DEVNULL,
-                                           stdout=log, stderr=log)
+                                           stdout=None if args.console else log,
+                                           stderr=log)
                 deadline = time.monotonic() + min(args.timeout, 10)
                 while not qmp_path.exists() or not gdb_path.exists():
                     if process.poll() is not None:
