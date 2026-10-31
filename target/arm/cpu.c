@@ -890,6 +890,14 @@ static bool arm_cpu_internal_is_big_endian(CPUState *cs)
     return arm_cpu_data_is_big_endian(env);
 }
 
+void arm_cpu_set_wfi_callback(ARMCPU *cpu,
+                              void (*callback)(ARMCPU *, void *), void *opaque)
+{
+    assert(!callback || !qatomic_read(&cpu->wfi_callback));
+    cpu->wfi_opaque = callback ? opaque : NULL;
+    qatomic_set(&cpu->wfi_callback, callback);
+}
+
 #ifdef CONFIG_TCG
 static void arm_cpu_leaving_halt(CPUState *cs)
 {
@@ -2223,6 +2231,10 @@ static void arm_cpu_realizefn(DeviceState *dev, Error **errp)
     {
         uint64_t mpidr = cpu->mp_affinity;
 
+        if (cpu->mp_is_mt) {
+            mpidr |= 1U << 24;
+        }
+
         if (arm_feature(env, ARM_FEATURE_V7MP)) {
             mpidr |= (1U << 31);
             /*
@@ -2548,6 +2560,7 @@ static const Property arm_cpu_properties[] = {
     DEFINE_PROP_UINT64("midr", ARMCPU, isar.idregs[MIDR_EL1_IDX], 0),
     DEFINE_PROP_UINT64("mp-affinity", ARMCPU,
                         mp_affinity, ARM64_AFFINITY_INVALID),
+    DEFINE_PROP_BOOL("mp-is-mt", ARMCPU, mp_is_mt, false),
     DEFINE_PROP_INT32("node-id", ARMCPU, node_id, CPU_UNSET_NUMA_NODE_ID),
     DEFINE_PROP_INT32("core-count", ARMCPU, core_count, -1),
     /* True to default to the backward-compat old CNTFRQ rather than 1Ghz */

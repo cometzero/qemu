@@ -1037,6 +1037,9 @@ struct ArchCPU {
     uint64_t wfxt_counter_from;
     bool wfxt_counter_pending;
     bool wfxt_counter_after_wrap;
+    /* Optional board notification after an untrapped WFI enters halt. */
+    void (*wfi_callback)(ARMCPU *cpu, void *opaque);
+    void *wfi_opaque;
 
     /* GPIO outputs for generic timer */
     qemu_irq gt_timer_outputs[NUM_GTIMERS];
@@ -1128,6 +1131,8 @@ struct ArchCPU {
 
     /* Uniprocessor system with MP extensions */
     bool mp_is_up;
+    /* MPIDR.MT describes affinity levels without changing mp_affinity. */
+    bool mp_is_mt;
 
     /*
      * Set if we tried *_set_cpu_features_from_host() during CPU instance_init
@@ -1197,6 +1202,7 @@ struct ArchCPU {
     /* Optional local R82AE TCM profile, supplied by the owning board. */
     uint64_t r82_tcm_base[2];
     uint32_t r82_tcm_size;
+    bool r82_cfgitcmen;
     bool reset_hivecs;
     uint8_t reset_l0gptsz;
 
@@ -1314,6 +1320,13 @@ void arm_gt_set_counter(ARMCPU *cpu, uint64_t (*read)(void *),
                         uint64_t (*deadline)(void *, uint64_t, bool),
                         void *opaque);
 void arm_gt_counter_changed(ARMCPU *cpu);
+/*
+ * Configure before execution; callback runs on the vCPU with the BQL held.
+ * The owner must retain the CPU and clear the callback (NULL) before freeing
+ * opaque. Unregister only while vCPUs are stopped or under the BQL.
+ */
+void arm_cpu_set_wfi_callback(ARMCPU *cpu,
+                              void (*callback)(ARMCPU *, void *), void *opaque);
 void arm_gt_set_wfxt_deadline(ARMCPU *cpu, uint64_t tick, bool after_wrap,
                               uint64_t from);
 unsigned int gt_cntfrq_period_ns(ARMCPU *cpu);

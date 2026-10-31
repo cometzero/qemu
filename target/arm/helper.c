@@ -3021,8 +3021,9 @@ static void define_pmsav8r64_regs(ARMCPU *cpu)
             .writefn = r82_actlr_write, .raw_writefn = raw_write,
         };
 
-        /* Local fixed 128 KiB integration, not a generic TCM device. */
-        assert(cpu->r82_tcm_size == 128 * KiB);
+        /* Sizes used by the local CL0 and standalone CL1 integrations. */
+        assert(cpu->r82_tcm_size == 32 * KiB ||
+               cpu->r82_tcm_size == 128 * KiB);
         define_one_arm_cp_reg(cpu, &actlr);
         for (unsigned i = 0; i < 2; i++) {
             ARMCPRegInfo tcm = {
@@ -3032,7 +3033,9 @@ static void define_pmsav8r64_regs(ARMCPU *cpu)
                 .access = PL1_RW, .accessfn = r82_tcm_access,
                 .fieldoffset = offsetof(CPUARMState, pmsav8r64.tcmregion) +
                                i * sizeof(uint64_t),
-                .resetvalue = cpu->r82_tcm_base[i] | (8 << 2),
+                .resetvalue = cpu->r82_tcm_base[i] |
+                    ((ctz32(cpu->r82_tcm_size) - 9) << 2) |
+                    (!i && cpu->r82_cfgitcmen ? 2 : 0),
                 .writefn = r82_tcm_write, .raw_writefn = raw_write,
             };
 

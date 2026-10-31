@@ -377,6 +377,7 @@ void HELPER(wfi)(CPUARMState *env, uint32_t insn_len)
     return;
 #else
     CPUState *cs = env_cpu(env);
+    ARMCPU *cpu = env_archcpu(env);
     uint32_t excp;
     int target_el = check_wfx_trap(env, false, &excp);
 
@@ -401,6 +402,12 @@ void HELPER(wfi)(CPUARMState *env, uint32_t insn_len)
     qatomic_set(&env->halt_reason, HALT_WFI);
     cs->exception_index = EXCP_HLT;
     cs->halted = 1;
+    if (qatomic_read(&cpu->wfi_callback)) {
+        BQL_LOCK_GUARD();
+        if (cpu->wfi_callback) {
+            cpu->wfi_callback(cpu, cpu->wfi_opaque);
+        }
+    }
     cpu_loop_exit(cs);
 #endif
 }
