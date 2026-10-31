@@ -2,7 +2,7 @@ RD-Aspen CMN S3(AE) model
 =========================
 
 ``arm-cmn-s3`` provides the RD-Aspen 6 by 4 discovery tree at the AP GPV
-aperture ``0x100000000`` and independent non-hashed SAM state for each RN.
+aperture ``0x100000000`` and independent SAM state for each RN.
 The containing aperture is 1 GiB. Its 106 nodes include 24 XPs, 21 RN SAMs,
 eight HN-S nodes and nine SBSX nodes. The tree, node IDs, child pointers,
 port connectivity and unit information were checked against a running
@@ -13,7 +13,8 @@ Discovery describes the reference hardware configuration; it does not imply
 that every advertised hardware function is emulated. HN-S caches, snoop
 filters and CHI protocol state are absent. Non-SAM nodes currently provide
 read-only discovery and unit information, not their complete programming
-interfaces. The model cannot yet boot the reference SCP CMN initialization.
+interfaces. The reference SCP configuration can program the implemented
+non-hashed IO regions and local hashed system-cache group used for DRAM.
 
 Implemented register contract
 -----------------------------
@@ -24,7 +25,13 @@ state for:
 
 * Non-hashed descriptors 0..23 at ``0xc00`` and 24..31 at ``0x20c0``.
 * Corresponding end-address descriptors at ``0xcc0`` and ``0x24c0``.
-* Packed target-node IDs at ``0xd80..0xdb8``.
+* Packed non-hashed target-node IDs at ``0xd80..0xdb8``.
+* Primary hashed descriptors 0..7 at ``0xe00..0xe38`` and end addresses at
+  ``0x3100..0x3138``, using the same 4 MiB range granularity.
+* Eight HN counts at ``0xea0``, 128 packed HN target IDs at ``0xf00..0xff8``,
+  and the address hash mask at ``0xe80``.
+* Hash controls at ``0x3400..0x3438`` and CAL controls at ``0x1120..0x1128``.
+  Their programming state is retained; unsupported modes reject requests.
 * ``rnsam_status`` at ``0x1100`` and the memory-range access overrides
   ``SCR``/``RCR`` at ``0x980``/``0x988``.
 
@@ -36,6 +43,9 @@ below. The register access model fixes ``LEGACY_TZ_EN``: Secure transactions
 own Root programming registers; both memory-range override bits permit
 Non-secure range programming. Target IDs and status stay privileged.
 Unspecified qtest/debugger transactions can inspect programming state.
+The existing version-2 migration payload is unchanged. Hashed state uses
+an additional subsection; loading an older stream leaves hashed routes reset
+and invalid.
 
 Functional requester path
 -------------------------
@@ -48,6 +58,11 @@ with ``arm_cmn_s3_requester()``. Requests through that input consult its SAM:
 * Otherwise the first valid matching non-hashed base/end region selects
   its packed target ID and target type. The complete transaction must fit
   in the region. Range boundaries have the configured 4 MiB granularity.
+* If no non-hashed region matches, the first matching primary hashed region
+  selects an HN-F target. Local power-of-two groups of 1..128 table entries
+  are supported. The address mask is applied before the TRM XOR hash, and
+  preceding group counts determine the target-table base. The selected ID
+  must identify an HN-S in the discovery topology.
 * Unknown targets, unsupported target types, reserved trust encoding and
   unmapped addresses return a transaction error.
 * Accepted requests retain their original address and security attributes
@@ -58,6 +73,10 @@ separate per-target buses, CHI packets or queued hardware backpressure.
 In particular, a stalled transaction returns an error synchronously;
 there is no pending request to resume later. The region trust field is
 retained; trusted-device attribute transformations are not implemented.
+HN-S to memory-controller address selection, cache lookup and coherency are
+not modeled: an accepted local HN-F route reaches the shared board map using
+the original physical address. This is sufficient for actual SMMU command
+queue and table-walk memory transactions without bypassing the RN SAM.
 
 The Zena board connects its PCI/SMMU validation path through RN 344 and
 calls ``arm_cmn_s3_boot_default()`` so direct Linux boot can use HN-D 4
@@ -129,19 +148,39 @@ instead of reporting complete equivalence:
   profile permits privileged writes. Root/Realm bus attributes have not
   been validated against the FVP.
 
+Reference hashed configuration
+------------------------------
+
+The deployed RD-Aspen SCP configures group 0 over the 48-bit physical
+address space, with eight HN targets (76, 140, 204, 268, 84, 148, 212, 276)
+and hash mask ``0x1c0``. Fresh FVP reads after SCP initialization confirmed
+these values. The previous QEMU model discarded these registers, so Linux
+SMMUv3 command queues allocated in high DRAM failed with ``CERROR_ABT``.
+The implemented route now accepts that programmed configuration.
+
+The comparison and live queue snapshot are recorded under
+``build/zena/full-boot-20261029/fvp-cmn-hashed/`` and ``cmn-live.log``.
+``cmn-hashed-qtest.log`` records the native command-queue routing checks.
+These artifacts are in the containing workspace.
+
 Remaining implementation
 ------------------------
 
-Hashed target groups, HN SAM configuration, caches/directory state, DVM,
+Secondary hashed ranges, HTGs beyond 7, CAL, hierarchical/non-power-of-two
+hashing, HTG non-hashed selection, HN SAM configuration, caches/directory state, DVM,
 CHI ordering, multichip CML, MPAM, PMU, QoS timing and CMN AE fault/RAS
 machinery remain unimplemented. These require functional models beyond
-the measured discovery and implemented non-hashed routing.
+the measured discovery and implemented local routing.
 
 ``tests/qtest/arm-cmn-s3-test.c`` checks tree traversal, per-RN state,
-read-only fields, region banks, masks, split writes and reset. The board's
+read-only fields, region banks, masks, split writes and reset. Its hashed-DMA
+case fetches real SMMUv3 CMD_SYNC commands through all eight reference HN
+targets. It checks invalid selected targets, hash-mask selection, reset,
+range bounds, stall, empty/non-power-of-two groups, reserved trust encoding,
+unsupported modes and non-hashed match priority. The board's
 SMMU/PCI test exercises a real DMA requester with SAM stall/release and
 non-hashed routing. These checks are model evidence, not cache-coherence,
-reference firmware boot or hardware qualification.
+hardware qualification. Reference ROM boot is a separate machine-level check.
 
 Register definitions come from the
 `CMN S3(AE) TRM 107858, revision 0001

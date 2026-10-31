@@ -1,5 +1,5 @@
 /*
- * RD-Aspen CMN S3(AE) discovery and non-hashed RN SAM model.
+ * RD-Aspen CMN S3(AE) discovery and functional RN SAM routing model.
  * Register contract: TRM 107858_0001, sections 7.2 and 7.4.16.
  * Topology: rd_asd_cmn_cyprus.yml, checked against FVP 11.31 Iris reads.
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -17,6 +17,8 @@
 
 #define CMN_REGIONS 32
 #define CMN_RNSAMS 21
+#define CMN_HASH_REGIONS 8
+#define CMN_HN_TARGETS 128
 #define CMN_ADDR_MASK MAKE_64BIT_MASK(22, 26)
 #define CMN_REG_ADDR_MASK MAKE_64BIT_MASK(16, 36)
 
@@ -447,6 +449,13 @@ typedef struct CMNSAM {
     uint64_t region[CMN_REGIONS];
     uint64_t end[CMN_REGIONS];
     uint64_t target[CMN_REGIONS / 4];
+    uint64_t hash_region[CMN_HASH_REGIONS];
+    uint64_t hash_end[CMN_HASH_REGIONS];
+    uint64_t hash_control[CMN_HASH_REGIONS];
+    uint64_t hn_target[CMN_HN_TARGETS / 4];
+    uint64_t hn_count;
+    uint64_t hash_mask;
+    uint64_t cal_mode[CMN_HASH_REGIONS / 4];
     uint64_t status;
     uint64_t rcr;
     uint64_t scr;
@@ -522,7 +531,36 @@ static uint64_t *cmn_register(CMNSAM *s, unsigned reg,
         *mask = 0x00007ff7ff7ff7ffULL;
         return &s->target[(reg - 0xd80) / 8];
     }
+    if (reg >= 0xe00 && reg < 0xe40) {
+        *mask = 0x7f0fffffffff7edfULL;
+        *range = true;
+        return &s->hash_region[(reg - 0xe00) / 8];
+    }
+    if (reg >= 0x3100 && reg < 0x3140) {
+        *mask = CMN_REG_ADDR_MASK;
+        *range = true;
+        return &s->hash_end[(reg - 0x3100) / 8];
+    }
+    if (reg >= 0xf00 && reg < 0x1000) {
+        *mask = 0x00007ff7ff7ff7ffULL;
+        return &s->hn_target[(reg - 0xf00) / 8];
+    }
+    if (reg >= 0x3400 && reg < 0x3440) {
+        *mask = 0x9fbf3f3f;
+        *range = true;
+        return &s->hash_control[(reg - 0x3400) / 8];
+    }
+    if (reg == 0x1120 || reg == 0x1128) {
+        *mask = 0xfffbfffbfffbfffbULL;
+        return &s->cal_mode[(reg - 0x1120) / 8];
+    }
     switch (reg) {
+    case 0xe80:
+        *mask = MAKE_64BIT_MASK(6, 46);
+        return &s->hash_mask;
+    case 0xea0:
+        *mask = UINT64_MAX;
+        return &s->hn_count;
     case 0x980:
         *mask = 1;
         return &s->scr;
@@ -635,7 +673,8 @@ static bool cmn_target_valid(unsigned id, unsigned type)
         if (extract64(node->info, 16, 16) != id) {
             continue;
         }
-        if ((type == 1 && (node_type == 3 || node_type == 4 ||
+        if ((type == 0 && node_type == 0x200) ||
+            (type == 1 && (node_type == 3 || node_type == 4 ||
                            node_type == 7)) ||
             (type == 3 && node_type == 0x11) ||
             (type == 5 && node_type == 0x200)) {
@@ -643,6 +682,41 @@ static bool cmn_target_valid(unsigned id, unsigned type)
         }
     }
     return false;
+}
+
+static bool cmn_hash_target_valid(CMNSAM *sam, unsigned group, hwaddr addr)
+{
+    unsigned count = extract64(sam->hn_count, group * 8, 8);
+    unsigned first = 0, select = 0, bits, id;
+    uint64_t hash;
+
+    /* Only local HN-F, power-of-two hashing without CAL is implemented. */
+    if ((sam->hash_region[group] & 0x1e) ||
+        extract64(sam->hash_region[group], 6, 2) == 3 ||
+        (sam->hash_control[group] & 0x81000007) ||
+        extract64(sam->cal_mode[group / 4], (group % 4) * 16, 1) ||
+        !is_power_of_2(count) || count > CMN_HN_TARGETS) {
+        return false;
+    }
+    for (unsigned i = 0; i < group; i++) {
+        first += extract64(sam->hn_count, i * 8, 8);
+    }
+    if (first + count > CMN_HN_TARGETS) {
+        return false;
+    }
+
+    /* TRM 2.4.6: XOR successive log2(count)-bit address slices from bit 6. */
+    bits = ctz32(count);
+    hash = (addr & sam->hash_mask) >> 6;
+    if (bits) {
+        while (hash) {
+            select ^= hash & (count - 1);
+            hash >>= bits;
+        }
+    }
+    select += first;
+    id = extract64(sam->hn_target[select / 4], (select % 4) * 12, 11);
+    return cmn_target_valid(id, 0);
 }
 
 static bool cmn_route(CMNRequester *req, hwaddr addr, unsigned size)
@@ -672,7 +746,19 @@ static bool cmn_route(CMNRequester *req, hwaddr addr, unsigned size)
         return extract64(sam->region[i], 6, 2) != 3 &&
                cmn_target_valid(id, type);
     }
-    /* Hashed regions/CHI cache lookup are not yet a data path. */
+    /* Non-hashed matches take priority over the system-cache ranges. */
+    for (unsigned i = 0; i < CMN_HASH_REGIONS; i++) {
+        uint64_t base = sam->hash_region[i] & CMN_ADDR_MASK;
+        uint64_t end = (sam->hash_end[i] & CMN_ADDR_MASK) | (4 * MiB - 1);
+
+        if (!(sam->hash_region[i] & 1) || addr < base || addr > end ||
+            size - 1 > end - addr) {
+            continue;
+        }
+        /* A sub-cacheline transaction can straddle two target hash slices. */
+        return cmn_hash_target_valid(sam, i, addr) &&
+               cmn_hash_target_valid(sam, i, addr + size - 1);
+    }
     return false;
 }
 
@@ -748,6 +834,21 @@ void arm_cmn_s3_boot_default(ARMCMNS3State *s, unsigned nodeid)
     }
 }
 
+static void cmn_hash_reset(CMNSAM *sam)
+{
+    memset(sam->hash_end, 0, sizeof(sam->hash_end));
+    memset(sam->hn_target, 0, sizeof(sam->hn_target));
+    sam->hn_count = 0;
+    for (unsigned i = 0; i < CMN_HASH_REGIONS; i++) {
+        sam->hash_region[i] = 0x80;
+        sam->hash_control[i] = 0x1e000000;
+    }
+    sam->hash_mask = MAKE_64BIT_MASK(6, 46);
+    for (unsigned i = 0; i < ARRAY_SIZE(sam->cal_mode); i++) {
+        sam->cal_mode[i] = 0x6880688068806880ULL;
+    }
+}
+
 static void cmn_reset(DeviceState *dev)
 {
     ARMCMNS3State *s = ARM_CMN_S3(dev);
@@ -757,6 +858,7 @@ static void cmn_reset(DeviceState *dev)
         for (unsigned i = 0; i < CMN_REGIONS; i++) {
             s->sam[n].region[i] = 0x80;
         }
+        cmn_hash_reset(&s->sam[n]);
         s->sam[n].status = (1ULL << 60) | (4ULL << 48) | 1 |
                           (s->requester[n].boot_default ? 2 : 0);
     }
@@ -777,14 +879,63 @@ static const VMStateDescription vmstate_sam = {
     },
 };
 
+static const VMStateDescription vmstate_sam_hash = {
+    .name = TYPE_ARM_CMN_S3 "/sam-hash",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT64_ARRAY(hash_region, CMNSAM, CMN_HASH_REGIONS),
+        VMSTATE_UINT64_ARRAY(hash_end, CMNSAM, CMN_HASH_REGIONS),
+        VMSTATE_UINT64_ARRAY(hash_control, CMNSAM, CMN_HASH_REGIONS),
+        VMSTATE_UINT64_ARRAY(hn_target, CMNSAM, CMN_HN_TARGETS / 4),
+        VMSTATE_UINT64(hn_count, CMNSAM),
+        VMSTATE_UINT64(hash_mask, CMNSAM),
+        VMSTATE_UINT64_ARRAY(cal_mode, CMNSAM, CMN_HASH_REGIONS / 4),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static bool cmn_hash_needed(void *opaque)
+{
+    return true;
+}
+
+static const VMStateDescription vmstate_cmn_hash = {
+    .name = TYPE_ARM_CMN_S3 "/hash",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = cmn_hash_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT_ARRAY(sam, ARMCMNS3State, CMN_RNSAMS, 0,
+                             vmstate_sam_hash, CMNSAM),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static int cmn_pre_load(void *opaque)
+{
+    ARMCMNS3State *s = opaque;
+
+    /* Older streams have no hashed configuration subsection. */
+    for (unsigned i = 0; i < CMN_RNSAMS; i++) {
+        cmn_hash_reset(&s->sam[i]);
+    }
+    return 0;
+}
+
 static const VMStateDescription vmstate_cmn = {
     .name = TYPE_ARM_CMN_S3,
     .version_id = 2,
     .minimum_version_id = 2,
+    .pre_load = cmn_pre_load,
     .fields = (const VMStateField[]) {
         VMSTATE_STRUCT_ARRAY(sam, ARMCMNS3State, CMN_RNSAMS, 0,
                              vmstate_sam, CMNSAM),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_cmn_hash,
+        NULL
     },
 };
 

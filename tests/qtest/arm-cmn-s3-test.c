@@ -107,10 +107,101 @@ static void configuration(void)
     qtest_quit(q);
 }
 
+/* Actual PCI/SMMU RN344 uses this independent SAM instance. */
+#define DMA_SAM (CMN_BASE + 0xae00000)
+#define SMMU_BASE UINT64_C(0x1c0000000)
+
+static void configure_hash(QTestState *q)
+{
+    qtest_writeq(q, DMA_SAM + 0xe00, 1);
+    qtest_writeq(q, DMA_SAM + 0x3100, 0xffffffc00000ULL);
+    qtest_writeq(q, DMA_SAM + 0xe80, 0x1c0);
+    qtest_writeq(q, DMA_SAM + 0xea0, 8);
+    qtest_writeq(q, DMA_SAM + 0xf00, 0x10c0cc08c04cULL);
+    qtest_writeq(q, DMA_SAM + 0xf08, 0x1140d4094054ULL);
+    qtest_writeq(q, DMA_SAM + 0x1100, 2);
+}
+
+static void sync_queue(QTestState *q, uint64_t queue, bool allowed)
+{
+    /* A real SMMUv3 CMD_SYNC fetch traverses its connected CMN requester. */
+    qtest_writeq(q, queue, 0x46);
+    qtest_writeq(q, queue + 8, 0);
+    qtest_writeq(q, SMMU_BASE + 0x90, queue | 2);
+    qtest_writel(q, SMMU_BASE + 0x20, 8);
+    qtest_writel(q, SMMU_BASE + 0x98, 1);
+    g_assert_cmphex(qtest_readl(q, SMMU_BASE + 0x9c),
+                    ==, allowed ? 1 : 0x02000000);
+}
+
+static void hashed_dma(void)
+{
+    QTestState *q = qtest_init("-M zena-css -nodefaults");
+    const uint64_t queue = 0x80010000;
+
+    for (unsigned target = 0; target < 8; target++) {
+        qtest_system_reset(q);
+        configure_hash(q);
+        sync_queue(q, queue + target * 64, true);
+    }
+
+    /* Only the selected target is consulted, after applying HASH_ADDR_MASK. */
+    qtest_system_reset(q);
+    configure_hash(q);
+    qtest_writeq(q, DMA_SAM + 0xf08, 0x7ff0d4094054ULL);
+    sync_queue(q, queue + 7 * 64, false);
+    qtest_system_reset(q);
+    configure_hash(q);
+    qtest_writeq(q, DMA_SAM + 0xf08, 0x7ff0d4094054ULL);
+    qtest_writeq(q, DMA_SAM + 0xe80, 0);
+    sync_queue(q, queue + 7 * 64, true);
+
+    /* Reset removes firmware configuration; disabling a range closes it. */
+    qtest_system_reset(q);
+    g_assert_cmphex(qtest_readq(q, DMA_SAM + 0xe00), ==, 0x80);
+    g_assert_cmphex(qtest_readq(q, DMA_SAM + 0xea0), ==, 0);
+    g_assert_cmphex(qtest_readq(q, DMA_SAM + 0xf00), ==, 0);
+    configure_hash(q);
+    qtest_writeq(q, DMA_SAM + 0xe00, 0);
+    sync_queue(q, queue, false);
+
+    /* Out-of-range, stalled, malformed and unsupported modes fail closed. */
+    static const struct {
+        unsigned offset;
+        uint64_t value;
+    } denied[] = {
+        { 0x3100, 0x7fc00000 }, /* End below the command queue */
+        { 0x1100, 0 }, /* Requester stalled */
+        { 0xea0, 0 }, /* Empty target group */
+        { 0xea0, 3 }, /* Non-power-of-two hashing unsupported */
+        { 0xe00, 3 }, /* HTG non-hash target selection unsupported */
+        { 0xe00, 0xc1 }, /* Reserved trust encoding */
+        { 0x1120, 1 }, /* CAL unsupported */
+        { 0x3400, 4 }, /* Hierarchical hashing unsupported */
+    };
+
+    for (unsigned i = 0; i < ARRAY_SIZE(denied); i++) {
+        qtest_system_reset(q);
+        configure_hash(q);
+        qtest_writeq(q, DMA_SAM + denied[i].offset, denied[i].value);
+        sync_queue(q, queue, false);
+    }
+
+    /* A matching invalid non-hash target must not fall through to SCG. */
+    qtest_system_reset(q);
+    configure_hash(q);
+    qtest_writeq(q, DMA_SAM + 0xc00, queue | 5);
+    qtest_writeq(q, DMA_SAM + 0xcc0, queue);
+    qtest_writeq(q, DMA_SAM + 0xd80, 0x7ff);
+    sync_queue(q, queue, false);
+    qtest_quit(q);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("/arm-cmn-s3/discovery", discovery);
     qtest_add_func("/arm-cmn-s3/configuration", configuration);
+    qtest_add_func("/arm-cmn-s3/hashed-dma", hashed_dma);
     return g_test_run();
 }
