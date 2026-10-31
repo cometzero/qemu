@@ -11,6 +11,14 @@
 
 typedef struct ZenaAPDomain ZenaAPDomain;
 
+#define ZENA_PRIMECELL_SIZE 0x10000
+#define ZENA_PRIMECELL_ALIASES 15
+
+/* The AP integration decodes only A[11:0] within each 64 KiB window. */
+void zena_ap_map_primecell(MemoryRegion *root, Object *owner,
+                           MemoryRegion *native, MemoryRegion *aliases,
+                           hwaddr base);
+
 /* AP CPUs occupy the first ncpu global CPU indices. */
 ZenaAPDomain *zena_ap_create(MachineState *ms, Object *parent,
                             MemoryRegion *root, unsigned ncpu,

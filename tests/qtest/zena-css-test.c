@@ -20,6 +20,7 @@
 
 static const uint64_t virtio_base[] = {
     0x30020000, 0x30060000, 0x30080000,
+    0x30030000, 0x30040000, 0x30050000,
 };
 
 static void check_primecell(QTestState *qts, uint64_t base, unsigned part)
@@ -134,7 +135,10 @@ static void test_topology(gconstpointer data)
         g_assert_cmphex(qtest_readl(qts, redist + 4), ==, 0x0702143b);
         /* RD-Aspen cluster/core indices occupy Aff2/Aff1, not Aff1/Aff0. */
         g_assert_cmphex(rtyper >> 32, ==, ((i / 4) << 16) | ((i % 4) << 8));
-        g_assert_cmpuint(!!(rtyper & (1U << 4)), ==, i == ncpu - 1);
+        /* Each OS RD is its own region; management view is contiguous. */
+        g_assert_cmpuint(!!(rtyper & (1U << 4)), ==, 1);
+        g_assert_cmpuint(!!(qtest_readq(qts, redist - 0x800000 + 8) &
+                            (1U << 4)), ==, i == ncpu - 1);
         g_assert_cmphex(rtyper & 3, ==, 3); /* PLPIS and VLPIS */
     }
 
@@ -151,6 +155,29 @@ static void test_topology(gconstpointer data)
     for (unsigned i = 0; i < ARRAY_SIZE(virtio_base); i++) {
         check_virtio(qts, i, 0);
     }
+    qtest_quit(qts);
+}
+
+static void test_primecell_aliases(void)
+{
+    QTestState *qts = qtest_init("-M zena-css -nodefaults -rtc clock=vm");
+
+    /* Reference DT describes 64 KiB: Linux reads IDs at the window end. */
+    for (unsigned page = 0; page < 16; page++) {
+        check_primecell(qts, UART_BASE + page * 0x1000, 0x11);
+        check_primecell(qts, RTC_BASE + page * 0x1000, 0x31);
+    }
+    /* Every alias must reach the same native register state. */
+    qtest_writel(qts, UART_BASE + 0xf024, 0x1234); /* UARTIBRD */
+    qtest_writel(qts, RTC_BASE + 0xf004, 123); /* RTCMR */
+    for (unsigned page = 0; page < 16; page++) {
+        g_assert_cmphex(qtest_readl(qts, UART_BASE + page * 0x1000 + 0x24),
+                        ==, 0x1234);
+        g_assert_cmpuint(qtest_readl(qts, RTC_BASE + page * 0x1000 + 4),
+                         ==, 123);
+    }
+    qtest_system_reset(qts);
+    g_assert_cmphex(qtest_readl(qts, UART_BASE + 0xf024), ==, 0);
     qtest_quit(qts);
 }
 
@@ -184,6 +211,12 @@ static void test_virtio_buses(void)
     qts = qtest_init("-M zena-css -smp 4 -nodefaults "
         "-blockdev driver=null-co,node-name=disk,size=1048576 "
         "-device virtio-blk-device,drive=disk,bus=zena-virtio-blk0.0 "
+        "-blockdev driver=null-co,node-name=disk1,size=1048576 "
+        "-device virtio-blk-device,drive=disk1,bus=zena-virtio-blk1.0 "
+        "-blockdev driver=null-co,node-name=disk2,size=1048576 "
+        "-device virtio-blk-device,drive=disk2,bus=zena-virtio-blk2.0 "
+        "-blockdev driver=null-co,node-name=disk3,size=1048576 "
+        "-device virtio-blk-device,drive=disk3,bus=zena-virtio-blk3.0 "
         "-netdev hubport,id=net0,hubid=0 "
         "-device virtio-net-device,netdev=net0,bus=zena-virtio-net0.0 "
         "-object rng-builtin,id=rng0 "
@@ -191,6 +224,9 @@ static void test_virtio_buses(void)
     check_virtio(qts, 0, 2); /* Block */
     check_virtio(qts, 1, 1); /* Network */
     check_virtio(qts, 2, 4); /* Entropy */
+    for (unsigned i = 3; i < ARRAY_SIZE(virtio_base); i++) {
+        check_virtio(qts, i, 2); /* Additional media slots. */
+    }
     qtest_quit(qts);
 }
 
@@ -268,13 +304,34 @@ static void test_multiview(void)
     g_assert_cmphex(qtest_readl(qts, master + 0xf600), ==, 0);
     g_assert_cmphex(qtest_readl(qts, master + rd1 + 0x2c), ==, 1);
 
+    for (unsigned i = 0; i < 4; i++) {
+        uint64_t rd = 0x80000 + i * GICR_STRIDE;
+
+        g_assert_cmphex(qtest_readq(qts, GICD_BASE + rd + 8) & 0x10, ==, 0x10);
+        g_assert_cmpuint(!!(qtest_readq(qts, master + rd + 8) & 0x10),
+                         ==, i == 3);
+    }
+
     /* Management assigns RD1 while its global group mask is disabled. */
     qtest_writel(qts, master, 0);
     qtest_writel(qts, master + rd1 + 0x2c, 2);
     g_assert_cmphex(qtest_readq(qts, GICD_BASE + rd1 + 8), ==, 0);
     g_assert_cmphex(qtest_readq(qts, view2 + rd1 + 8) & 0x13, ==, 0x10);
+    /* Two RDs in view 2 still each terminate their own native region. */
+    qtest_writel(qts, master + 0x80000 + 0x2c, 2);
+    g_assert_cmphex(qtest_readq(qts, view2 + 0x80000 + 8) & 0x13, ==, 0x10);
+    g_assert_cmphex(qtest_readq(qts, view2 + rd1 + 8) & 0x13, ==, 0x10);
+    qtest_writel(qts, master + 0x80000 + 0x2c, 1);
     qtest_writel(qts, view2 + rd1 + 0x2c, 3);
     g_assert_cmphex(qtest_readl(qts, master + rd1 + 0x2c), ==, 2);
+    /* The same per-region Last contract applies to OS view 3. */
+    for (unsigned i = 2; i < 4; i++) {
+        uint64_t rd = 0x80000 + i * GICR_STRIDE;
+
+        qtest_writel(qts, master + rd + 0x2c, 3);
+        g_assert_cmphex(qtest_readq(qts, view3 + rd + 8) & 0x13, ==, 0x10);
+        qtest_writel(qts, master + rd + 0x2c, 1);
+    }
     qtest_writel(qts, view2 + rd1, 1); /* No LPI enable in view 2. */
     g_assert_cmphex(qtest_readl(qts, view2 + rd1) & 1, ==, 0);
 
@@ -394,6 +451,7 @@ int main(int argc, char **argv)
 
         qtest_add_data_func(name, &topologies[i], test_topology);
     }
+    qtest_add_func("zena-css/primecell-aliases", test_primecell_aliases);
     qtest_add_func("zena-css/rtc-alarm", test_rtc_alarm);
     qtest_add_func("zena-css/virtio-buses", test_virtio_buses);
     qtest_add_func("zena-css/smmu", test_smmu);

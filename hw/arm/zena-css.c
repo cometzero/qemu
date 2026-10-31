@@ -121,6 +121,8 @@ struct ZenaAPDomain {
     uint32_t its_phandle;
     uint32_t smmu_phandle;
     PCIBus *pci_bus;
+    MemoryRegion uart_aliases[ZENA_PRIMECELL_ALIASES];
+    MemoryRegion rtc_aliases[ZENA_PRIMECELL_ALIASES];
     MemoryRegion pcie_ecam;
     MemoryRegion pcie_mmio;
     MemoryRegion pcie_mmio_high;
@@ -134,6 +136,10 @@ static const struct {
     { "zena-virtio-blk0", 0x30020000, 257 },
     { "zena-virtio-net0", 0x30060000, 261 },
     { "zena-virtio-rng0", 0x30080000, 263 },
+    /* Additional reference FVP media slots remain empty unless attached. */
+    { "zena-virtio-blk1", 0x30030000, 258 },
+    { "zena-virtio-blk2", 0x30040000, 259 },
+    { "zena-virtio-blk3", 0x30050000, 260 },
 };
 
 static const CPUArchIdList *zena_possible_cpu_arch_ids(MachineState *ms)
@@ -260,6 +266,8 @@ static void zena_create_cpus(ZenaAPDomain *s)
         object_property_add_child(parent, name, cpuobj);
         object_property_set_int(cpuobj, "mp-affinity", ids->cpus[i].arch_id,
                                 &error_fatal);
+        /* FVP AP MPIDR: MT=1, Aff2=cluster, Aff1=core, Aff0=0. */
+        qdev_prop_set_bit(DEVICE(cpuobj), "mp-is-mt", true);
         qdev_prop_set_uint64(DEVICE(cpuobj), "cntfrq", ZENA_COUNTER_HZ);
         object_property_set_link(cpuobj, "memory", OBJECT(sysmem),
                                  &error_fatal);
@@ -308,6 +316,7 @@ static void zena_create_gic(ZenaAPDomain *s)
     DeviceState *its, *views;
     SysBusDevice *gicbus;
     QList *counts = qlist_new();
+    uint64_t reg[(ZENA_CORES_PER_CLUSTER * ZENA_MAX_CLUSTERS + 1) * 4];
     void *fdt = ms->fdt;
     const char *node = "/interrupt-controller@20800000";
     const char *itsnode = "/interrupt-controller@20800000/its@20840000";
@@ -339,7 +348,10 @@ static void zena_create_gic(ZenaAPDomain *s)
                      cpu_isar_feature(aa64_nmi, s->cpu[0]));
     object_property_set_link(OBJECT(s->gic), "sysmem",
                              OBJECT(s->root), &error_fatal);
-    qlist_append_int(counts, ncpu);
+    /* Each OS-view redistributor is a separate FVP discovery region. */
+    for (unsigned i = 0; i < ncpu; i++) {
+        qlist_append_int(counts, 1);
+    }
     qdev_prop_set_array(s->gic, "redist-region-count", counts);
     gicbus = SYS_BUS_DEVICE(s->gic);
     sysbus_realize_and_unref(gicbus, &error_fatal);
@@ -389,11 +401,18 @@ static void zena_create_gic(ZenaAPDomain *s)
     qemu_fdt_setprop_cell(fdt, node, "#size-cells", 2);
     qemu_fdt_setprop(fdt, node, "interrupt-controller", NULL, 0);
     qemu_fdt_setprop(fdt, node, "ranges", NULL, 0);
-    qemu_fdt_setprop_sized_cells(fdt, node, "reg",
-                               2, ZENA_GIC_DIST_BASE, 2, 0x10000,
-                               2, ZENA_GIC_REDIST_BASE,
-                               2, ncpu * GICV4_REDIST_SIZE);
-    qemu_fdt_setprop_cell(fdt, node, "#redistributor-regions", 1);
+    reg[0] = reg[2] = 2;
+    reg[1] = ZENA_GIC_DIST_BASE;
+    reg[3] = 0x10000;
+    for (unsigned i = 0; i < ncpu; i++) {
+        reg[(i + 1) * 4] = reg[(i + 1) * 4 + 2] = 2;
+        reg[(i + 1) * 4 + 1] = ZENA_GIC_REDIST_BASE +
+                                i * GICV4_REDIST_SIZE;
+        reg[(i + 1) * 4 + 3] = GICV4_REDIST_SIZE;
+    }
+    qemu_fdt_setprop_sized_cells_from_array(fdt, node, "reg",
+                                           (ncpu + 1) * 2, reg);
+    qemu_fdt_setprop_cell(fdt, node, "#redistributor-regions", ncpu);
     qemu_fdt_setprop_u64(fdt, node, "redistributor-stride", GICV4_REDIST_SIZE);
     qemu_fdt_setprop_cells(fdt, node, "interrupts", GIC_FDT_IRQ_TYPE_PPI,
                           ARCH_GIC_MAINT_IRQ - 16, GIC_FDT_IRQ_FLAGS_LEVEL_HI);
@@ -419,6 +438,24 @@ static void zena_add_peripheral_dt(ZenaAPDomain *s, const char *node,
                           GIC_FDT_IRQ_FLAGS_LEVEL_HI);
 }
 
+void zena_ap_map_primecell(MemoryRegion *root, Object *owner,
+                           MemoryRegion *native, MemoryRegion *aliases,
+                           hwaddr base)
+{
+    assert(memory_region_size(native) == 0x1000);
+    memory_region_add_subregion(root, base, native);
+    /* FVP repeats the complete native register bank, including the IDs. */
+    for (unsigned i = 0; i < ZENA_PRIMECELL_ALIASES; i++) {
+        g_autofree char *name = g_strdup_printf("%s-page%u",
+                                                memory_region_name(native),
+                                                i + 1);
+
+        memory_region_init_alias(&aliases[i], owner, name, native, 0, 0x1000);
+        memory_region_add_subregion(root, base + (i + 1) * 0x1000,
+                                    &aliases[i]);
+    }
+}
+
 static void zena_create_uart(ZenaAPDomain *s)
 {
     DeviceState *dev = qdev_new(TYPE_PL011);
@@ -430,11 +467,10 @@ static void zena_create_uart(ZenaAPDomain *s)
 
     qdev_prop_set_chr(dev, "chardev", serial_hd(s->serial_index));
     sysbus_realize_and_unref(bus, &error_fatal);
-    memory_region_add_subregion(s->root, ZENA_UART_BASE,
-                                sysbus_mmio_get_region(bus, 0));
+    zena_ap_map_primecell(s->root, s->parent, sysbus_mmio_get_region(bus, 0),
+                          s->uart_aliases, ZENA_UART_BASE);
     sysbus_connect_irq(bus, 0, qdev_get_gpio_in(s->gic, ZENA_UART_SPI));
-    zena_add_peripheral_dt(s, node, ZENA_UART_BASE,
-                          memory_region_size(sysbus_mmio_get_region(bus, 0)),
+    zena_add_peripheral_dt(s, node, ZENA_UART_BASE, ZENA_PRIMECELL_SIZE,
                           ZENA_UART_SPI);
     qemu_fdt_setprop(fdt, node, "compatible", compat, sizeof(compat));
     qemu_fdt_setprop_cells(fdt, node, "clocks",
@@ -452,13 +488,12 @@ static void zena_create_rtc(ZenaAPDomain *s)
     void *fdt = s->ms->fdt;
 
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
-    memory_region_add_subregion(s->root, ZENA_RTC_BASE,
-        sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 0));
+    zena_ap_map_primecell(s->root, s->parent,
+                          sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 0),
+                          s->rtc_aliases, ZENA_RTC_BASE);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
                         qdev_get_gpio_in(s->gic, ZENA_RTC_SPI));
-    zena_add_peripheral_dt(s, node, ZENA_RTC_BASE,
-                          memory_region_size(sysbus_mmio_get_region(
-                                                       SYS_BUS_DEVICE(dev), 0)),
+    zena_add_peripheral_dt(s, node, ZENA_RTC_BASE, ZENA_PRIMECELL_SIZE,
                           ZENA_RTC_SPI);
     qemu_fdt_setprop(fdt, node, "compatible", compat, sizeof(compat));
     qemu_fdt_setprop_cell(fdt, node, "clocks", s->clock_phandle);
