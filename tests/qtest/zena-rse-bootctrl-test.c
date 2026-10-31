@@ -150,19 +150,43 @@ static void integration(void)
     g_assert_cmphex(qtest_readl(q, DCSU + 0x90), ==, 0);
     g_assert_cmphex(qtest_readl(q, DCSU + 0xc0), ==, 1); /* No host ACK. */
 
-    qtest_writel(q, SYSCTRL + 0x108, 0x20); /* RSE warm reset request. */
+    qtest_writel(q, SYSCTRL + 0x108, 0x20); /* System cold reset request. */
     wait_reset(q, 0x20);
-    g_assert_cmphex(qtest_readl(q, ILCU + 0x68), ==, 1);
-    g_assert_cmphex(qtest_readl(q, DCSU), ==, 0xabc);
+    g_assert_cmphex(qtest_readl(q, ILCU + 0x68), ==, 0);
+    g_assert_cmphex(qtest_readl(q, DCSU), ==, 0);
+    g_assert_cmphex(qtest_readl(q, DCSU + 0x120), ==, 0x80000000);
+    g_assert_cmphex(qtest_readl(q, DCSU + 0x124), ==, 0xe8);
     qtest_system_reset(q); /* Cold reset, retaining POR-only GP_AON. */
     g_assert_cmphex(qtest_readl(q, OTPW + 8), ==, 0x12345678);
     g_assert_cmphex(qtest_readl(q, OTPW + 0xc), ==, 0xabcdef01);
     g_assert_cmphex(qtest_readl(q, ILCU + 0x68), ==, 0);
     g_assert_cmphex(qtest_readl(q, DCSU), ==, 0);
-    g_assert_cmphex(qtest_readl(q, DCSU + 0x120), ==, 0x80000000);
-    g_assert_cmphex(qtest_readl(q, DCSU + 0x124), ==, 0xe8);
+    g_assert_cmphex(qtest_readl(q, DCSU + 0x120), ==, 0);
+    g_assert_cmphex(qtest_readl(q, DCSU + 0x124), ==, 0x80);
     qtest_writel(q, DCSU, 0xdef);
     g_assert_cmphex(qtest_readl(q, DCSU), ==, 0xdef);
+    qtest_quit(q);
+}
+
+static void software_cold_reset(void)
+{
+    QTestState *q = start();
+
+    qtest_writel(q, SYSCTRL + 0x10c, 0x12345678);
+    qtest_writel(q, SYSCTRL + 0x250, 0x87654321);
+    qtest_writel(q, SYSCTRL + 0x110, 0x31000181);
+    qtest_writel(q, OTPW + 8, 0x13579bdf);
+    /* SWSYN alone does not request reset or latch a new syndrome. */
+    qtest_writel(q, SYSCTRL + 0x108, 0xa5000000);
+    g_assert_cmphex(qtest_readl(q, SYSCTRL + 0x100), ==, 0x80000000);
+    g_assert_cmphex(qtest_readl(q, SYSCTRL + 0x10c), ==, 0x12345678);
+    qtest_writel(q, SYSCTRL + 0x108, 0xa5000020);
+    wait_reset(q, 0xa5000020);
+    /* Guide 9.4.13.7: SWRESET has cold reset semantics, including VTOR. */
+    g_assert_cmphex(qtest_readl(q, SYSCTRL + 0x10c), ==, 0);
+    g_assert_cmphex(qtest_readl(q, SYSCTRL + 0x250), ==, 0);
+    g_assert_cmphex(qtest_readl(q, SYSCTRL + 0x110), ==, 0x31000000);
+    g_assert_cmphex(qtest_readl(q, OTPW + 8), ==, 0x13579bdf);
     qtest_quit(q);
 }
 
@@ -495,7 +519,8 @@ static void cold_reset_vector(void)
     qtest_memwrite(q, 0x31000300, code, sizeof(code));
     qtest_writel(q, 0x31000314, 0xbadbad);
     qtest_writel(q, SYSCTRL + 0x110, 0x31000101);
-    qtest_system_reset(q);
+    qtest_writel(q, SYSCTRL + 0x108, 0x20);
+    wait_reset(q, 0x20);
     g_assert_cmphex(qtest_readl(q, SYSCTRL + 0x110), ==, 0x31000000);
     qtest_qmp_assert_success(q, "{'execute':'cont'}");
     deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
@@ -561,6 +586,7 @@ int main(int argc, char **argv)
     qtest_add_func("zena-rse-bootctrl/integration-sysctrl",
                    integration_sysctrl);
     qtest_add_func("zena-rse-bootctrl/provisioning-reset", provisioning_reset);
+    qtest_add_func("zena-rse-bootctrl/software-cold-reset", software_cold_reset);
     qtest_add_func("zena-rse-bootctrl/otp-output", otp_output);
     qtest_add_func("zena-rse-bootctrl/sam-integrity", sam_integrity);
     qtest_add_func("zena-rse-bootctrl/cpu-locks", cpu_locks);

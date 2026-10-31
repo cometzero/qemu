@@ -35,7 +35,7 @@ typedef struct RSEBootRegion {
 struct ZenaRSEBootCtrl {
     SysBusDevice parent_obj;
     RSEBootRegion region[ZENA_RSE_BOOT_NUM_REGIONS];
-    qemu_irq irq[4];
+    qemu_irq irq[5];
     ARMCPU *cpu;
     char *otp_image;
     char *otp_output;
@@ -149,7 +149,8 @@ uint32_t zena_rse_bootctrl_reset_vector(ZenaRSEBootCtrl *s)
 static void boot_reset_request(ZenaRSEBootCtrl *s, uint32_t syndrome)
 {
     s->pending_syndrome = syndrome;
-    qemu_irq_pulse(s->irq[0]);
+    /* SWRESET is system cold reset; other sources retain their local route. */
+    qemu_irq_pulse(s->irq[syndrome & (1 << 5) ? 4 : 0]);
 }
 
 static void sam_update(ZenaRSEBootCtrl *s)
@@ -701,7 +702,7 @@ static void boot_reset_enter(Object *obj, ResetType type)
     uint32_t gret = s->sys[0x10c / 4];
     uint32_t gretex = s->sys[0x250 / 4];
     uint32_t vector = s->sys[0x110 / 4];
-    bool warm = s->pending_syndrome != 0;
+    bool warm = s->pending_syndrome && !(s->pending_syndrome & (1 << 5));
     bool provisioning = s->pending_syndrome & (1 << 6);
     uint32_t dcu[8];
 
@@ -735,7 +736,7 @@ static void boot_reset_enter(Object *obj, ResetType type)
     s->cpupwrcfg = 0;
     s->lcm[4 / 4] = otp_key_errors(s);
     /* CPU-release profile: DMA pre-CPU boot is not executed by this model. */
-    s->sys[0x100 / 4] = warm ? s->pending_syndrome : 0x80000000;
+    s->sys[0x100 / 4] = s->pending_syndrome ?: 0x80000000;
     s->sys[0x110 / 4] = warm ? vector : s->init_svtor;
     s->sys[0x120 / 4] = 0xe;
     s->sys[0x1fc / 4] = 3;

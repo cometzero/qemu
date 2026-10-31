@@ -35,6 +35,7 @@
 #include "migration/blocker.h"
 #include "system/address-spaces.h"
 #include "system/reset.h"
+#include "system/runstate.h"
 #include "system/qtest.h"
 #include "system/system.h"
 #include "system/tcg.h"
@@ -549,6 +550,14 @@ static void rse_local_reset(CPUState *cpu, run_on_cpu_data data)
     rse_cpu_reset(s);
 }
 
+static void rse_system_resetreq(void *opaque, int n, int level)
+{
+    /* SWRESET requests a system cold reset, unlike the CPU's SYSRESETREQ. */
+    if (level) {
+        qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+    }
+}
+
 static void rse_sysresetreq(void *opaque, int n, int level)
 {
     ZenaRSEDomain *s = opaque;
@@ -809,6 +818,8 @@ static void rse_add_boot_devices(Object *parent, ZenaRSEDomain *s,
     }
     sysbus_connect_irq(SYS_BUS_DEVICE(ctrl), 0,
                        qemu_allocate_irq(rse_sysresetreq, s, 0));
+    sysbus_connect_irq(SYS_BUS_DEVICE(ctrl), 4,
+                       qemu_allocate_irq(rse_system_resetreq, s, 0));
     sysbus_connect_irq(SYS_BUS_DEVICE(ctrl), 1, zena_rse_get_irq(s, 33));
     sysbus_connect_irq(SYS_BUS_DEVICE(ctrl), 2, zena_rse_get_irq(s, 32));
     sysbus_connect_irq(SYS_BUS_DEVICE(ctrl), 3,

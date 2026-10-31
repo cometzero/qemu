@@ -19,7 +19,7 @@ enum {
     ZENA_RSE_BOOT_NUM_REGIONS,
 };
 
-/* IRQ 0: reset request; 1: severe; 2: critical; 3: NMI. */
+/* IRQ 0: local reset; 1: severe; 2: critical; 3: NMI; 4: system cold reset. */
 
 /* Hardware key consumers bypass the software-readable OTP key filter. */
 bool zena_rse_bootctrl_otp_read(ZenaRSEBootCtrl *s, unsigned offset,
