@@ -342,6 +342,12 @@ static void arm_cpu_reset_hold(Object *obj, ResetType type)
         acc->parent_phases.hold(obj, type);
     }
 
+    if (cpu->gt_counter_read) {
+        cpu->wfxt_counter_pending = false;
+        if (cpu->wfxt_timer) {
+            timer_del(cpu->wfxt_timer);
+        }
+    }
     memset(env, 0, offsetof(CPUARMState, end_reset_fields));
 
     g_hash_table_foreach(cpu->cp_regs, cp_reg_reset, cpu);
@@ -893,6 +899,7 @@ static void arm_cpu_leaving_halt(CPUState *cs)
     if (cpu->wfxt_timer) {
         timer_del(cpu->wfxt_timer);
     }
+    cpu->wfxt_counter_pending = false;
     /* clear the halt reason */
     qatomic_set(&cpu->env.halt_reason, NOT_HALTED);
 }

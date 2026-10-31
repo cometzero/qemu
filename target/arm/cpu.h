@@ -1021,6 +1021,11 @@ struct ArchCPU {
 
     /* Timers used by the generic (architected) timer */
     QEMUTimer *gt_timer[NUM_GTIMERS];
+    /* Optional board counter; callbacks are invoked with the BQL held. */
+    uint64_t (*gt_counter_read)(void *opaque);
+    uint64_t (*gt_counter_deadline)(void *opaque, uint64_t tick,
+                                    bool after_wrap);
+    void *gt_counter_opaque;
     /*
      * Timer used by the PMU. Its state is restored after migration by
      * pmu_op_finish() - it does not need other handling during migration
@@ -1028,6 +1033,10 @@ struct ArchCPU {
     QEMUTimer *pmu_timer;
     /* Timer used for WFxT timeouts OR event stream events */
     QEMUTimer *wfxt_timer;
+    uint64_t wfxt_counter_tick;
+    uint64_t wfxt_counter_from;
+    bool wfxt_counter_pending;
+    bool wfxt_counter_after_wrap;
 
     /* GPIO outputs for generic timer */
     qemu_irq gt_timer_outputs[NUM_GTIMERS];
@@ -1294,6 +1303,19 @@ void arm_gt_hvtimer_cb(void *opaque);
 void arm_gt_sel2timer_cb(void *opaque);
 void arm_gt_sel2vtimer_cb(void *opaque);
 
+/*
+ * Configure before CPU execution. deadline returns absolute virtual-clock ns,
+ * or UINT64_MAX when the counter cannot reach the requested tick. after_wrap
+ * requests the next occurrence after crossing UINT64_MAX. The board
+ * must keep opaque alive and notify each CPU after changing counter state.
+ * CNTFRQ remains independent firmware-visible frequency metadata.
+ */
+void arm_gt_set_counter(ARMCPU *cpu, uint64_t (*read)(void *),
+                        uint64_t (*deadline)(void *, uint64_t, bool),
+                        void *opaque);
+void arm_gt_counter_changed(ARMCPU *cpu);
+void arm_gt_set_wfxt_deadline(ARMCPU *cpu, uint64_t tick, bool after_wrap,
+                              uint64_t from);
 unsigned int gt_cntfrq_period_ns(ARMCPU *cpu);
 void gt_rme_post_el_change(ARMCPU *cpu, void *opaque);
 

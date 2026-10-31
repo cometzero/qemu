@@ -1528,6 +1528,10 @@ uint64_t gt_get_countervalue(CPUARMState *env)
 {
     ARMCPU *cpu = env_archcpu(env);
 
+    if (cpu->gt_counter_read) {
+        BQL_LOCK_GUARD();
+        return cpu->gt_counter_read(cpu->gt_counter_opaque);
+    }
     return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / gt_cntfrq_period_ns(cpu);
 }
 
@@ -1685,6 +1689,7 @@ static void gt_recalc_timer(ARMCPU *cpu, int timeridx)
         /* Note that this must be unsigned 64 bit arithmetic: */
         int istatus = count - offset >= gt->cval;
         uint64_t nexttick;
+        bool after_wrap = false;
 
         gt->ctl = deposit32(gt->ctl, 2, 1, istatus);
 
@@ -1696,7 +1701,10 @@ static void gt_recalc_timer(ARMCPU *cpu, int timeridx)
              * For the latter case we set nexttick to an "as far in future
              * as possible" value and let the code below handle it.
              */
-            if (offset > count) {
+            if (cpu->gt_counter_deadline) {
+                nexttick = offset;
+                after_wrap = offset <= count;
+            } else if (offset > count) {
                 nexttick = offset;
             } else {
                 nexttick = UINT64_MAX;
@@ -1710,7 +1718,11 @@ static void gt_recalc_timer(ARMCPU *cpu, int timeridx)
             uint64_t remaining = gt->cval - (count - offset);
 
             if (uadd64_overflow(count, remaining, &nexttick)) {
-                nexttick = UINT64_MAX;
+                if (cpu->gt_counter_deadline) {
+                    after_wrap = true;
+                } else {
+                    nexttick = UINT64_MAX;
+                }
             }
         }
         /*
@@ -1719,7 +1731,21 @@ static void gt_recalc_timer(ARMCPU *cpu, int timeridx)
          * set the timer for as far in the future as possible. When the
          * timer expires we will reset the timer for any remaining period.
          */
-        if (nexttick > INT64_MAX / gt_cntfrq_period_ns(cpu)) {
+        if (cpu->gt_counter_deadline) {
+            BQL_LOCK_GUARD();
+            uint64_t deadline = cpu->gt_counter_deadline(cpu->gt_counter_opaque,
+                                                       nexttick, after_wrap);
+
+            /* The external counter may wrap while host time advances. */
+            if (after_wrap && gt_get_countervalue(&cpu->env) < count) {
+                deadline = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+            }
+            if (deadline == UINT64_MAX) {
+                timer_del(cpu->gt_timer[timeridx]);
+            } else {
+                timer_mod_ns(cpu->gt_timer[timeridx], MIN(deadline, INT64_MAX));
+            }
+        } else if (nexttick > INT64_MAX / gt_cntfrq_period_ns(cpu)) {
             timer_mod_ns(cpu->gt_timer[timeridx], INT64_MAX);
         } else {
             timer_mod(cpu->gt_timer[timeridx], nexttick);
@@ -1732,6 +1758,63 @@ static void gt_recalc_timer(ARMCPU *cpu, int timeridx)
         trace_arm_gt_recalc_disabled(timeridx);
     }
     gt_update_irq(cpu, timeridx);
+}
+
+void arm_gt_set_counter(ARMCPU *cpu, uint64_t (*read)(void *),
+                        uint64_t (*deadline)(void *, uint64_t, bool),
+                        void *opaque)
+{
+    assert(read && deadline);
+    assert(!cpu->gt_counter_read);
+    cpu->gt_counter_read = read;
+    cpu->gt_counter_deadline = deadline;
+    cpu->gt_counter_opaque = opaque;
+}
+
+void arm_gt_set_wfxt_deadline(ARMCPU *cpu, uint64_t tick, bool after_wrap,
+                              uint64_t from)
+{
+    uint64_t deadline;
+    BQL_LOCK_GUARD();
+
+    assert(cpu->gt_counter_deadline);
+    cpu->wfxt_counter_tick = tick;
+    cpu->wfxt_counter_from = from;
+    cpu->wfxt_counter_after_wrap = after_wrap;
+    cpu->wfxt_counter_pending = true;
+    if (after_wrap && gt_get_countervalue(&cpu->env) < from) {
+        cpu->wfxt_counter_after_wrap = after_wrap = false;
+    }
+    deadline = cpu->gt_counter_deadline(cpu->gt_counter_opaque, tick,
+                                        after_wrap);
+    if (deadline == UINT64_MAX) {
+        timer_del(cpu->wfxt_timer);
+    } else {
+        timer_mod_ns(cpu->wfxt_timer, MIN(deadline, INT64_MAX));
+    }
+}
+
+static void gt_counter_refresh(CPUState *cs, run_on_cpu_data data)
+{
+    ARMCPU *cpu = ARM_CPU(cs);
+
+    BQL_LOCK_GUARD();
+    if (cpu->wfxt_counter_pending) {
+        arm_gt_set_wfxt_deadline(cpu, cpu->wfxt_counter_tick,
+                                  cpu->wfxt_counter_after_wrap,
+                                  cpu->wfxt_counter_from);
+    }
+    for (int i = 0; i < NUM_GTIMERS; i++) {
+        if (cpu->gt_timer[i]) {
+            gt_recalc_timer(cpu, i);
+        }
+    }
+}
+
+void arm_gt_counter_changed(ARMCPU *cpu)
+{
+    /* Counter MMIO can originate on a different vCPU under MTTCG. */
+    async_run_on_cpu(CPU(cpu), gt_counter_refresh, RUN_ON_CPU_NULL);
 }
 
 static void gt_timer_reset(CPUARMState *env, const ARMCPRegInfo *ri,

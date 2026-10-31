@@ -434,6 +434,7 @@ void HELPER(wfit)(CPUARMState *env, uint32_t rd)
     uint64_t offset = gt_direct_access_timer_offset(env, GTIMER_VIRT);
     uint64_t cntvct = cntval - offset;
     uint64_t nexttick;
+    bool after_wrap;
 
     if (cpu_has_work(cs) || cntvct >= timeout) {
         /*
@@ -448,11 +449,14 @@ void HELPER(wfit)(CPUARMState *env, uint32_t rd)
         raise_exception(env, excp, syn_wfx(1, 0xe, rd, true, WFIT, false), target_el);
     }
 
-    /* Physical count at the timeout. Only an overflow of it is "never". */
-    if (uadd64_overflow(cntval, timeout - cntvct, &nexttick)) {
+    /* External counters can reach the timeout after a physical-count wrap. */
+    after_wrap = uadd64_overflow(cntval, timeout - cntvct, &nexttick);
+    if (after_wrap && !cpu->gt_counter_deadline) {
         nexttick = UINT64_MAX;
     }
-    if (nexttick > INT64_MAX / gt_cntfrq_period_ns(cpu)) {
+    if (cpu->gt_counter_deadline) {
+        arm_gt_set_wfxt_deadline(cpu, nexttick, after_wrap, cntval);
+    } else if (nexttick > INT64_MAX / gt_cntfrq_period_ns(cpu)) {
         /*
          * If the timeout is too long for the signed 64-bit range
          * of a QEMUTimer, let it expire early.
@@ -489,8 +493,24 @@ void HELPER(sev)(void)
  * cores. These helpers calculate the next event stream event time so
  * the WFE helper can decide when its next wake up tick will be.
  */
-static int64_t gt_recalc_one_evt(CPUARMState *env, uint32_t control, uint64_t offset)
+typedef struct GTEventStream {
+    uint64_t tick;
+    uint64_t from;
+    bool valid;
+    bool after_wrap;
+} GTEventStream;
+
+static bool gt_event_earlier(GTEventStream a, GTEventStream b)
 {
+    return a.valid && (!b.valid ||
+                      (a.after_wrap != b.after_wrap ? !a.after_wrap :
+                       a.tick < b.tick));
+}
+
+static GTEventStream gt_recalc_one_evt(CPUARMState *env, uint32_t control,
+                                      uint64_t offset)
+{
+    GTEventStream event = { 0 };
     ARMCPU *cpu = env_archcpu(env);
     bool evnten = FIELD_EX32(control, CNTxCTL, EVNTEN);
 
@@ -509,7 +529,8 @@ static int64_t gt_recalc_one_evt(CPUARMState *env, uint32_t control, uint64_t of
         int bit = evntis ? evnti + 8 : evnti;
         uint64_t count = gt_get_countervalue(env) - offset;
         uint64_t target_bit = BIT_ULL(bit);
-        uint64_t lower_bits = MAKE_64BIT_MASK(0, bit - 1);
+        uint64_t lower_bits = cpu->gt_counter_deadline ? target_bit - 1 :
+                              MAKE_64BIT_MASK(0, bit - 1);
         uint64_t next_tick = target_bit - (count & lower_bits);
         uint64_t abstick;
 
@@ -524,29 +545,35 @@ static int64_t gt_recalc_one_evt(CPUARMState *env, uint32_t control, uint64_t of
          * set the timer for as far in the future as possible. When the
          * timer expires we will reset the timer for any remaining period.
          */
+        if (cpu->gt_counter_deadline) {
+            /* External counter deadlines use absolute physical ticks. */
+            event.valid = true;
+            event.from = count + offset;
+            event.after_wrap = uadd64_overflow(event.from, next_tick,
+                                               &event.tick);
+            return event;
+        }
         if (uadd64_overflow(next_tick, offset, &abstick)) {
             abstick = UINT64_MAX;
         }
-        if (abstick > INT64_MAX / gt_cntfrq_period_ns(cpu)) {
-            return INT64_MAX;
-        } else {
-            return abstick;
-        }
+        event.valid = true;
+        event.tick = abstick > INT64_MAX / gt_cntfrq_period_ns(cpu) ?
+                     INT64_MAX : abstick;
     }
 
-    return -1;
+    return event;
 }
 
 /*
- * Calculate the next event stream time and return it. Returns -1 if
- * no event streams are enabled. It is up to the WFE helpers to decide
+ * Calculate the next event stream deadline. valid is false if no event
+ * streams are enabled. It is up to the WFE helpers to decide
  * on the next time.
  */
-static int64_t gt_calc_next_event_stream(CPUARMState *env)
+static GTEventStream gt_calc_next_event_stream(CPUARMState *env)
 {
     ARMCPU *cpu = env_archcpu(env);
     uint64_t hcr = arm_hcr_el2_eff(env);
-    int64_t next_time = -1;
+    GTEventStream next_time = { 0 };
     uint64_t offset;
 
     /* Unless we are missing EL2 this can generate events */
@@ -558,15 +585,14 @@ static int64_t gt_calc_next_event_stream(CPUARMState *env)
     /* Event stream events from virtual counter enabled? */
     if (!cpu_isar_feature(aa64_vh, cpu) ||
         !((hcr & (HCR_E2H | HCR_TGE)) == (HCR_E2H | HCR_TGE))) {
-        int64_t next_virt_time;
+        GTEventStream next_virt_time;
         offset = gt_direct_access_timer_offset(env, GTIMER_VIRT);
         next_virt_time = gt_recalc_one_evt(env, env->cp15.c14_cntkctl, offset);
 
         /* is this earlier than the next physical event? */
-        if (next_virt_time > 0) {
-            if (next_time < 0 || next_virt_time < next_time) {
-                next_time = next_virt_time;
-            }
+        if ((next_virt_time.tick > 0 || cpu->gt_counter_deadline) &&
+            gt_event_earlier(next_virt_time, next_time)) {
+            next_time = next_virt_time;
         }
     }
 
@@ -627,9 +653,14 @@ void HELPER(wfe)(CPUARMState *env, uint32_t insn_len)
 
     /* For A-profile we also can be woken by the event stream */
     if (cpu->wfxt_timer) {
-        int64_t next_event = gt_calc_next_event_stream(env);
-        if (next_event > 0) {
-            timer_mod(cpu->wfxt_timer, next_event);
+        GTEventStream event = gt_calc_next_event_stream(env);
+        if (event.valid && (event.tick > 0 || cpu->gt_counter_deadline)) {
+            if (cpu->gt_counter_deadline) {
+                arm_gt_set_wfxt_deadline(cpu, event.tick, event.after_wrap,
+                                          event.from);
+            } else {
+                timer_mod(cpu->wfxt_timer, event.tick);
+            }
         }
     }
 
@@ -654,7 +685,8 @@ void HELPER(wfet)(CPUARMState *env, uint32_t rd)
     int target_el;
     ARMCPU *cpu;
     uint64_t cntval, timeout, offset, cntvct, nexttick;
-    int64_t next_event;
+    GTEventStream event;
+    bool after_wrap;
 
     /*
      * As for WFE if the event register is already set we can consume
@@ -709,17 +741,29 @@ void HELPER(wfet)(CPUARMState *env, uint32_t rd)
      * The WFET should time out when CNTVCT_EL0 >= the specified value.
      */
     cpu = env_archcpu(env);
-    /* Physical count at the timeout. Only an overflow of it is "never". */
-    if (uadd64_overflow(cntval, timeout - cntvct, &nexttick)) {
+    /* External counters can reach the timeout after a physical-count wrap. */
+    after_wrap = uadd64_overflow(cntval, timeout - cntvct, &nexttick);
+    if (after_wrap && !cpu->gt_counter_deadline) {
         nexttick = UINT64_MAX;
     }
-    if (nexttick > INT64_MAX / gt_cntfrq_period_ns(cpu)) {
+    if (!cpu->gt_counter_deadline &&
+        nexttick > INT64_MAX / gt_cntfrq_period_ns(cpu)) {
         nexttick = INT64_MAX;
     }
 
-    next_event = gt_calc_next_event_stream(env);
-    if (next_event > 0 && next_event < nexttick) {
-        timer_mod(cpu->wfxt_timer, next_event);
+    event = gt_calc_next_event_stream(env);
+    if (cpu->gt_counter_deadline) {
+        GTEventStream timeout_event = {
+            .valid = true, .tick = nexttick, .after_wrap = after_wrap,
+            .from = cntval,
+        };
+
+        if (!gt_event_earlier(event, timeout_event)) {
+            event = timeout_event;
+        }
+        arm_gt_set_wfxt_deadline(cpu, event.tick, event.after_wrap, event.from);
+    } else if (event.valid && event.tick > 0 && event.tick < nexttick) {
+        timer_mod(cpu->wfxt_timer, event.tick);
     } else {
         if (nexttick == INT64_MAX) {
             timer_mod_ns(cpu->wfxt_timer, INT64_MAX);
