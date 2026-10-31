@@ -30,6 +30,7 @@ struct ZenaRSEATU {
     MemoryRegion windows[3];
     MemoryRegion blocked;
     AddressSpace blocked_as;
+    AddressSpace regs_as;
     AddressSpace *downstream[ATU_VIEWS];
     qemu_irq irq;
     uint32_t enable, status, irq_enable, mismatch;
@@ -328,6 +329,7 @@ static void atu_init(Object *obj)
     memory_region_init_io(&s->regs, obj, &atu_reg_ops, s, "rse-atu-regs",
                           0x1000);
     sysbus_init_mmio(sbd, &s->regs);
+    address_space_init(&s->regs_as, &s->regs, "atu-config-export");
     memory_region_init_iommu(&s->upstream, sizeof(s->upstream),
                              TYPE_ZENA_RSE_ATU_IOMMU, obj, "rse-atu-upstream",
                              1ULL << 32);
@@ -355,6 +357,21 @@ static void atu_finalize(Object *obj)
     ZenaRSEATU *s = ZENA_RSE_ATU(obj);
 
     address_space_destroy(&s->blocked_as);
+    address_space_destroy(&s->regs_as);
+}
+
+static ZenaRSEATU *atu_create(Object *parent, const char *name,
+                              ZenaFabric *fabric, qemu_irq irq)
+{
+    ZenaRSEATU *s = ZENA_RSE_ATU(qdev_new(TYPE_ZENA_RSE_ATU));
+
+    object_property_add_child(parent, name, OBJECT(s));
+    for (unsigned i = 0; i < ATU_VIEWS; i++) {
+        s->downstream[i] = zena_fabric_as(fabric, i < 2, i & 1);
+    }
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(s), &error_fatal);
+    sysbus_connect_irq(SYS_BUS_DEVICE(s), 0, irq);
+    return s;
 }
 
 ZenaRSEATU *zena_rse_atu_create(Object *parent, MemoryRegion *rse_root,
@@ -362,14 +379,8 @@ ZenaRSEATU *zena_rse_atu_create(Object *parent, MemoryRegion *rse_root,
 {
     static const hwaddr bases[] = { 0x12000000, 0x60000000, 0x70000000 };
     static const uint64_t sizes[] = { 16 * MiB, 256 * MiB, 256 * MiB };
-    ZenaRSEATU *s = ZENA_RSE_ATU(qdev_new(TYPE_ZENA_RSE_ATU));
+    ZenaRSEATU *s = atu_create(parent, "rse-atu", fabric, irq);
 
-    object_property_add_child(parent, "rse-atu", OBJECT(s));
-    for (unsigned i = 0; i < ATU_VIEWS; i++) {
-        s->downstream[i] = zena_fabric_as(fabric, i < 2, i & 1);
-    }
-    sysbus_realize_and_unref(SYS_BUS_DEVICE(s), &error_fatal);
-    sysbus_connect_irq(SYS_BUS_DEVICE(s), 0, irq);
     memory_region_add_subregion(rse_root, 0x50150000, &s->regs);
     for (unsigned i = 0; i < ARRAY_SIZE(bases); i++) {
         g_autofree char *name = g_strdup_printf("rse-atu-window%u", i);
@@ -380,6 +391,33 @@ ZenaRSEATU *zena_rse_atu_create(Object *parent, MemoryRegion *rse_root,
         memory_region_add_subregion(rse_root, bases[i], &s->windows[i]);
     }
     return s;
+}
+
+void zena_si_atu_create(Object *parent, MemoryRegion *si_root,
+                        ZenaFabric *fabric)
+{
+    ZenaRSEATU *s = atu_create(parent, "si-atu", fabric, NULL);
+
+    /* PCMA uses the same register protocol as TF-M's RSE ATU driver. */
+    memory_region_add_subregion(si_root, 0x31000000, &s->regs);
+    memory_region_init_alias(&s->windows[0], OBJECT(s), "si-pcma-window",
+                             MEMORY_REGION(&s->upstream), 0x80000000, 2 * GiB);
+    memory_region_add_subregion(si_root, 0x80000000, &s->windows[0]);
+    /* shortcut: mismatch status only; wire IRQ when SI error routing is known. */
+}
+
+void zena_host_atu_create(Object *parent, const char *name, MemoryRegion *root,
+                          hwaddr base, uint64_t size, ZenaFabric *fabric,
+                          hwaddr config_phys)
+{
+    ZenaRSEATU *s = atu_create(parent, name, fabric, NULL);
+
+    memory_region_init_alias(&s->windows[0], OBJECT(s), name,
+                             MEMORY_REGION(&s->upstream), base, size);
+    memory_region_add_subregion(root, base, &s->windows[0]);
+    zena_fabric_export(fabric, name, config_phys, &s->regs, 0, 0x1000,
+                       ZENA_FABRIC_SECURE);
+    /* shortcut: status only; connect the ATU error IRQ with platform routing. */
 }
 
 static void atu_class_init(ObjectClass *oc, const void *data)
