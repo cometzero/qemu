@@ -430,9 +430,331 @@ static void dma_attributes(void)
     qtest_quit(q);
 }
 
+/* RFC 8439 sections 2.3.2 and 2.4.2, independent block/cipher vectors. */
+static void chacha_init(QTestState *q, uint32_t nonce0)
+{
+    qtest_writel(q, CC + 0x900, 16);
+    qtest_writel(q, CC + 0x858, 1);
+    for (unsigned i = 0; i < 8; i++) {
+        qtest_writel(q, CC + 0x388 + 4 * i, 0x03020100 + i * 0x04040404);
+        g_assert_cmphex(qtest_readl(q, CC + 0x388 + 4 * i), ==, 0);
+    }
+    qtest_writel(q, CC + 0x3b8, 1);
+    qtest_writel(q, CC + 0x3bc, nonce0);
+    qtest_writel(q, CC + 0x3a8, 0x4a000000);
+    qtest_writel(q, CC + 0x3ac, 0);
+    qtest_writel(q, CC + 0x380, 0x402);
+}
+
+static void chacha_dma(QTestState *q, uint32_t src, uint32_t dst, unsigned size)
+{
+    qtest_writel(q, CC + 0xa08, UINT32_MAX);
+    qtest_writel(q, CC + 0xd28, dst);
+    qtest_writel(q, CC + 0xd2c, size);
+    qtest_writel(q, CC + 0xc28, src);
+    qtest_writel(q, CC + 0xc2c, size);
+    g_assert_cmphex(qtest_readl(q, CC + 0xa00), ==, 0x8c0);
+}
+
+static void chacha(void)
+{
+    static const uint32_t block[] = {
+        0xe4e7f110, 0x15593bd1, 0x1fdd0f50, 0xc47120a3,
+        0xc7f4d1c7, 0x0368c033, 0x9aaa2204, 0x4e6cd4c3,
+        0x466482d2, 0x09aa9f07, 0x05d7c214, 0xa2028bd9,
+        0xd19c12b5, 0xb94e16de, 0xe883d0cb, 0x4e3c50a2,
+    };
+    static const uint8_t input[] =
+        "Ladies and Gentlemen of the class of '99: If I could offer you only "
+        "one tip for the future, sunscreen would be it.";
+    static const uint8_t cipher[] = {
+        0x6e, 0x2e, 0x35, 0x9a, 0x25, 0x68, 0xf9, 0x80,
+        0x41, 0xba, 0x07, 0x28, 0xdd, 0x0d, 0x69, 0x81,
+        0xe9, 0x7e, 0x7a, 0xec, 0x1d, 0x43, 0x60, 0xc2,
+        0x0a, 0x27, 0xaf, 0xcc, 0xfd, 0x9f, 0xae, 0x0b,
+        0xf9, 0x1b, 0x65, 0xc5, 0x52, 0x47, 0x33, 0xab,
+        0x8f, 0x59, 0x3d, 0xab, 0xcd, 0x62, 0xb3, 0x57,
+        0x16, 0x39, 0xd6, 0x24, 0xe6, 0x51, 0x52, 0xab,
+        0x8f, 0x53, 0x0c, 0x35, 0x9f, 0x08, 0x61, 0xd8,
+        0x07, 0xca, 0x0d, 0xbf, 0x50, 0x0d, 0x6a, 0x61,
+        0x56, 0xa3, 0x8e, 0x08, 0x8a, 0x22, 0xb6, 0x5e,
+        0x52, 0xbc, 0x51, 0x4d, 0x16, 0xcc, 0xf8, 0x06,
+        0x81, 0x8c, 0xe9, 0x1a, 0xb7, 0x79, 0x37, 0x36,
+        0x5a, 0xf9, 0x0b, 0xbf, 0x74, 0xa3, 0x5b, 0xe6,
+        0xb4, 0x0b, 0x8e, 0xed, 0xf2, 0x78, 0x5e, 0x42,
+        0x87, 0x4d,
+    };
+    QTestState *q = qtest_init("-M zena-css-rse -nodefaults");
+    uint8_t actual[sizeof(cipher)];
+
+    g_assert_cmphex(qtest_readl(q, CC + 0xa88), ==, 0);
+    g_assert_cmphex(qtest_readl(q, CC + 0x384), ==, 1);
+    g_assert_cmphex(qtest_readl(q, CC + 0x3b4), ==, 1);
+    chacha_init(q, 0x09000000);
+    qtest_memset(q, SRC, 0, 64);
+    chacha_dma(q, SRC, DST, 64);
+    for (unsigned i = 0; i < G_N_ELEMENTS(block); i++) {
+        g_assert_cmphex(qtest_readl(q, DST + 4 * i), ==, block[i]);
+    }
+    g_assert_cmphex(qtest_readl(q, CC + 0x3b8), ==, 2);
+
+    chacha_init(q, 0);
+    qtest_memwrite(q, SRC, input, sizeof(input) - 1);
+    chacha_dma(q, SRC, DST, 17);
+    chacha_dma(q, SRC + 17, DST + 17, 47);
+    chacha_dma(q, SRC + 64, DST + 64, sizeof(cipher) - 64);
+    qtest_memread(q, DST, actual, sizeof(actual));
+    g_assert_cmpmem(actual, sizeof(actual), cipher, sizeof(cipher));
+    /* Decrypt in place after restoring key, nonce and counter context. */
+    chacha_init(q, 0);
+    chacha_dma(q, DST, DST, sizeof(cipher));
+    qtest_memread(q, DST, actual, sizeof(actual));
+    g_assert_cmpmem(actual, sizeof(actual), input, sizeof(input) - 1);
+    qtest_quit(q);
+}
+
+static void chacha_control(void)
+{
+    QTestState *q = qtest_init("-M zena-css-rse -nodefaults");
+    const uint32_t unsupported[] = { 1, 8, 0x10, 0x20 };
+
+    chacha_init(q, 0x12345678);
+    qtest_writel(q, CC + 0x3b8, UINT32_MAX);
+    chacha_dma(q, SRC, DST, 64);
+    g_assert_cmphex(qtest_readl(q, CC + 0x3b8), ==, 0);
+    g_assert_cmphex(qtest_readl(q, CC + 0x3bc), ==, 0x12345678);
+    qtest_writel(q, CC + 0x380, 2); /* 64-bit nonce, 64-bit counter. */
+    qtest_writel(q, CC + 0x3b8, UINT32_MAX);
+    chacha_dma(q, SRC, DST, 64);
+    g_assert_cmphex(qtest_readl(q, CC + 0x3b8), ==, 0);
+    g_assert_cmphex(qtest_readl(q, CC + 0x3bc), ==, 0x12345679);
+    /* Counter-zero output provides the software Poly1305 key. */
+    qtest_writel(q, CC + 0x380, 0x606);
+    chacha_dma(q, SRC, DST, 64);
+    for (unsigned i = 0; i < 8; i++) {
+        g_assert_cmphex(qtest_readl(q, CC + 0x3c4 + 4 * i), ==,
+                        qtest_readl(q, DST + 4 * i));
+    }
+    for (unsigned i = 0; i < G_N_ELEMENTS(unsupported); i++) {
+        qtest_writel(q, CC + 0x380, 0x402 | unsupported[i]);
+        qtest_writel(q, CC + 0xa08, UINT32_MAX);
+        qtest_writel(q, DST, 0xdeadbeef);
+        qtest_writel(q, CC + 0xc2c, 64);
+        g_assert_cmphex(qtest_readl(q, CC + 0xa00), ==, 0x100);
+        g_assert_cmphex(qtest_readl(q, DST), ==, 0xdeadbeef);
+    }
+    chacha_init(q, 0);
+    qtest_writel(q, CC + 0xd2c, 63);
+    qtest_writel(q, CC + 0xa08, UINT32_MAX);
+    qtest_writel(q, CC + 0xc2c, 64);
+    g_assert_cmphex(qtest_readl(q, CC + 0xa00), ==, 0x100);
+    g_assert_cmphex(qtest_readl(q, CC + 0x3b8), ==, 1);
+    qtest_writel(q, CC + 0x3c0, 1);
+    g_assert_cmphex(qtest_readl(q, CC + 0x380), ==, 0);
+    g_assert_cmphex(qtest_readl(q, CC + 0x3b8), ==, 0);
+    g_assert_cmphex(qtest_readl(q, CC + 0x3bc), ==, 0);
+    g_assert_cmphex(qtest_readl(q, CC + 0x3c4), ==, 0);
+    g_assert_cmphex(qtest_readl(q, CC + 0x3b4), ==, 1);
+    qtest_system_reset(q);
+    g_assert_cmphex(qtest_readl(q, CC + 0xa88), ==, 0);
+    qtest_quit(q);
+}
+
+static size_t unhex(const char *hex, uint8_t *buf)
+{
+    size_t len = strlen(hex) / 2;
+
+    for (size_t i = 0; i < len; i++) {
+        buf[i] = g_ascii_xdigit_value(hex[2 * i]) * 16 +
+                 g_ascii_xdigit_value(hex[2 * i + 1]);
+    }
+    return len;
+}
+
+static void gcm_dma(QTestState *q, unsigned engine, uint32_t src,
+                     uint32_t dst, unsigned len)
+{
+    qtest_writel(q, CC + 0x900, engine);
+    qtest_writel(q, CC + 0xa08, UINT32_MAX);
+    qtest_writel(q, CC + 0xd28, dst);
+    qtest_writel(q, CC + 0xd2c, len);
+    qtest_writel(q, CC + 0xc28, src);
+    qtest_writel(q, CC + 0xc2c, len);
+    g_assert_cmphex(qtest_readl(q, CC + 0xa00), ==,
+                    engine == 7 ? 0x840 : 0x8c0);
+}
+
+static void gcm_init(QTestState *q, const uint8_t *key, const uint8_t *nonce)
+{
+    uint8_t h[16], ctr[16] = { 0 };
+
+    put_bytes(q, CC + 0x400, key, 16);
+    qtest_writel(q, CC + 0x4c0, 0xa);
+    qtest_writel(q, CC + 0x4bc, 0);
+    put_bytes(q, CC + 0x460, ctr, 16);
+    qtest_memset(q, SRC, 0, 16);
+    gcm_dma(q, 1, SRC, DST, 16); /* H = AES(K, zero). */
+    qtest_memread(q, DST, h, 16);
+    put_bytes(q, CC + 0x960, h, 16);
+    put_bytes(q, CC + 0x970, ctr, 16);
+    qtest_writel(q, CC + 0x984, 1);
+    qtest_writel(q, CC + 0x6a4, 2);
+    memcpy(ctr, nonce, 12);
+    ctr[15] = 2;
+    put_bytes(q, CC + 0x460, ctr, 16);
+}
+
+static void gcm_finish(QTestState *q, const uint8_t *nonce,
+                        unsigned aadlen, unsigned len, uint8_t *tag)
+{
+    uint8_t lengths[16] = { 0 }, ctr[16] = { 0 }, field[16];
+    uint64_t bits[2] = { (uint64_t)aadlen * 8, (uint64_t)len * 8 };
+
+    for (unsigned i = 0; i < 16; i++) {
+        lengths[i] = bits[i / 8] >> (56 - 8 * (i % 8));
+    }
+    qtest_memwrite(q, SRC, lengths, 16);
+    gcm_dma(q, 7, SRC, DST, 16);
+    qtest_memread(q, CC + 0x970, field, 16);
+    qtest_memwrite(q, SRC, field, 16);
+    memcpy(ctr, nonce, 12);
+    ctr[15] = 1;
+    put_bytes(q, CC + 0x460, ctr, 16);
+    gcm_dma(q, 1, SRC, DST + 128, 16);
+    qtest_memread(q, DST + 128, tag, 16);
+}
+
+static void gcm(void)
+{
+    /* Standard AES-GCM vectors, including the 60-byte/20-byte-AAD case. */
+    static const struct {
+        const char *key, *nonce, *aad, *plain, *cipher, *tag;
+    } cases[] = {
+        {
+            "00000000000000000000000000000000", "000000000000000000000000",
+            "", "", "", "58e2fccefa7e3061367f1d57a4e7455a",
+        }, {
+            "00000000000000000000000000000000", "000000000000000000000000",
+            "", "00000000000000000000000000000000",
+            "0388dace60b6a392f328c2b971b2fe78",
+            "ab6e47d42cec13bdf53a67b21257bddf",
+        }, {
+            "feffe9928665731c6d6a8f9467308308", "cafebabefacedbaddecaf888",
+            "feedfacedeadbeeffeedfacedeadbeefabaddad2",
+            "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72"
+            "1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
+            "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e"
+            "21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091",
+            "5bc94fbc3221a5db94fae95ae7121a47",
+        },
+    };
+    QTestState *q = qtest_init("-M zena-css-rse -nodefaults");
+
+    g_assert_cmphex(qtest_readl(q, CC + 0xa84), ==, 0);
+    for (unsigned c = 0; c < G_N_ELEMENTS(cases); c++) {
+        uint8_t key[16], nonce[12], aad[32] = { 0 };
+        uint8_t plain[64], cipher[64], expected_tag[16];
+        unsigned len = unhex(cases[c].plain, plain);
+        unsigned aadlen = unhex(cases[c].aad, aad);
+
+        unhex(cases[c].key, key);
+        unhex(cases[c].nonce, nonce);
+        unhex(cases[c].cipher, cipher);
+        unhex(cases[c].tag, expected_tag);
+        for (unsigned direction = 0; direction < (len ? 3 : 2); direction++) {
+            uint8_t input[64], output[64], tag[16], field[16];
+            unsigned full = len & ~15;
+
+            gcm_init(q, key, nonce);
+            qtest_memwrite(q, SRC, aad, sizeof(aad));
+            for (unsigned off = 0; off < aadlen; off += 16) {
+                gcm_dma(q, 7, SRC + off, DST, 16);
+            }
+            /* GHASH state is visible and supports firmware context restore. */
+            qtest_memread(q, CC + 0x970, field, 16);
+            qtest_memset(q, CC + 0x970, 0, 16);
+            put_bytes(q, CC + 0x970, field, 16);
+            memcpy(input, direction ? cipher : plain, len);
+            if (direction == 2) {
+                input[0] ^= 1;
+            }
+            qtest_memwrite(q, DST, input, len);
+            if (full) {
+                gcm_dma(q, direction ? 3 : 10, DST, DST, full);
+            }
+            if (len != full) {
+                qtest_writel(q, CC + 0x4bc, len - full);
+                gcm_dma(q, direction ? 3 : 10, DST + full, DST + full,
+                        len - full);
+            }
+            qtest_memread(q, DST, output, len);
+            qtest_writel(q, CC + 0x4bc, 0);
+            gcm_finish(q, nonce, aadlen, len, tag);
+            if (direction == 2) {
+                /* The firmware must reject this independently computed tag. */
+                g_assert_cmpint(memcmp(tag, expected_tag, 16), !=, 0);
+            } else {
+                g_assert_cmpmem(output, len, direction ? plain : cipher, len);
+                g_assert_cmpmem(tag, sizeof(tag), expected_tag,
+                                sizeof(expected_tag));
+            }
+        }
+    }
+    qtest_quit(q);
+}
+
+static void gcm_errors(void)
+{
+    QTestState *q = qtest_init("-M zena-css-rse -nodefaults");
+    const uint8_t zero[16] = { 0 };
+    const struct {
+        unsigned engine, select, control, len, remain, outlen;
+    } invalid[] = {
+        { 10, 0, 0xa, 16, 0, 16 }, /* Not routed to GHASH. */
+        { 3, 2, 0, 16, 0, 16 },    /* GCM requires AES CTR. */
+        { 10, 2, 0xa, 13, 0, 16 }, /* Tail without remaining-byte indication. */
+        { 10, 2, 0xa, 16, 0, 15 }, /* Output too small. */
+        { 7, 2, 0xa, 13, 0, 16 },  /* GHASH input must be block padded. */
+        { 7, 1, 0xa, 16, 0, 16 },  /* Unsupported AES-MAC hash selector. */
+        { 2, 2, 0xa, 16, 0, 16 },  /* Unsupported engine route. */
+    };
+
+    gcm_init(q, zero, zero);
+    for (unsigned i = 0; i < G_N_ELEMENTS(invalid); i++) {
+        qtest_writel(q, CC + 0xa08, UINT32_MAX);
+        qtest_writel(q, CC + 0x900, invalid[i].engine);
+        qtest_writel(q, CC + 0x6a4, invalid[i].select);
+        qtest_writel(q, CC + 0x4c0, invalid[i].control);
+        qtest_writel(q, CC + 0x4bc, invalid[i].remain);
+        qtest_writel(q, CC + 0xd2c, invalid[i].outlen);
+        qtest_writel(q, DST, 0xdeadbeef);
+        qtest_writel(q, CC + 0xc2c, invalid[i].len);
+        g_assert_cmphex(qtest_readl(q, CC + 0xa00), ==, 0x100);
+        g_assert_cmphex(qtest_readl(q, DST), ==, 0xdeadbeef);
+        g_assert_cmphex(qtest_readl(q, CC + 0x970), ==, 0);
+    }
+    gcm_init(q, zero, zero);
+    qtest_writel(q, CC + 0x970, 0x12345678);
+    qtest_writel(q, CC + 0x984, 1);
+    g_assert_cmphex(qtest_readl(q, CC + 0x970), ==, 0x12345678);
+    g_assert_cmphex(qtest_readl(q, CC + 0x960), ==, 0);
+    g_assert_cmphex(qtest_readl(q, CC + 0x984), ==, 0);
+    g_assert_cmphex(qtest_readl(q, CC + 0x6a4), ==, 0);
+    qtest_writel(q, CC + 0x980, UINT32_MAX);
+    g_assert_cmphex(qtest_readl(q, CC + 0x980), ==, 0);
+    qtest_system_reset(q);
+    g_assert_cmphex(qtest_readl(q, CC + 0x970), ==, 0);
+    g_assert_cmphex(qtest_readl(q, CC + 0xa84), ==, 0);
+    qtest_quit(q);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
+    qtest_add_func("zena-rse-crypto/gcm", gcm);
+    qtest_add_func("zena-rse-crypto/gcm-errors", gcm_errors);
+    qtest_add_func("zena-rse-crypto/chacha", chacha);
+    qtest_add_func("zena-rse-crypto/chacha-control", chacha_control);
     qtest_add_func("zena-rse-crypto/sha256", sha256);
     qtest_add_func("zena-rse-crypto/aes", aes);
     qtest_add_func("zena-rse-crypto/cmac", cmac);

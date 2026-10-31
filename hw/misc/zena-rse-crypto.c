@@ -28,6 +28,14 @@
 #define EHR 0x114
 #define RNG_ENABLE 0x12c
 #define RNG_RESET 0x140
+#define CHACHA_CTL 0x380
+#define CHACHA_KEY 0x388
+#define CHACHA_IV 0x3a8
+#define CHACHA_CTR_LO 0x3b8
+#define CHACHA_CTR_HI 0x3bc
+#define CHACHA_RESET 0x3c0
+#define CHACHA_POLY_KEY 0x3c4
+#define CHACHA_ORDER 0x3e4
 #define AES_KEY0 0x400
 #define AES_IV 0x440
 #define AES_CTR 0x460
@@ -37,11 +45,16 @@
 #define HASH_H 0x640
 #define HASH_AUTO 0x684
 #define HASH_XOR 0x688
+#define HASH_SEL 0x6a4
 #define HASH_CTL 0x7c0
 #define HASH_PAD 0x7c8
 #define HASH_LEN0 0x7cc
 #define HASH_LEN1 0x7d0
 #define ENGINE 0x900
+#define GHASH_KEY 0x960
+#define GHASH_IV 0x970
+#define GHASH_BUSY 0x980
+#define GHASH_INIT 0x984
 #define IRR 0xa00
 #define IMR 0xa04
 #define ICR 0xa08
@@ -64,6 +77,8 @@ struct ZenaRSECryptoState {
     qemu_irq integrity_alarm;
     uint32_t regs[CC_SIZE / 4];
     ZenaRSEPKAState pka;
+    uint8_t chacha_block[64];
+    unsigned chacha_used;
     uint8_t hash_block[64];
     uint32_t hash_used;
     bool hash_final;
@@ -248,6 +263,96 @@ static void cmac_finish(ZenaRSECryptoState *s)
     s->cmac_final = true;
 }
 
+/* RFC 8439, section 2.3. The register layout also supports 64-bit nonces. */
+static void chacha_quarter(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d)
+{
+    *a += *b;
+    *d = rol32(*d ^ *a, 16);
+    *c += *d;
+    *b = rol32(*b ^ *c, 12);
+    *a += *b;
+    *d = rol32(*d ^ *a, 8);
+    *c += *d;
+    *b = rol32(*b ^ *c, 7);
+}
+
+static void chacha_block(ZenaRSECryptoState *s)
+{
+    uint32_t initial[16] = { 0x61707865, 0x3320646e,
+                            0x79622d32, 0x6b206574 };
+    uint32_t x[16];
+
+    memcpy(initial + 4, &R(s, CHACHA_KEY), 32);
+    initial[12] = R(s, CHACHA_CTR_LO);
+    initial[13] = R(s, CHACHA_CTR_HI);
+    initial[14] = R(s, CHACHA_IV);
+    initial[15] = R(s, CHACHA_IV + 4);
+    memcpy(x, initial, sizeof(x));
+    for (unsigned i = 0; i < 10; i++) {
+        for (unsigned j = 0; j < 4; j++) {
+            chacha_quarter(&x[j], &x[j + 4], &x[j + 8], &x[j + 12]);
+        }
+        for (unsigned j = 0; j < 4; j++) {
+            chacha_quarter(&x[j], &x[4 + (j + 1) % 4],
+                          &x[8 + (j + 2) % 4], &x[12 + (j + 3) % 4]);
+        }
+    }
+    for (unsigned i = 0; i < 16; i++) {
+        stl_le_p(s->chacha_block + 4 * i, x[i] + initial[i]);
+    }
+    if ((R(s, CHACHA_CTL) & BIT(2)) && !initial[12] &&
+        ((R(s, CHACHA_CTL) & BIT(10)) || !initial[13])) {
+        for (unsigned i = 0; i < 8; i++) {
+            R(s, CHACHA_POLY_KEY + 4 * i) = ldl_le_p(s->chacha_block + 4 * i);
+        }
+    }
+    s->chacha_used = 0;
+}
+
+static void chacha_update(ZenaRSECryptoState *s, const uint8_t *in,
+                           uint8_t *out, unsigned len)
+{
+    for (unsigned i = 0; i < len; i++) {
+        if (s->chacha_used == sizeof(s->chacha_block)) {
+            chacha_block(s);
+        }
+        out[i] = in[i] ^ s->chacha_block[s->chacha_used++];
+        if (s->chacha_used == sizeof(s->chacha_block) &&
+            ++R(s, CHACHA_CTR_LO) == 0 && !(R(s, CHACHA_CTL) & BIT(10))) {
+            R(s, CHACHA_CTR_HI)++;
+        }
+    }
+}
+
+/* SP 800-38D algorithm 1, polynomial x^128 + x^7 + x^2 + x + 1. */
+static void ghash_block(ZenaRSECryptoState *s, const uint8_t *data,
+                         unsigned len)
+{
+    uint8_t x[16], v[16], z[16] = { 0 };
+
+    get_iv(s, GHASH_IV, x);
+    get_iv(s, GHASH_KEY, v);
+    for (unsigned i = 0; i < len; i++) {
+        x[i] ^= data[i];
+    }
+    for (unsigned bit = 0; bit < 128; bit++) {
+        bool low = v[15] & 1;
+
+        if (x[bit / 8] & (0x80 >> (bit % 8))) {
+            for (unsigned i = 0; i < 16; i++) {
+                z[i] ^= v[i];
+            }
+        }
+        for (int i = 15; i >= 0; i--) {
+            v[i] = (v[i] >> 1) | (i ? v[i - 1] << 7 : 0);
+        }
+        if (low) {
+            v[0] ^= 0xe1;
+        }
+    }
+    put_iv(s, GHASH_IV, z);
+}
+
 static bool crypto_dma(ZenaRSECryptoState *s)
 {
     uint32_t engine = R(s, ENGINE) & 0x1f;
@@ -256,6 +361,9 @@ static bool crypto_dma(ZenaRSECryptoState *s)
     uint32_t len = R(s, DIN_LEN);
     AES_KEY key;
     bool decrypt = R(s, AES_CTL) & 1;
+    bool gcm = engine == 3 || engine == 10;
+    bool aes = engine == 1 || gcm;
+    bool ghash = R(s, HASH_SEL) == 2;
     uint8_t in[64], out[64], iv[16];
     MemTxAttrs attrs = {
         .secure = !(R(s, 0xb0c) & 1),
@@ -265,14 +373,27 @@ static bool crypto_dma(ZenaRSECryptoState *s)
     attrs.space = arm_secure_to_space(attrs.secure);
 
     /* Bound synchronous work even if malformed firmware supplies a huge DMA. */
-    if (len > 16 * 1024 * 1024 || (engine != 0 && engine != 1 && engine != 7)) {
+    if (len > 16 * 1024 * 1024 ||
+        (engine != 0 && engine != 1 && engine != 7 && engine != 16 && !gcm)) {
         return false;
     }
-    if (engine == 7 && ((R(s, HASH_CTL) & 0xf) != 2 &&
+    /* TF-M uses ChaCha20 with a 256-bit key and native little-endian data. */
+    if (engine == 16 && ((R(s, CHACHA_CTL) & ~0x606) ||
+                         R(s, CHACHA_ORDER))) {
+        return false;
+    }
+    if (gcm && (!ghash || mode != 2 ||
+        ((len & 15) && R(s, AES_REMAIN) != (len & 15)))) {
+        return false;
+    }
+    if (engine == 7 && (ghash ? (len & 15) : R(s, HASH_SEL) != 0)) {
+        return false;
+    }
+    if (engine == 7 && !ghash && ((R(s, HASH_CTL) & 0xf) != 2 &&
                        (R(s, HASH_CTL) & 0xf) != 10)) {
         return false;
     }
-    if (engine == 1) {
+    if (aes) {
         if (!aes_key(s, &key, decrypt && mode < 2) ||
             (mode != 0 && mode != 1 && mode != 2 && mode != 3 && mode != 7)) {
             return false;
@@ -282,16 +403,19 @@ static bool crypto_dma(ZenaRSECryptoState *s)
         }
         get_iv(s, mode == 2 ? AES_CTR : AES_IV, iv);
     }
-    if ((engine == 0 || (engine == 1 && mode < 3)) &&
+    if ((engine == 0 || engine == 16 || gcm || (engine == 1 && mode < 3)) &&
         len > R(s, DOUT_LEN)) {
         return false;
     }
     while (len) {
-        unsigned n = MIN(len, engine == 7 ? 64 : 16);
+        unsigned n = MIN(len,
+                         (engine == 7 && !ghash) || engine == 16 ? 64 : 16);
         if (address_space_read(&s->as, src, attrs, in, n) != MEMTX_OK) {
             return false;
         }
-        if (engine == 7) {
+        if (engine == 7 && ghash) {
+            ghash_block(s, in, n);
+        } else if (engine == 7) {
             for (unsigned i = 0; i < n; i++) {
                 in[i] ^= R(s, HASH_XOR) >> (8 * (i % 4));
             }
@@ -301,15 +425,19 @@ static bool crypto_dma(ZenaRSECryptoState *s)
         } else if (engine == 1 && mode == 3) {
             mac_block(s, &key, in);
         } else {
-            if (engine == 0) {
+            if (engine == 16) {
+                chacha_update(s, in, out, n);
+            } else if (engine == 0) {
                 memcpy(out, in, n);
             } else if (mode == 2) {
+                int first = (R(s, AES_CTL) & 2) ? 12 : 0;
+
                 AES_encrypt(iv, out, &key);
                 for (unsigned i = 0; i < n; i++) {
                     out[i] ^= in[i];
                 }
-                for (int i = 15; i >= 0 && ++iv[i] == 0; i--) {
-                    /* Propagate the big-endian counter carry. */
+                for (int i = 15; i >= first && ++iv[i] == 0; i--) {
+                    /* GCTR increments only the low 32 bits (inc32). */
                 }
             } else if (decrypt) {
                 AES_decrypt(in, out, &key);
@@ -330,6 +458,10 @@ static bool crypto_dma(ZenaRSECryptoState *s)
                     memcpy(iv, out, 16);
                 }
             }
+            if (gcm) {
+                /* Encryption hashes output; decryption hashes ciphertext. */
+                ghash_block(s, engine == 10 ? out : in, n);
+            }
             if (address_space_write(&s->as, dst, attrs, out, n) != MEMTX_OK) {
                 return false;
             }
@@ -338,10 +470,10 @@ static bool crypto_dma(ZenaRSECryptoState *s)
         src += n;
         len -= n;
     }
-    if (engine == 7 && R(s, HASH_AUTO) & 1) {
+    if (engine == 7 && !ghash && R(s, HASH_AUTO) & 1) {
         sha_finish(s);
     }
-    if (engine == 1 && (mode == 1 || mode == 2)) {
+    if (aes && (mode == 1 || mode == 2)) {
         put_iv(s, mode == 2 ? AES_CTR : AES_IV, iv);
     }
     return true;
@@ -368,9 +500,12 @@ static MemTxResult crypto_read(void *opaque, hwaddr addr, uint64_t *value,
     if (!attrs.unspecified && !attrs.secure) {
         return MEMTX_ERROR;
     }
-    if ((addr >= AES_KEY0 && addr < AES_KEY0 + 0x40) ||
+    if ((addr >= CHACHA_KEY && addr < CHACHA_IV) ||
+        addr == CHACHA_RESET || addr == GHASH_INIT || addr == HASH_SEL ||
+        (addr >= GHASH_KEY && addr < GHASH_IV) ||
+        (addr >= AES_KEY0 && addr < AES_KEY0 + 0x40) ||
         (addr >= 0x1f18 && addr <= 0x1f28)) {
-        /* AES key banks and NVM shadow key registers are write-only. */
+        /* Key banks and NVM shadow key registers are write-only. */
         *value = 0;
     } else {
         *value = addr < 0x100 ? zena_rse_pka_read(&s->pka, addr) : R(s, addr);
@@ -395,6 +530,11 @@ static bool crypto_readonly(hwaddr addr)
     case 0x1b8: /* RNG_BUSY */
     case 0x1c0: /* RNG_VERSION */
     case 0x1dc: /* RNG_DMA_STATUS */
+    case 0x384: /* CHACHA_VERSION */
+    case 0x3b0: /* CHACHA_BUSY */
+    case 0x3b4: /* CHACHA_HW_FLAGS */
+    case CHACHA_POLY_KEY ... CHACHA_POLY_KEY + 28:
+    case 0x3e8: /* CHACHA_DEBUG */
     case 0x470: /* AES_BUSY */
     case 0x4c8: /* AES_HW_FLAGS */
     case 0x4f8: /* AES_DFA_ERR_STATUS */
@@ -402,6 +542,7 @@ static bool crypto_readonly(hwaddr addr)
     case 0x7b0: /* HASH_VERSION */
     case 0x7dc: /* HASH_PARAM */
     case 0x824: /* CLK_STATUS */
+    case GHASH_BUSY:
     case 0x910: /* CRYPTO_BUSY */
     case 0x91c: /* HASH_BUSY */
     case IRR:
@@ -465,6 +606,32 @@ static MemTxResult crypto_write(void *opaque, hwaddr addr, uint64_t value,
     case ICR:
         R(s, IRR) &= ~v;
         break;
+    case CHACHA_CTL:
+        R(s, addr) = v & 0x63f;
+        if (v & BIT(1)) {
+            s->chacha_used = sizeof(s->chacha_block);
+            if (v & BIT(9)) {
+                R(s, CHACHA_CTR_LO) = 0;
+                if (!(v & BIT(10))) {
+                    R(s, CHACHA_CTR_HI) = 0;
+                }
+            }
+        }
+        break;
+    case CHACHA_RESET:
+        if (v & 1) {
+            memset(&R(s, CHACHA_KEY), 0, 32);
+            memset(&R(s, CHACHA_POLY_KEY), 0, 32);
+            R(s, CHACHA_IV) = R(s, CHACHA_IV + 4) = 0;
+            R(s, CHACHA_CTL) = R(s, CHACHA_ORDER) = 0;
+            R(s, CHACHA_CTR_LO) = R(s, CHACHA_CTR_HI) = 0;
+            memset(s->chacha_block, 0, sizeof(s->chacha_block));
+            s->chacha_used = sizeof(s->chacha_block);
+        }
+        break;
+    case GHASH_INIT:
+        /* The multiplier uses the programmed key; IV is separately writable. */
+        break;
     case HASH_CTL:
         R(s, addr) = v;
         s->hash_used = 0;
@@ -501,6 +668,9 @@ static MemTxResult crypto_write(void *opaque, hwaddr addr, uint64_t value,
         if (crypto_dma(s)) {
             R(s, IRR) |= DMA_DONE | DMA_DIN;
             if ((R(s, ENGINE) & 0x1f) == 0 ||
+                (R(s, ENGINE) & 0x1f) == 16 ||
+                (R(s, ENGINE) & 0x1f) == 3 ||
+                (R(s, ENGINE) & 0x1f) == 10 ||
                 ((R(s, ENGINE) & 0x1f) == 1 &&
                  ((R(s, AES_CTL) >> 2) & 7) < 3)) {
                 R(s, IRR) |= DMA_DOUT;
@@ -721,6 +891,8 @@ static void crypto_reset(Object *obj, ResetType type)
 {
     ZenaRSECryptoState *s = ZENA_RSE_CRYPTO(obj);
     memset(s->regs, 0, sizeof(s->regs));
+    memset(s->chacha_block, 0, sizeof(s->chacha_block));
+    s->chacha_used = sizeof(s->chacha_block);
     memset(s->hash_block, 0, sizeof(s->hash_block));
     memset(s->cmac_block, 0, sizeof(s->cmac_block));
     memset(s->tram_key, 0, sizeof(s->tram_key));
@@ -737,7 +909,7 @@ static void crypto_reset(Object *obj, ResetType type)
     R(s, 0xa28) = BIT(30) | BIT(28) | BIT(25) | BIT(22) | BIT(21) |
                    BIT(17) | BIT(15) | BIT(11);
     R(s, 0xa7c) = R(s, 0xa90) = 1;
-    R(s, 0xa84) = R(s, 0xa88) = 1; /* No GHASH or ChaCha engine. */
+    R(s, 0x384) = R(s, 0x3b4) = 1; /* ChaCha version and presence. */
     R(s, 0xc50) = R(s, 0xd50) = 1;
     R(s, 0xfe0) = 0xc1;
     R(s, 0xfe4) = 0xb0;
