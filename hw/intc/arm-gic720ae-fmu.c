@@ -1,8 +1,8 @@
 /*
- * GIC-720AE software-visible Fault Management Unit.
+ * GIC-720AE and MHU-320AE software-visible Fault Management Unit.
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
- * Arm TRM 102666/0201, FMU register summary and Functional safety/FMU.
+ * Arm TRMs 102666/0201 and 107612/0001, FMU registers and mechanism IDs.
  * Software injection models error reporting, not the physical protection
  * mechanism. Protection-specific diagnostic pages, power transitions and
  * timeout clocks are not modeled.
@@ -52,6 +52,7 @@ struct ARMGIC720AEFMUState {
     qemu_irq cri;
     qemu_irq eri;
     uint32_t present_mask;
+    uint32_t mhu_profile;
     uint32_t gci_count;
     uint32_t ctlr[FMU_RECORDS];
     uint64_t status[FMU_RECORDS];
@@ -74,11 +75,13 @@ static FMUBlock *fmu_block(ARMGIC720AEFMUState *s, unsigned type, unsigned id)
     return &s->block[type == 3 ? 5 + id : (type < 3 ? type : type - 1)];
 }
 
-static unsigned fmu_max_protid(unsigned type)
+static unsigned fmu_max_protid(ARMGIC720AEFMUState *s, unsigned type)
 {
     static const uint8_t maximum[] = { 76, 10, 12, 37, 24, 14 };
 
-    return maximum[type];
+    static const uint8_t mhu_maximum[] = { 21, 30, 14 };
+
+    return s->mhu_profile ? mhu_maximum[type] : maximum[type];
 }
 
 static void fmu_update_irq(ARMGIC720AEFMUState *s)
@@ -108,7 +111,7 @@ static void fmu_update_wire(ARMGIC720AEFMUState *s, unsigned type)
         if (!b->wire) {
             continue;
         }
-        for (unsigned p = 1; p <= fmu_max_protid(type); p++) {
+        for (unsigned p = 1; p <= fmu_max_protid(s, type); p++) {
             unsigned n = 2 * type + !(b->fault[p] & FAULT_CRITICAL);
 
             if ((b->fault[p] & FAULT_ACTIVE) && (s->ctlr[n] & 2)) {
@@ -160,7 +163,7 @@ static void fmu_resend(ARMGIC720AEFMUState *s, unsigned type, unsigned id)
 {
     FMUBlock *b = fmu_block(s, type, id);
 
-    for (unsigned p = 1; p <= fmu_max_protid(type); p++) {
+    for (unsigned p = 1; p <= fmu_max_protid(s, type); p++) {
         if (b->fault[p] & FAULT_ACTIVE) {
             fmu_report(s, type, id, p);
         }
@@ -236,7 +239,8 @@ static uint64_t fmu_read(ARMGIC720AEFMUState *s, hwaddr offset)
         return value;
     }
     case 0xe10:
-        return 0x49a0043b;
+        return s->mhu_profile ? ((0x49b + s->mhu_profile) << 20) | 0x43b :
+                                0x49a0043b;
     case 0xf10:
         return s->wdata;
     case 0xf1c:
@@ -248,11 +252,11 @@ static uint64_t fmu_read(ARMGIC720AEFMUState *s, hwaddr offset)
     case 0xf2c:
         return s->fctlr;
     case 0xfc8:
-        return 12;
+        return s->mhu_profile ? 6 : 12;
     case 0xfd0:
         return 4;
     case 0xfe0:
-        return 0x9a;
+        return s->mhu_profile ? 0x9b + s->mhu_profile : 0x9a;
     case 0xfe4:
         return 0xb4;
     case 0xfe8:
@@ -281,7 +285,7 @@ static void fmu_command(ARMGIC720AEFMUState *s, hwaddr offset, uint32_t value)
     if (type >= FMU_TYPES || !fmu_count(s, type) ||
         id >= fmu_count(s, type)) {
         s->command_status |= 8;
-        fmu_error(s, 5, 0, 11, false);
+        fmu_error(s, s->mhu_profile ? 2 : 5, 0, 11, false);
         return;
     }
     if (offset == 0xf28) {
@@ -297,10 +301,10 @@ static void fmu_command(ARMGIC720AEFMUState *s, hwaddr offset, uint32_t value)
         s->command_status = (type << 28) | ((id - 1) << 16);
         return;
     }
-    if (!prot || (prot != 255 && prot > fmu_max_protid(type))) {
+    if (!prot || (prot != 255 && prot > fmu_max_protid(s, type))) {
         s->command_status |= 16;
         if (!prot) {
-            fmu_error(s, 5, 0, 11, false);
+            fmu_error(s, s->mhu_profile ? 2 : 5, 0, 11, false);
         }
         return;
     }
@@ -338,7 +342,7 @@ static MemTxResult fmu_read_attrs(void *opaque, hwaddr offset, uint64_t *value,
     ARMGIC720AEFMUState *s = opaque;
 
     if (!attrs.secure && !attrs.unspecified) {
-        fmu_error(s, 5, 0, 9, false);
+        fmu_error(s, s->mhu_profile ? 2 : 5, 0, 9, false);
         *value = 0;
     } else {
         *value = fmu_read(s, offset & ~3ULL) >> ((offset & 3) * 8);
@@ -356,18 +360,18 @@ static MemTxResult fmu_write_attrs(void *opaque, hwaddr offset, uint64_t value,
     bool unlocked = s->unlocked;
 
     if (!attrs.secure && !attrs.unspecified) {
-        fmu_error(s, 5, 0, 9, false);
+        fmu_error(s, s->mhu_profile ? 2 : 5, 0, 9, false);
         return MEMTX_OK;
     }
     if (offset == 0xf20) {
         s->unlocked = size == 4 && (value & 0xff) == 0xbe;
         if (size != 4) {
-            fmu_error(s, 5, 0, 12, false);
+            fmu_error(s, s->mhu_profile ? 2 : 5, 0, 12, false);
         }
         return MEMTX_OK;
     }
     if (size != 4 || (offset & 3)) {
-        fmu_error(s, 5, 0, 12, false);
+        fmu_error(s, s->mhu_profile ? 2 : 5, 0, 12, false);
         return MEMTX_OK;
     }
     if (!high) {
@@ -378,7 +382,7 @@ static MemTxResult fmu_write_attrs(void *opaque, hwaddr offset, uint64_t value,
         return MEMTX_OK;
     }
     if (!unlocked) {
-        fmu_error(s, 5, 0, 8, false);
+        fmu_error(s, s->mhu_profile ? 2 : 5, 0, 8, false);
         return MEMTX_OK;
     }
     if (n < FMU_RECORDS &&
@@ -411,7 +415,7 @@ static MemTxResult fmu_write_attrs(void *opaque, hwaddr offset, uint64_t value,
             s->fctlr = value & 5;
             break;
         default:
-            fmu_error(s, 5, 0, 10, false);
+            fmu_error(s, s->mhu_profile ? 2 : 5, 0, 10, false);
             break;
         }
     }
@@ -432,7 +436,15 @@ static void fmu_reset_hold(Object *obj, ResetType type)
             b->wire = true;
             memset(b->enabled, 1, sizeof(b->enabled));
             memset(b->critical, 1, sizeof(b->critical));
-            if (t == 0) {
+            if (s->mhu_profile) {
+                if (t == 0) {
+                    b->critical[17] = b->critical[18] = 0;
+                } else if (t == 1) {
+                    for (unsigned p = 17; p <= 26; p += 3) {
+                        b->critical[p] = b->critical[p + 1] = 0;
+                    }
+                }
+            } else if (t == 0) {
                 for (unsigned p = 24; p <= 69; p += 3) {
                     b->critical[p] = 0;
                 }
@@ -462,7 +474,7 @@ static int fmu_post_load(void *opaque, int version_id)
     for (unsigned n = 0; n < FMU_RECORDS; n++) {
         if ((s->status[n] & ST_V) &&
             (extract64(s->status[n], 32, 12) >= fmu_count(s, n / 2) ||
-             extract64(s->status[n], 8, 8) > fmu_max_protid(n / 2))) {
+             extract64(s->status[n], 8, 8) > fmu_max_protid(s, n / 2))) {
             return -EINVAL;
         }
     }
@@ -479,6 +491,22 @@ static const VMStateDescription vmstate_fmu_block = {
         VMSTATE_UINT8_ARRAY(critical, FMUBlock, FMU_PROTECTIONS),
         VMSTATE_UINT8_ARRAY(fault, FMUBlock, FMU_PROTECTIONS),
         VMSTATE_BOOL(wire, FMUBlock),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static bool fmu_mhu_needed(void *opaque)
+{
+    return ARM_GIC720AE_FMU(opaque)->mhu_profile != 0;
+}
+
+static const VMStateDescription vmstate_fmu_mhu = {
+    .name = TYPE_ARM_GIC720AE_FMU "/mhu-profile",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = fmu_mhu_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_EQUAL(mhu_profile, ARMGIC720AEFMUState),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -501,6 +529,10 @@ static const VMStateDescription vmstate_fmu = {
         VMSTATE_UINT32(wdata, ARMGIC720AEFMUState),
         VMSTATE_BOOL(unlocked, ARMGIC720AEFMUState),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_fmu_mhu,
+        NULL
     },
 };
 
@@ -528,6 +560,14 @@ static void fmu_realize(DeviceState *dev, Error **errp)
 {
     ARMGIC720AEFMUState *s = ARM_GIC720AE_FMU(dev);
 
+    if (s->mhu_profile) {
+        if (s->mhu_profile > 2) {
+            error_setg(errp, "MHU FMU profile must be 1 (sender) "
+                       "or 2 (receiver)");
+        }
+        s->present_mask = 7;
+        return;
+    }
     if ((s->present_mask & ~0x3f) || !(s->present_mask & (1U << 5)) ||
         s->gci_count < 1 || s->gci_count > FMU_MAX_GCI) {
         error_setg(errp, "FMU requires present-mask within 0x3f including FMU "
@@ -536,6 +576,7 @@ static void fmu_realize(DeviceState *dev, Error **errp)
 }
 
 static const Property fmu_properties[] = {
+    DEFINE_PROP_UINT32("mhu-profile", ARMGIC720AEFMUState, mhu_profile, 0),
     DEFINE_PROP_UINT32("present-mask", ARMGIC720AEFMUState, present_mask, 0x3f),
     DEFINE_PROP_UINT32("gci-count", ARMGIC720AEFMUState, gci_count, 1),
 };

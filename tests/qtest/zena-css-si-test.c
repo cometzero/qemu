@@ -180,7 +180,9 @@ static void management_view(void)
 static void fmu_write(QTestState *q, uint64_t base, unsigned offset,
                       uint32_t value)
 {
-    qtest_writel(q, base + (base == GIC_FMU ? 0xf20 : 0x8bfc), 0xbe);
+    unsigned key = base >= FMU0 && base <= FMU4 ? 0x8bfc : 0xf20;
+
+    qtest_writel(q, base + key, 0xbe);
     qtest_writel(q, base + offset, value);
 }
 
@@ -208,6 +210,10 @@ static void fmu_hierarchy(void)
     g_assert_cmphex(qtest_readl(q, FMU0 + 6 * 64 + 0x10), ==, 0x40081001);
     g_assert_cmphex(qtest_readl(q, FMU4 + 0xe018), ==, 1U << 12);
     g_assert_cmphex(qtest_readl(q, FMU0 + 0xe000), ==, 1U << 6);
+    /* GIC status acknowledgement requires W1C V together with UE. */
+    fmu_write(q, GIC_FMU, 0x10, 1U << 29);
+    g_assert_cmphex(qtest_readl(q, GIC_FMU + 0x10) & (1U << 30),
+                    ==, 1U << 30);
     g_assert_cmphex(qtest_readl(q, CL0 + 0x210) & 3, ==, 1);
 
     fmu_write(q, GIC_FMU, 0xf04, 0x1800); /* GICD noncritical SM24. */
@@ -277,6 +283,71 @@ static void fmu_controls(void)
     g_assert_cmphex(qtest_readl(q, FMU4 + 0xe018), ==, 0);
     g_assert_cmphex(qtest_readl(q, FMU0 + 0xe000), ==, 0);
     g_assert_cmphex(qtest_readl(q, CL0 + 0x210) & 3, ==, 0);
+    qtest_quit(q);
+}
+
+static void fmu_ack_syndrome(void)
+{
+    QTestState *q = qtest_init("-M zena-css-si -nodefaults");
+    unsigned status = 64 + 0x10;
+    unsigned impdef = 0x8000 + 8;
+
+    qtest_irq_intercept_out_named(q, "/machine/si/fmu0", "sysbus-irq");
+    fmu_write(q, FMU0, impdef, 0x2180);
+    g_assert_true(qtest_get_irq(q, 1));
+    fmu_ack(q, FMU0, 1);
+    /* Reference SCP acknowledges IC before reading IERR for notification. */
+    g_assert_cmphex(qtest_readl(q, FMU0 + status), ==, 0x1001);
+    g_assert_cmphex(qtest_readl(q, FMU0 + 0xe000), ==, 0);
+    g_assert_false(qtest_get_irq(q, 1));
+
+    /* A new parity fault replaces the acknowledged syndrome. */
+    fmu_write(q, FMU0, impdef, 0x1180);
+    g_assert_cmphex(qtest_readl(q, FMU0 + status), ==, 0x60000801);
+    fmu_ack(q, FMU0, 1);
+    g_assert_cmphex(qtest_readl(q, FMU0 + status), ==, 0x801);
+    g_assert_false(qtest_get_irq(q, 1));
+    qtest_quit(q);
+}
+
+static void mhu_fmu_injection(void)
+{
+    static const uint64_t bases[] = {
+        0x321d0000, 0x321c0000, 0x32110000, 0x32100000, 0x32130000,
+        0x32120000, 0x32310000, 0x32300000, 0x32330000, 0x32320000,
+    };
+    QTestState *q = qtest_init("-M zena-css-si -nodefaults");
+
+    qtest_irq_intercept_out_named(q, "/machine/si/fmu0", "sysbus-irq");
+    for (unsigned i = 0; i < G_N_ELEMENTS(bases); i++) {
+        uint64_t base = bases[i];
+
+        g_assert_cmphex(qtest_readl(q, base + 0xfc8), ==, 6);
+        g_assert_cmphex(qtest_readl(q, base + 0xfe0), ==, i % 2 ? 0x9c : 0x9d);
+        g_assert_cmphex(qtest_readl(q, base + 6 * 64), ==, 0);
+        /* Injection records the fault, but reset CI/UI gates mask outputs. */
+        fmu_write(q, base, 0xf04, 0x20000200);
+        g_assert_cmphex(qtest_readl(q, base + 4 * 64 + 16) & 0x6000ff00,
+                        ==, 0x60000200);
+        g_assert_false(qtest_get_irq(q, 0));
+        fmu_write(q, base, 4 * 64 + 8, 0x2003);
+        g_assert_true(qtest_get_irq(q, 0));
+        fmu_write(q, base, 4 * 64 + 16, 0x20000000);
+        g_assert_true(qtest_get_irq(q, 0));
+        fmu_write(q, base, 4 * 64 + 16, 0x60000000);
+        fmu_ack(q, FMU4, 2 * i);
+        fmu_ack(q, FMU0, 6);
+        g_assert_false(qtest_get_irq(q, 0));
+
+        fmu_write(q, base, 5 * 64 + 8, 7);
+        fmu_write(q, base, 0xf08, 0x20000200);
+        fmu_write(q, base, 0xf04, 0x20000200);
+        g_assert_true(qtest_get_irq(q, 1));
+        fmu_write(q, base, 5 * 64 + 16, 0x60000000);
+        fmu_ack(q, FMU4, 2 * i + 1);
+        fmu_ack(q, FMU0, 7);
+        g_assert_false(qtest_get_irq(q, 1));
+    }
     qtest_quit(q);
 }
 
@@ -531,6 +602,8 @@ int main(int argc, char **argv)
     qtest_add_func("zena-css-si/fmu-hierarchy", fmu_hierarchy);
     qtest_add_func("zena-css-si/fmu-controls", fmu_controls);
     qtest_add_func("zena-css-si/fmu-partial-clear", fmu_partial_clear);
+    qtest_add_func("zena-css-si/fmu-ack-syndrome", fmu_ack_syndrome);
+    qtest_add_func("zena-css-si/mhu-fmu-injection", mhu_fmu_injection);
     qtest_add_func("zena-css-si/fmu-tree", fmu_tree);
     qtest_add_func("zena-css-si/dma64", dma64);
     qtest_add_func("zena-css-si/timer", timer);

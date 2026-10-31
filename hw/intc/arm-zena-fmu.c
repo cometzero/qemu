@@ -88,6 +88,9 @@ static void zena_fmu_error(ARMZenaFMUState *s, unsigned slot, uint32_t syndrome)
     if (slot == 383 && (s->status[slot] & ST_V)) {
         s->status[slot] |= ST_OF;
     }
+    if (!(s->status[slot] & ST_V)) {
+        s->status[slot] = 0;
+    }
     s->status[slot] |= ST_V | syndrome | 1 |
                        (critical ? ST_CI : ST_UE);
     zena_fmu_update(s);
@@ -224,7 +227,8 @@ static MemTxResult zena_fmu_write(void *opaque, hwaddr addr, uint64_t value,
             zena_fmu_error(s, slot, (value & 0x3000) >> 1);
             /* Clear injection never acknowledges a still-asserted source. */
             if ((value & 0xc) && !s->level[slot] && !s->injected[slot]) {
-                s->status[slot] = 0;
+                /* SCP reads the last syndrome after acknowledging injection. */
+                s->status[slot] &= 0x1fff;
             }
         } else {
             zena_fmu_error(s, slot, (value & 0xe00) >> 1);

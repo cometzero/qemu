@@ -841,6 +841,26 @@ static void si_create_fmu(ZenaSIDomain *s)
     sysbus_realize_and_unref(SYS_BUS_DEVICE(gic), &error_fatal);
     memory_region_add_subregion(s->root, 0x32020000,
         sysbus_mmio_get_region(SYS_BUS_DEVICE(gic), 0));
+    /* Reference SI0 config_fmu.c: paired MHU receiver/sender FMU pages. */
+    static const hwaddr mhu_base[] = {
+        0x321d0000, 0x321c0000, 0x32110000, 0x32100000, 0x32130000,
+        0x32120000, 0x32310000, 0x32300000, 0x32330000, 0x32320000,
+    };
+
+    for (unsigned i = 0; i < ARRAY_SIZE(mhu_base); i++) {
+        g_autofree char *name = g_strdup_printf("mhu-fmu%u", i);
+        DeviceState *mhu = qdev_new(TYPE_ARM_GIC720AE_FMU);
+
+        qdev_prop_set_uint32(mhu, "mhu-profile", i % 2 ? 1 : 2);
+        object_property_add_child(OBJECT(s), name, OBJECT(mhu));
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(mhu), &error_fatal);
+        memory_region_add_subregion(s->root, mhu_base[i],
+            sysbus_mmio_get_region(SYS_BUS_DEVICE(mhu), 0));
+        for (unsigned irq = 0; irq < 2; irq++) {
+            sysbus_connect_irq(SYS_BUS_DEVICE(mhu), irq,
+                qdev_get_gpio_in_named(fmu[4], "record", 2 * i + irq));
+        }
+    }
     for (unsigned i = 0; i < 2; i++) {
         sysbus_connect_irq(SYS_BUS_DEVICE(gic), i,
                            qdev_get_gpio_in(fmu[4], i));
