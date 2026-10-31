@@ -25,9 +25,13 @@
 #include "hw/dma/arm-dma350.h"
 #include "hw/cpu/cluster.h"
 #include "hw/char/pl011.h"
+#include "hw/timer/zena-smd-timer.h"
+#include "hw/misc/zena-ni710ae.h"
 #include "hw/intc/arm_gicv3.h"
 #include "hw/intc/arm-gic720ae-fmu.h"
 #include "hw/intc/arm-zena-fmu.h"
+#include "hw/misc/zena-ssu.h"
+#include "hw/core/split-irq.h"
 #include "hw/intc/gicv3_internal.h"
 #include "migration/blocker.h"
 #include "system/address-spaces.h"
@@ -81,22 +85,25 @@ struct ZenaSIDomain {
     ARMCPU *cpu[SI_CPUS];
     MemoryRegion ram[4], cpu_mem[2], cpu_alias[2], denied[2];
     MemoryRegion cl1_mem[4], cl1_alias[4], tcm[4][2];
+    MemoryRegion cl0_tcm[2], cl0_tcm_alias[2];
     AddressSpace cpu_as[2];
     MemoryRegion backend;
     AddressSpace backend_as;
     GICv3State *gic;
-    SIRegion views[3], timer_frame, timer_ctl, sysctl, ppu[5];
+    SIRegion views[3], sysctl, ppu[8], safety[2];
     MemoryRegion aliases[2];
     MemoryRegion *uart[2];
-    QEMUTimer *timer;
-    uint64_t cval, entry[2];
-    uint32_t timer_control, cntacr, cntnsar;
+    ZenaSMDTimer *timer;
+    uint64_t entry[2];
     uint32_t view_ctl[3], irq_enable[SI_IRQS / 32];
     uint8_t irq_view[SI_IRQS], cpu_view[SI_CPUS];
-    uint32_t ppu_state[5], safectlr;
+    uint32_t ppu_state[8], safectlr, memprotctlr, cpuhalt;
+    uint32_t ppu_policy[8], ppu_imr[8], ppu_isr[8], ppu_iesr[8];
+    bool ppu_key[2];
     uint32_t rvbar_lo[SI_CPUS], rvbar_hi[SI_CPUS];
     bool released[SI_CPUS];
     bool direct;
+    bool boot_hold;
     unsigned first_slot;
     bool initialized;
     char *firmware[2];
@@ -128,159 +135,11 @@ static const MemoryRegionOps si_denied_ops = {
     .valid.max_access_size = 8,
 };
 
-static uint64_t si_counter(void)
+void zena_si_set_counter(ZenaSIDomain *s, ZenaSMDCounter *counter)
 {
-    /* Match the CPU generic counter's fixed epoch/period, including reset. */
-    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) /
-           (NANOSECONDS_PER_SECOND / SI_HZ);
+    assert(s->initialized && s->boot_hold);
+    zena_smd_timer_set_counter(s->timer, counter);
 }
-
-static bool si_timer_pending(ZenaSIDomain *s)
-{
-    return (s->timer_control & 1) && si_counter() >= s->cval;
-}
-
-static void si_timer_update(void *opaque)
-{
-    ZenaSIDomain *s = opaque;
-
-    timer_del(s->timer);
-    qemu_set_irq(qdev_get_gpio_in(DEVICE(s->gic), 34 - 32),
-                 si_timer_pending(s) && !(s->timer_control & 2));
-    if ((s->timer_control & 1) && !si_timer_pending(s) &&
-        s->cval <= INT64_MAX / 10) {
-        timer_mod_ns(s->timer, s->cval * 10);
-    }
-}
-
-static MemTxResult si_timer_read(void *opaque, hwaddr addr, uint64_t *value,
-                                unsigned size, MemTxAttrs attrs)
-{
-    SIRegion *r = opaque;
-    ZenaSIDomain *s = r->s;
-
-    *value = 0;
-    if (size == 8 && (r->index || (addr != 0 && addr != 0x20))) {
-        return MEMTX_ERROR;
-    }
-    if (r->index) {
-        switch (addr) {
-        case 0:
-            *value = SI_HZ;
-            break;
-        case 4:
-            *value = s->cntnsar;
-            break;
-        case 8:
-            *value = 1; /* Frame 0 physical timer only. */
-            break;
-        case 0x40:
-            *value = s->cntacr;
-            break;
-        default:
-            return MEMTX_ERROR;
-        }
-        return MEMTX_OK;
-    }
-    if (!attrs.unspecified && !attrs.secure && !(s->cntnsar & 1)) {
-        return MEMTX_ERROR;
-    }
-    if (!attrs.unspecified &&
-        !((addr < 8 && (s->cntacr & 1)) ||
-          (addr == 0x10 && (s->cntacr & 4)) ||
-          (addr >= 0x20 && (s->cntacr & 0x20)))) {
-        return MEMTX_ERROR;
-    }
-    switch (addr) {
-    case 0:
-        *value = size == 8 ? si_counter() : (uint32_t)si_counter();
-        break;
-    case 4:
-        *value = si_counter() >> 32;
-        break;
-    case 0x10:
-        *value = SI_HZ;
-        break;
-    case 0x20:
-        *value = size == 8 ? s->cval : (uint32_t)s->cval;
-        break;
-    case 0x24:
-        *value = s->cval >> 32;
-        break;
-    case 0x28:
-        *value = (uint32_t)(s->cval - si_counter());
-        break;
-    case 0x2c:
-        *value = s->timer_control | (si_timer_pending(s) << 2);
-        break;
-    default:
-        return MEMTX_ERROR;
-    }
-    return MEMTX_OK;
-}
-
-static MemTxResult si_timer_write(void *opaque, hwaddr addr, uint64_t value,
-                                 unsigned size, MemTxAttrs attrs)
-{
-    SIRegion *r = opaque;
-    ZenaSIDomain *s = r->s;
-
-    if (size == 8 && (r->index || addr != 0x20)) {
-        return MEMTX_ERROR;
-    }
-    if (r->index) {
-        if (!attrs.unspecified && !attrs.secure) {
-            return MEMTX_ERROR;
-        }
-        switch (addr) {
-        case 0:
-            return value == SI_HZ ? MEMTX_OK : MEMTX_ERROR;
-        case 4:
-            s->cntnsar = value & 1;
-            break;
-        case 0x40:
-            s->cntacr = value & 0x25;
-            break;
-        default:
-            return MEMTX_ERROR;
-        }
-        return MEMTX_OK;
-    }
-    if (!attrs.unspecified && !attrs.secure && !(s->cntnsar & 1)) {
-        return MEMTX_ERROR;
-    }
-    if (!attrs.unspecified && !(s->cntacr & 0x20)) {
-        return MEMTX_ERROR;
-    }
-    switch (addr) {
-    case 0x20:
-        s->cval = size == 8 ? value : deposit64(s->cval, 0, 32, value);
-        break;
-    case 0x24:
-        s->cval = deposit64(s->cval, 32, 32, value);
-        break;
-    case 0x28:
-        s->cval = si_counter() + (int32_t)value;
-        break;
-    case 0x2c:
-        s->timer_control = value & 3;
-        break;
-    default:
-        return MEMTX_ERROR;
-    }
-    si_timer_update(s);
-    return MEMTX_OK;
-}
-
-static const MemoryRegionOps si_timer_ops = {
-    .read_with_attrs = si_timer_read,
-    .write_with_attrs = si_timer_write,
-    .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid.min_access_size = 4,
-    .valid.max_access_size = 8,
-    .impl.min_access_size = 4,
-    .impl.max_access_size = 8,
-};
 
 static bool si_view_enabled(void *opaque, unsigned cpu, unsigned group)
 {
@@ -602,8 +461,18 @@ static void si_start_cpu(CPUState *cs, run_on_cpu_data data)
 
 static void si_release(ZenaSIDomain *s)
 {
-    for (unsigned i = 1; i < SI_CPUS; i++) {
-        if (s->ppu_state[0] == 8 && s->ppu_state[i] == 8 && !s->released[i]) {
+    for (unsigned i = s->first_slot; i < SI_CPUS; i++) {
+        unsigned cluster_ppu = i ? 0 : 6;
+        unsigned core_ppu = i ? i : 7;
+        unsigned halt_bit = i ? i + 7 : 0;
+
+        if (s->boot_hold && (s->ppu_state[5] != 8 ||
+                            (s->cpuhalt & (1U << halt_bit)))) {
+            continue;
+        }
+        if ((s->ppu_state[cluster_ppu] & 0xf) == 8 &&
+            (s->ppu_state[core_ppu] & 0xf) == 8 &&
+            !s->released[i]) {
             uint64_t vector = ((uint64_t)s->rvbar_lo[i] << 8) |
                               ((s->rvbar_hi[i] >> 26) << 2);
             s->released[i] = true;
@@ -613,19 +482,116 @@ static void si_release(ZenaSIDomain *s)
     }
 }
 
+static bool si_ppu_active(ZenaSIDomain *s, unsigned index)
+{
+    if (index == 0) {
+        for (unsigned i = 1; i < SI_CPUS; i++) {
+            if ((s->ppu_state[i] & 0xf) == 8) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return (s->ppu_state[index == 6 ? 7 : index] & 0xf) == 8;
+}
+
+static MemTxResult si_ppu_policy(ZenaSIDomain *s, unsigned index, uint32_t value)
+{
+    bool cluster = index == 0 || index == 6;
+    bool active = si_ppu_active(s, index);
+    unsigned mode = value & 0xf;
+    unsigned opmode = (value >> 16) & 0xf;
+    uint32_t old = s->ppu_state[index];
+
+    if ((!s->boot_hold && value != 8) || (value & ~0x010f110fU) ||
+        (mode != 0 && mode != 8) ||
+        (cluster ? opmode > 7 : opmode || (value & BIT(24)))) {
+        return MEMTX_ERROR;
+    }
+    /* shortcut: powered-core DEVACTIVE; add WFI hooks for dynamic idle. */
+    if ((value & BIT(8)) && active) {
+        mode = 8;
+    }
+    if (!mode && (cluster ? active :
+        s->released[index == 7 ? 0 : index])) {
+        return MEMTX_ERROR; /* Running CPU power-off is not implemented. */
+    }
+    s->ppu_policy[index] = value;
+    s->ppu_state[index] = mode | (value & 0x010f0100);
+    if ((value & 0x1100) == 0x1100 && !mode) {
+        s->ppu_state[index] |= BIT(12);
+        if (!(old & BIT(12))) {
+            s->ppu_isr[index] |= BIT(5) & ~s->ppu_imr[index];
+        }
+    }
+    if ((old & 0xf000f) != (s->ppu_state[index] & 0xf000f)) {
+        if (!(value & BIT(8))) {
+            s->ppu_isr[index] |= 3 & ~s->ppu_imr[index];
+        }
+        if ((old & 0xf) != mode &&
+            (((old & 0xf) == 8 && (s->ppu_iesr[index] & BIT(17))) ||
+             (mode == 8 && (s->ppu_iesr[index] & BIT(16))))) {
+            s->ppu_isr[index] |= BIT(16);
+        }
+    }
+    /* shortcut: polled status; wire PPU interrupt routes when specified. */
+    si_release(s);
+    return MEMTX_OK;
+}
+
 static MemTxResult si_control_read(void *opaque, hwaddr addr, uint64_t *value,
                                    unsigned size, MemTxAttrs attrs)
 {
     SIRegion *r = opaque;
     ZenaSIDomain *s = r->s;
 
-    *value = 0;
-    if (r->index != 99) {
-        if (addr == 0 || addr == 8) {
-            *value = s->ppu_state[r->index];
-            return MEMTX_OK;
-        }
+    if (r->index == 5 && !attrs.unspecified &&
+        (!attrs.secure || attrs.user)) {
         return MEMTX_ERROR;
+    }
+    *value = 0;
+    if (r->index >= 100) {
+        return addr == 0x60 ? MEMTX_OK : MEMTX_ERROR;
+    }
+
+    if (r->index != 99) {
+        switch (addr) {
+        case 0:
+            *value = s->ppu_policy[r->index];
+            break;
+        case 8:
+            *value = s->ppu_state[r->index];
+            break;
+        case 0x10:
+            *value = si_ppu_active(s, r->index) ? BIT(8) : 0;
+            break;
+        case 0x1c:
+            break;
+        case 0x30:
+            *value = s->ppu_imr[r->index];
+            break;
+        case 0x38:
+            *value = s->ppu_isr[r->index];
+            break;
+        case 0x40:
+            *value = s->ppu_iesr[r->index];
+            break;
+        case 0xfb0:
+            *value = BIT(16); /* Static ON in the development runtime. */
+            if (s->boot_hold && r->index != 5) {
+                *value |= BIT(28) | BIT(20) | BIT(8);
+                if (r->index == 0 || r->index == 6) {
+                    *value |= 7 << 4; /* FVP cluster operating modes. */
+                }
+            }
+            break;
+        case 0xfcc:
+            *value = 0x11; /* PPU architecture version 1.1. */
+            break;
+        default:
+            return MEMTX_ERROR;
+        }
+        return MEMTX_OK;
     }
     if (addr == 0x18 || addr == 0x1c) {
         *value = (addr & 4) ? s->rvbar_hi[0] : s->rvbar_lo[0];
@@ -641,6 +607,13 @@ static MemTxResult si_control_read(void *opaque, hwaddr addr, uint64_t *value,
     case 0x8:
         *value = 0x34;
         break;
+    case 0x10:
+    case 0x14:
+        if (!s->boot_hold) {
+            return MEMTX_ERROR; /* No CL0 TCM in the development runtime. */
+        }
+        *value = addr == 0x10 ? (SI_ITCM >> 8) | 1 : SI_DTCM >> 8;
+        break;
     case 0x40:
         *value = 0x0047773d;
         break;
@@ -648,7 +621,10 @@ static MemTxResult si_control_read(void *opaque, hwaddr addr, uint64_t *value,
         *value = 1; /* Cfg2 present. */
         break;
     case 0x300:
-        *value = 0; /* Released CPUs ignore subsequent CPUHALT. */
+        *value = s->cpuhalt;
+        break;
+    case 0x500:
+        *value = s->memprotctlr;
         break;
     case 0x600:
         *value = s->safectlr;
@@ -668,13 +644,65 @@ static MemTxResult si_control_write(void *opaque, hwaddr addr, uint64_t value,
     if (!attrs.unspecified && (!attrs.secure || attrs.user)) {
         return MEMTX_ERROR;
     }
-    if (r->index != 99) {
-        if (addr != 0 || value != 8) {
-            /* Runtime power-off/retention are unsupported. */
+    if (r->index >= 100) {
+        s->ppu_key[r->index - 100] = false;
+        if (addr != 0x60) {
             return MEMTX_ERROR;
         }
-        s->ppu_state[r->index] = 8;
+        s->ppu_key[r->index - 100] = (value & 0xff) == 0xba;
+        return MEMTX_OK;
+    }
+    if (r->index == 5) {
+        if (addr != 0 || (value != 0 && value != 5 && value != 8)) {
+            return MEMTX_ERROR;
+        }
+        /* Do not claim power removal from running CPUs in this boot subset. */
+        if (value != 8) {
+            for (unsigned i = s->first_slot; i < SI_CPUS; i++) {
+                if (s->released[i]) {
+                    return MEMTX_ERROR;
+                }
+            }
+        }
+        /* shortcut: synchronous policy changes; add timing for BIST validation. */
+        s->ppu_state[5] = value;
+        s->ppu_policy[5] = value;
         si_release(s);
+        return MEMTX_OK;
+    }
+    if (r->index != 99) {
+        if (s->boot_hold) {
+            unsigned cluster = r->index >= 6 ? 0 : 1;
+
+            if (!s->ppu_key[cluster]) {
+                return MEMTX_OK;
+            }
+            s->ppu_key[cluster] = false;
+        }
+        switch (addr) {
+        case 0:
+            return si_ppu_policy(s, r->index, value);
+        case 0x1c:
+            if (value != 1) {
+                return MEMTX_ERROR;
+            }
+            s->ppu_state[r->index] &= ~BIT(12);
+            break;
+        case 0x30:
+            s->ppu_imr[r->index] = value & 0x3f;
+            break;
+        case 0x38:
+            s->ppu_isr[r->index] &= ~(value & 0x7ff3f);
+            break;
+        case 0x40:
+            if (value & ~0x30000U) {
+                return MEMTX_ERROR;
+            }
+            s->ppu_iesr[r->index] = value;
+            break;
+        default:
+            return MEMTX_ERROR;
+        }
         return MEMTX_OK;
     }
     if (addr == 0x600) {
@@ -690,6 +718,15 @@ static MemTxResult si_control_write(void *opaque, hwaddr addr, uint64_t value,
         return MEMTX_OK;
     }
     if (addr == 0x300) {
+        if (s->boot_hold) {
+            s->cpuhalt = value & 0xf01;
+            si_release(s); /* CPUHALT only delays the first fetch after reset. */
+        }
+        return MEMTX_OK;
+    }
+    if (addr == 0x500) {
+        /* shortcut: error-free RAM; add ECC checking with fault injection. */
+        s->memprotctlr = value & 0x133;
         return MEMTX_OK;
     }
     return MEMTX_ERROR;
@@ -707,12 +744,9 @@ static void si_reset_hold(Object *obj, ResetType type)
 {
     ZenaSIDomain *s = ZENA_SI_DOMAIN(obj);
 
-    s->timer_control = 0;
-    s->cval = 0;
-    s->cntacr = 0x25;
-    s->cntnsar = 0;
-    si_timer_update(s);
     s->safectlr = 1; /* Standalone loader enables UART/debug. */
+    s->memprotctlr = 0x133; /* Cfg2: ROM, LM0/1 and SH1/2 protection. */
+    s->cpuhalt = 0;
     for (unsigned i = s->first_slot; i < 2; i++) {
         memory_region_set_enabled(s->uart[i], true);
     }
@@ -721,7 +755,16 @@ static void si_reset_hold(Object *obj, ResetType type)
     }
     for (unsigned i = 0; i < ARRAY_SIZE(s->ppu_state); i++) {
         s->ppu_state[i] = s->direct ? 8 : 0;
+        s->ppu_policy[i] = s->ppu_state[i];
+        s->ppu_imr[i] = 0x3a;
+        s->ppu_isr[i] = s->ppu_iesr[i] = 0;
     }
+    s->ppu_state[5] = s->boot_hold ? 0 : 8;
+    s->ppu_policy[5] = s->ppu_state[5];
+    if (s->boot_hold) {
+        s->ppu_policy[0] = s->ppu_policy[6] = 0x70000;
+    }
+    memset(s->ppu_key, 0, sizeof(s->ppu_key));
     memset(s->irq_enable, 0, sizeof(s->irq_enable));
     memset(s->irq_view, 1, sizeof(s->irq_view));
     s->irq_view[39] = 2;
@@ -737,7 +780,7 @@ static void si_reset_hold(Object *obj, ResetType type)
         s->cpu_view[i] = cluster + 1;
         s->rvbar_lo[i] = s->entry[cluster] >> 8;
         s->rvbar_hi[i] = (s->entry[cluster] & 0xfc) << 24;
-        s->released[i] = !cluster || s->direct;
+        s->released[i] = !s->boot_hold && (!cluster || s->direct);
         cpu_reset(cs);
         cpu_set_pc(cs, s->entry[cluster]);
         arm_set_cpu_power_state(s->cpu[i], s->released[i] ? PSCI_ON : PSCI_OFF);
@@ -776,6 +819,7 @@ static void si_region(ZenaSIDomain *s, SIRegion *r, unsigned index,
 static void si_create_fmu(ZenaSIDomain *s)
 {
     DeviceState *fmu[5];
+    DeviceState *ssu = zena_ssu_create(OBJECT(s), s->root);
     DeviceState *gic = qdev_new(TYPE_ARM_GIC720AE_FMU);
 
     for (unsigned i = 0; i < ARRAY_SIZE(fmu); i++) {
@@ -804,8 +848,17 @@ static void si_create_fmu(ZenaSIDomain *s)
             sysbus_connect_irq(SYS_BUS_DEVICE(fmu[child]), i,
                 qdev_get_gpio_in_named(fmu[0], "record", 2 * (child - 1) + i));
         }
+        g_autofree char *name = g_strdup_printf("fmu-root-irq%u", i);
+        DeviceState *split = qdev_new(TYPE_SPLIT_IRQ);
+
+        object_property_add_child(OBJECT(s), name, OBJECT(split));
+        qdev_prop_set_uint16(split, "num-lines", 2);
+        qdev_realize_and_unref(split, NULL, &error_fatal);
+        qdev_connect_gpio_out(split, 0,
+                              qdev_get_gpio_in(DEVICE(s->gic), 128 - 32 + i));
+        qdev_connect_gpio_out(split, 1, qdev_get_gpio_in(ssu, i));
         sysbus_connect_irq(SYS_BUS_DEVICE(fmu[0]), i,
-                           qdev_get_gpio_in(DEVICE(s->gic), 128 - 32 + i));
+                            qdev_get_gpio_in(split, 0));
     }
 }
 
@@ -842,7 +895,7 @@ static void si_load(ZenaSIDomain *s, unsigned cluster)
 
     s->entry[cluster] = base;
     if (!s->firmware[cluster]) {
-        if (!qtest_enabled()) {
+        if (!qtest_enabled() && !s->boot_hold) {
             error_report("zena-css-si requires a cl%u-firmware ELF file",
                          cluster);
             exit(1);
@@ -915,7 +968,8 @@ static void si_load(ZenaSIDomain *s, unsigned cluster)
 static ZenaSIDomain *si_create(Object *parent, MemoryRegion *root,
                               unsigned first_cpu_index, unsigned cluster_base,
                               unsigned serial_base, const char *scp,
-                              const char *zephyr, bool direct, bool cl1_only)
+                              const char *zephyr, bool direct, bool cl1_only,
+                              bool boot_hold)
 {
     ZenaSIDomain *s = ZENA_SI_DOMAIN(object_new(TYPE_ZENA_SI_DOMAIN));
     static const hwaddr ram_base[] = {
@@ -932,6 +986,7 @@ static ZenaSIDomain *si_create(Object *parent, MemoryRegion *root,
     object_unref(OBJECT(s));
     s->root = root;
     s->direct = direct;
+    s->boot_hold = boot_hold;
     s->first_slot = cl1_only ? 1 : 0;
     s->firmware[0] = g_strdup(scp);
     s->firmware[1] = g_strdup(zephyr);
@@ -970,6 +1025,25 @@ static ZenaSIDomain *si_create(Object *parent, MemoryRegion *root,
 
         s->cpu[i] = ARM_CPU(object_new(ARM_CPU_TYPE_NAME("cortex-r82ae")));
         object_property_add_child(OBJECT(clusters[c]), name, OBJECT(s->cpu[i]));
+        if (s->boot_hold && !i) {
+            static const hwaddr tcm_base[] = { SI_ITCM, SI_DTCM };
+
+            for (unsigned j = 0; j < 2; j++) {
+                const char *tcm_name = j ? "cl0-dtcm" : "cl0-itcm";
+
+                memory_region_init_ram_flags_nomigrate(&s->cl0_tcm[j],
+                    OBJECT(s), tcm_name, 32 * KiB, 0, &error_fatal);
+                memory_region_add_subregion(cpu_memory, tcm_base[j],
+                                            &s->cl0_tcm[j]);
+                memory_region_init_alias(&s->cl0_tcm_alias[j], OBJECT(s),
+                    tcm_name, &s->cl0_tcm[j], 0, 32 * KiB);
+                memory_region_add_subregion(root, tcm_base[j] + 0x10000000,
+                                            &s->cl0_tcm_alias[j]);
+                s->cpu[i]->r82_tcm_base[j] = tcm_base[j];
+            }
+            s->cpu[i]->r82_tcm_size = 32 * KiB;
+            s->cpu[i]->r82_cfgitcmen = true;
+        }
         if (cl1_only) {
             unsigned core = i - 1;
             static const hwaddr tcm_base[] = { SI_ITCM, SI_DTCM };
@@ -1008,7 +1082,7 @@ static ZenaSIDomain *si_create(Object *parent, MemoryRegion *root,
         object_property_set_int(OBJECT(s->cpu[i]), "cntfrq", SI_HZ,
                                 &error_fatal);
         object_property_set_bool(OBJECT(s->cpu[i]), "start-powered-off",
-                                 i && !s->direct, &error_fatal);
+                                 s->boot_hold || (i && !s->direct), &error_fatal);
         qdev_realize(DEVICE(s->cpu[i]), NULL, &error_fatal);
         assert(CPU(s->cpu[i])->cpu_index ==
                first_cpu_index + i - s->first_slot);
@@ -1082,17 +1156,37 @@ static ZenaSIDomain *si_create(Object *parent, MemoryRegion *root,
             memory_region_add_subregion(root, 0x170400000ULL, &s->aliases[0]);
         }
     }
-    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, si_timer_update, s);
-    si_region(s, &s->timer_frame, 0, &si_timer_ops, "si-timer",
-              0x2a720000, 0x10000);
-    si_region(s, &s->timer_ctl, 1, &si_timer_ops, "si-timer-control",
-              0x2a6f0000, 0x10000);
+    for (unsigned i = 0; i < 3; i++) {
+        static const hwaddr base[] = { 0x2a000000, 0x2a200000, 0x2a300000 };
+        g_autofree char *name = g_strdup_printf("ni710ae-%u", i);
+        DeviceState *ni = zena_ni710ae_create(OBJECT(s), name, i);
+
+        memory_region_add_subregion(root, base[i],
+                                    sysbus_mmio_get_region(SYS_BUS_DEVICE(ni),
+                                                           0));
+    }
+    s->timer = zena_smd_timer_create(OBJECT(s), "timer", 1, SI_HZ);
+    memory_region_add_subregion(root, 0x2a6f0000,
+        sysbus_mmio_get_region(SYS_BUS_DEVICE(s->timer), 0));
+    memory_region_add_subregion(root, 0x2a720000,
+        sysbus_mmio_get_region(SYS_BUS_DEVICE(s->timer), 1));
+    sysbus_connect_irq(SYS_BUS_DEVICE(s->timer), 0,
+                       qdev_get_gpio_in(DEVICE(s->gic), 34 - 32));
     if (!cl1_only) {
         memory_region_init_alias(&s->aliases[1], OBJECT(s), "cl0-timer-spp",
-                                 &s->timer_frame.mr, 0, 0x10000);
+                                 sysbus_mmio_get_region(SYS_BUS_DEVICE(s->timer), 1),
+                                 0, 0x10000);
         memory_region_add_subregion(root, 0x170720000ULL, &s->aliases[1]);
         si_region(s, &s->sysctl, 99, &si_control_ops, "si-system-control",
                   0x2a6b0000, 0x10000);
+        si_region(s, &s->ppu[5], 5, &si_control_ops, "si-systop-ppu",
+                  0x2a600000, 0x1000);
+        for (unsigned i = 0; i < 2; i++) {
+            si_region(s, &s->safety[i], 100 + i, &si_control_ops,
+                      "si-cluster-safety", 0x28080000 + i * 0x800000, 0x1000);
+            si_region(s, &s->ppu[6 + i], 6 + i, &si_control_ops,
+                      "si-cl0-ppu", i ? 0x28040000 : 0x28010000, 0x1000);
+        }
         for (unsigned i = 0; i < 5; i++) {
             si_region(s, &s->ppu[i], i, &si_control_ops, "si-cl1-ppu",
                       i ? 0x28840000 + (i - 1) * 0x100000 : 0x28810000,
@@ -1111,10 +1205,10 @@ static ZenaSIDomain *si_create(Object *parent, MemoryRegion *root,
 ZenaSIDomain *zena_si_create(Object *parent, MemoryRegion *root,
                             unsigned first_cpu_index, unsigned cluster_base,
                             unsigned serial_base, const char *scp,
-                            const char *zephyr, bool direct)
+                            const char *zephyr, bool direct, bool boot_hold)
 {
     return si_create(parent, root, first_cpu_index, cluster_base, serial_base,
-                     scp, zephyr, direct, false);
+                     scp, zephyr, direct, false, boot_hold);
 }
 
 static void si_domain_finalize(Object *obj)
@@ -1123,8 +1217,6 @@ static void si_domain_finalize(Object *obj)
 
     if (s->initialized) {
         qemu_unregister_resettable(obj);
-        timer_del(s->timer);
-        timer_free(s->timer);
         address_space_destroy(&s->backend_as);
         for (unsigned c = s->first_slot; c < ARRAY_SIZE(s->cpu_as); c++) {
             address_space_destroy(&s->cpu_as[c]);
@@ -1166,7 +1258,7 @@ static void si_init(MachineState *ms)
     migrate_add_blocker(&s->migration_blocker, &error_fatal);
     s->domain = si_create(OBJECT(s), get_system_memory(), 0, 0, 0,
                          s->firmware[0], s->firmware[1], s->direct,
-                         s->cl1_only);
+                         s->cl1_only, false);
 }
 
 static char *si_get_cl0(Object *obj, Error **errp)

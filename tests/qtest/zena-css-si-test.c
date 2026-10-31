@@ -91,6 +91,10 @@ static void timer(void)
     uint64_t before = qtest_readq(q, TIMER);
 
     g_assert_cmpuint(qtest_readl(q, TIMER + 0x10), ==, 100000000);
+    /* Frequency metadata is writable without changing counter tick rate. */
+    qtest_writel(q, 0x2a6f0000, 125000000);
+    g_assert_cmpuint(qtest_readl(q, 0x2a6f0000), ==, 125000000);
+    g_assert_cmpuint(qtest_readl(q, TIMER + 0x10), ==, 125000000);
     qtest_writel(q, TIMER + 0x28, 1000);
     qtest_writel(q, TIMER + 0x2c, 1);
     qtest_clock_step(q, 9990);
@@ -104,6 +108,41 @@ static void timer(void)
     qtest_writel(q, TIMER + 0x28, 500);
     g_assert_cmphex(qtest_readl(q, TIMER + 0x2c), ==, 3);
     g_assert_cmphex(qtest_readq(q, TIMER), ==, qtest_readq(q, 0x170720000ULL));
+    qtest_quit(q);
+}
+
+static void ppu_status(void)
+{
+    QTestState *q = qtest_init("-M zena-css-si -nodefaults");
+    const uint64_t core = 0x28840000;
+
+    g_assert_cmphex(qtest_readl(q, core), ==, 0);
+    g_assert_cmphex(qtest_readl(q, core + 0xfb0), ==, 1 << 16);
+    g_assert_cmphex(qtest_readl(q, core + 0xfcc), ==, 0x11);
+    g_assert_cmphex(qtest_readl(q, core + 0x30), ==, 0x3a);
+    qtest_writel(q, core + 0x30, 0);
+    qtest_writel(q, core + 0x40, 0x10000);
+    qtest_writel(q, core, 8);
+    g_assert_cmphex(qtest_readl(q, core + 8), ==, 8);
+    g_assert_cmphex(qtest_readl(q, core + 0x10), ==, 0x100);
+    g_assert_cmphex(qtest_readl(q, core + 0x38), ==, 0x10003);
+    qtest_writel(q, core + 0x38, 3);
+    g_assert_cmphex(qtest_readl(q, core + 0x38), ==, 0x10000);
+    qtest_writel(q, core + 0x38, UINT32_MAX);
+    g_assert_cmphex(qtest_readl(q, core + 0x38), ==, 0);
+    qtest_writel(q, core + 0x30, UINT32_MAX);
+    g_assert_cmphex(qtest_readl(q, core + 0x30), ==, 0x3f);
+    /* The development runtime retains its original ON-only policy. */
+    qtest_writel(q, core, 0x100);
+    qtest_writel(q, core, 5);
+    qtest_writel(q, core + 8, 0);
+    g_assert_cmphex(qtest_readl(q, core), ==, 8);
+    g_assert_cmphex(qtest_readl(q, core + 8), ==, 8);
+    qtest_system_reset(q);
+    g_assert_cmphex(qtest_readl(q, core + 0x30), ==, 0x3a);
+    g_assert_cmphex(qtest_readl(q, core + 0x38), ==, 0);
+    g_assert_cmphex(qtest_readl(q, core + 0x40), ==, 0);
+    g_assert_cmphex(qtest_readl(q, core + 8), ==, 0);
     qtest_quit(q);
 }
 
@@ -424,6 +463,10 @@ static void cl1_only(void)
     qtest_writel(q, CL1, 3);
     qtest_writel(q, CL1 + 0x104, (1U << 2) | (1U << 7) | (1U << 8));
     g_assert_cmphex(qtest_readl(q, CL1 + 0x104), ==, (1U << 2) | (1U << 7));
+    /* Frequency metadata is writable without changing counter tick rate. */
+    qtest_writel(q, 0x2a6f0000, 125000000);
+    g_assert_cmpuint(qtest_readl(q, 0x2a6f0000), ==, 125000000);
+    g_assert_cmpuint(qtest_readl(q, TIMER + 0x10), ==, 125000000);
     qtest_writel(q, TIMER + 0x28, 1000);
     qtest_writel(q, TIMER + 0x2c, 1);
     qtest_clock_step(q, 10000);
@@ -436,9 +479,52 @@ static void cl1_only(void)
     qtest_quit(q);
 }
 
+static void boot_power_registers(void)
+{
+    QTestState *q = qtest_init("-M zena-css-si -nodefaults");
+
+    /* The development profile has already powered SYSTOP and CL0 on. */
+    g_assert_cmphex(qtest_readl(q, 0x2a600000), ==, 8);
+    g_assert_cmphex(qtest_readl(q, 0x2a600008), ==, 8);
+    qtest_writel(q, 0x2a600000, 5);
+    g_assert_cmphex(qtest_readl(q, 0x2a600008), ==, 8);
+    qtest_writel(q, 0x2a600000, 0x108);
+    g_assert_cmphex(qtest_readl(q, 0x2a600000), ==, 8);
+    qtest_writel(q, 0x2a600008, 0);
+    g_assert_cmphex(qtest_readl(q, 0x2a600008), ==, 8);
+    qtest_writel(q, 0x28080060, 0xba);
+    g_assert_cmphex(qtest_readl(q, 0x28080060), ==, 0);
+    qtest_system_reset(q);
+    g_assert_cmphex(qtest_readl(q, 0x2a600008), ==, 8);
+    qtest_quit(q);
+}
+
+static void memory_protection_control(void)
+{
+    QTestState *q = qtest_init("-M zena-css-si -nodefaults");
+
+    g_assert_cmphex(qtest_readl(q, SYSCTL + 0x500), ==, 0x133);
+    /* BL2 disables LM0/SH1 protection while initializing those memories. */
+    qtest_writel(q, SYSCTL + 0x500, 0x122);
+    g_assert_cmphex(qtest_readl(q, SYSCTL + 0x500), ==, 0x122);
+    qtest_writel(q, 0x120000000ULL, 0x12345678);
+    qtest_writel(q, 0x40000000, 0x87654321);
+    qtest_writel(q, SYSCTL + 0x500, UINT32_MAX);
+    g_assert_cmphex(qtest_readl(q, SYSCTL + 0x500), ==, 0x133);
+    g_assert_cmphex(qtest_readl(q, 0x120000000ULL), ==, 0x12345678);
+    g_assert_cmphex(qtest_readl(q, 0x40000000), ==, 0x87654321);
+    qtest_writel(q, SYSCTL + 0x500, 0);
+    qtest_system_reset(q);
+    g_assert_cmphex(qtest_readl(q, SYSCTL + 0x500), ==, 0x133);
+    qtest_quit(q);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
+    qtest_add_func("zena-css-si/boot-power-registers", boot_power_registers);
+    qtest_add_func("zena-css-si/memory-protection-control",
+                   memory_protection_control);
     qtest_add_func("zena-css-si/topology", topology);
     qtest_add_func("zena-css-si/views", views);
     qtest_add_func("zena-css-si/management-view", management_view);
@@ -448,6 +534,7 @@ int main(int argc, char **argv)
     qtest_add_func("zena-css-si/fmu-tree", fmu_tree);
     qtest_add_func("zena-css-si/dma64", dma64);
     qtest_add_func("zena-css-si/timer", timer);
+    qtest_add_func("zena-css-si/ppu-status", ppu_status);
     qtest_add_func("zena-css-si/reset", reset);
     qtest_add_func("zena-css-si/cl1-only", cl1_only);
     return g_test_run();

@@ -287,9 +287,10 @@ qtests_aarch64 = \
   (config_all_devices.has_key('CONFIG_ZENA_CSS_RSE') ? ['zena-rse-flash-test'] : []) + \
   (config_all_devices.has_key('CONFIG_ZENA_CSS') and
    config_all_devices.has_key('CONFIG_IOMMU_TESTDEV') ? ['zena-smmu-test'] : []) + \
-  (config_all_devices.has_key('CONFIG_ZENA_CSS_SI') ? ['zena-css-si-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_ZENA_CSS_SI') ? ['zena-css-si-test', 'zena-ssu-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_ZENA_CSS_FULL') ? ['zena-ni710ae-fmu-test'] : []) + \
   (config_all_devices.has_key('CONFIG_ZENA_CSS') ? ['zena-css-test', 'arm-cmn-s3-test'] : []) + \
-  (config_all_devices.has_key('CONFIG_ZENA_CSS_FULL') ? ['zena-css-full-test', 'arm-mhuv3-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_ZENA_CSS_FULL') ? ['zena-css-full-test', 'arm-mhuv3-test', 'zena-smcf-test', 'zena-ni710ae-test', 'zena-smd-counter-test', 'zena-smd-timer-test'] : []) + \
   (cpu != 'arm' and unpack_edk2_blobs ? ['bios-tables-test'] : []) +                            \
   (config_all_accel.has_key('CONFIG_TCG') and config_all_devices.has_key('CONFIG_TPM_TIS_SYSBUS') ?            \
     ['tpm-tis-device-test', 'tpm-tis-device-swtpm-test'] : []) +                                         \

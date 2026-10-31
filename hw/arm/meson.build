@@ -16,7 +16,7 @@ arm_common_ss.add(when: 'CONFIG_ZENA_CSS', if_true: files('zena-css.c', 'zena-cs
 arm_common_ss.add(when: 'CONFIG_ZENA_CSS_RSE', if_true: files('zena-css-rse.c'))
 arm_common_ss.add(when: 'CONFIG_ZENA_CSS_SI', if_true: files('zena-css-si.c'))
 arm_common_ss.add(when: 'CONFIG_ZENA_CSS_FULL', if_true: files(
-  'zena-css-full.c'))
+  'zena-css-full.c', 'zena-css-ap-cub.c', 'zena-css-rom-mhu.c'))
 arm_common_ss.add(when: 'CONFIG_ZENA_RSE_ATU', if_true: files('zena-css-fabric.c'))
 arm_common_ss.add(when: 'CONFIG_STELLARIS', if_true: files('stellaris.c'))
 arm_common_ss.add(when: 'CONFIG_STM32VLDISCOVERY', if_true: files('stm32vldiscovery.c'))

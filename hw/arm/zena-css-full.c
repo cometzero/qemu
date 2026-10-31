@@ -1,8 +1,7 @@
 /*
  * Zena CSS multi-domain development machine.
  *
- * This initial profile composes the independently loaded AP, RSE and SI
- * runtimes. It does not implement the authenticated RSE ROM boot chain.
+ * Compose independent runtimes or start the experimental RSE ROM profile.
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -15,11 +14,25 @@
 #include "hw/arm/zena-css-fabric.h"
 #include "hw/arm/zena-css-rse.h"
 #include "hw/arm/zena-css-si.h"
+#include "hw/arm/zena-css-ap-cub.h"
+#include "hw/arm/zena-css-rom-mhu.h"
+#include "hw/timer/zena-smd-counter.h"
+#include "hw/timer/zena-smd-timer.h"
+#include "hw/watchdog/sbsa_gwdt.h"
 #include "hw/misc/arm-mhuv3.h"
+#include "hw/core/loader.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/block/flash.h"
+#include "hw/char/pl011.h"
+#include "system/system.h"
 #include "hw/misc/zena-rse-atu.h"
+#include "hw/misc/zena-smcf.h"
+#include "hw/misc/zena-ni710ae-fmu.h"
+#include "hw/intc/arm-gic720ae-multiview.h"
 #include "migration/blocker.h"
 #include "system/address-spaces.h"
 #include "system/qtest.h"
+#include "system/reset.h"
 #include "system/tcg.h"
 #include "target/arm/cpu.h"
 
@@ -34,16 +47,306 @@ struct ZenaFullState {
     MemoryRegion si_root;
     MemoryRegion rse_root;
     MemoryRegion ap_si_mailbox;
+    MemoryRegion secure_uart_aliases[ZENA_PRIMECELL_ALIASES];
+    MemoryRegion smd_pik;
+    MemoryRegion smd_pll;
+    MemoryRegion sid;
+    MemoryRegion nv_counter;
+    MemoryRegion counter_sync;
+    MemoryRegion ap_sram;
+    MemoryRegion smd_sram;
+    MemoryRegion ap_high_ram;
+    MemoryRegion smd_dma_root;
+    AddressSpace smd_dma_as;
+    AddressSpace ap_dma_as;
+    AddressSpace smd_pll_as;
+    uint32_t pll_period[21];
+    uint32_t ros_clock[11];
+    AddressSpace smd_as;
+    uint32_t si_clkforce;
+    uint32_t systop_ppu_imr;
     Object *ap_root;
     ZenaAPDomain *ap;
     ZenaSIDomain *si;
     ZenaRSEDomain *rse;
     ZenaFabric *fabric;
+    ZenaSMDCounter *counter;
+    Notifier counter_notifier;
+    bool rom_boot;
+    char *rse_flash;
+    char *ap_flash;
+    char *rse_otp;
+    char *rse_provisioning;
     char *rse_firmware;
     char *rse_ns_firmware;
     char *scp_firmware;
     char *zephyr_firmware;
     Error *migration_blocker;
+};
+
+static uint64_t zena_full_counter_read(void *opaque)
+{
+    return zena_smd_counter_read(opaque);
+}
+
+static uint64_t zena_full_counter_deadline(void *opaque, uint64_t tick,
+                                         bool after_wrap)
+{
+    return after_wrap ?
+        zena_smd_counter_tick_to_time_after_wrap(opaque, tick) :
+        zena_smd_counter_tick_to_time(opaque, tick);
+}
+
+static void zena_full_counter_changed(Notifier *notifier, void *data)
+{
+    ZenaFullState *s = container_of(notifier, ZenaFullState, counter_notifier);
+
+    /* AP and SI share the counter; the M-profile RSE has its own SysTick. */
+    for (unsigned i = 0; i < MACHINE(s)->smp.cpus - 1; i++) {
+        arm_gt_counter_changed(ARM_CPU(qemu_get_cpu(i)));
+    }
+}
+
+static void zena_full_reset_ap(void *opaque)
+{
+    cpu_reset(CPU(opaque));
+}
+
+static void zena_full_reset_smd(void *opaque)
+{
+    ZenaFullState *s = opaque;
+
+    static const uint32_t reset_period[] = {
+        1332, 800, 800, 1000, 832, 1000, 800, 1000, 1000, 1000, 832, 0xfffffffe,
+        1000, 1000, 1000, 1000, 52082, 16000, 20000, 832, 832,
+    };
+
+    s->si_clkforce = 0;
+    s->systop_ppu_imr = 0x3a;
+    memcpy(s->pll_period, reset_period, sizeof(s->pll_period));
+    memset(s->ros_clock, 0, sizeof(s->ros_clock));
+}
+
+static MemTxResult zena_smd_pik_read(void *opaque, hwaddr addr, uint64_t *value,
+                                    unsigned size, MemTxAttrs attrs)
+{
+    ZenaFullState *s = opaque;
+
+    *value = 0;
+    /* SI firmware forces AxPROT[0]=0 for its Secure PPU window. */
+    if (!attrs.unspecified &&
+        (!attrs.secure || (addr >= 0xa00 && addr <= 0xa08 && attrs.user))) {
+        return MEMTX_ERROR;
+    }
+    if (addr >= 0x1fd0) {
+        static const uint8_t id[] = {
+            4, 0, 0, 0, 0xb6, 0xb0, 0x1b, 0x10, 0xd, 0xf0, 5, 0xb1,
+        };
+
+        *value = id[(addr - 0x1fd0) / 4];
+        return MEMTX_OK;
+    }
+    switch (addr) {
+    case 0: /* Reserved PIK word: RAZ on FVP. */
+        return MEMTX_OK;
+    case 0x1000: /* SMD SYSTOP PWPR */
+    case 0x1008: /* PWSR */
+        *value = 8; /* This boot profile keeps the management domain ON. */
+        return MEMTX_OK;
+    case 0x1030: /* IMR */
+        *value = s->systop_ppu_imr;
+        return MEMTX_OK;
+    case 0x1038: /* ISR: no policy transition or input edge is generated. */
+    case 0x1040: /* IESR: input edges remain masked. */
+        return MEMTX_OK;
+    case 0xa00:
+        *value = s->si_clkforce;
+        return MEMTX_OK;
+    case 0xa04:
+    case 0xa08:
+        return MEMTX_OK; /* Write-only set/clear aliases read as zero. */
+    default:
+        return MEMTX_ERROR;
+    }
+}
+
+static MemTxResult zena_smd_pik_write(void *opaque, hwaddr addr, uint64_t value,
+                                     unsigned size, MemTxAttrs attrs)
+{
+    ZenaFullState *s = opaque;
+
+    /* SI firmware forces AxPROT[0]=0 for its Secure PPU window. */
+    if (!attrs.unspecified &&
+        (!attrs.secure || (addr < 0x1000 && attrs.user))) {
+        return MEMTX_ERROR;
+    }
+    switch (addr) {
+    case 0x1000:
+        /* shortcut: ON only; add power/reset effects for other modes. */
+        return value == 8 ? MEMTX_OK : MEMTX_ERROR;
+    case 0x1030:
+        s->systop_ppu_imr = value & 0x3f;
+        return MEMTX_OK;
+    case 0x1038:
+        return MEMTX_OK; /* W1C of an empty status register. */
+    case 0x1040:
+        return value == 0 ? MEMTX_OK : MEMTX_ERROR;
+    default:
+        break;
+    }
+    if (value & ~(1U << 27)) {
+        return MEMTX_ERROR;
+    }
+    /* shortcut: fixed SI clocks; model dynamic gating for timing workloads. */
+    switch (addr) {
+    case 0xa04:
+        s->si_clkforce |= value;
+        return MEMTX_OK;
+    case 0xa08:
+        s->si_clkforce &= ~value;
+        return MEMTX_OK;
+    default:
+        return MEMTX_ERROR;
+    }
+}
+
+static const MemoryRegionOps zena_smd_pik_ops = {
+    .read_with_attrs = zena_smd_pik_read,
+    .write_with_attrs = zena_smd_pik_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+};
+
+/* FVP period/lock interface used by SCP, not a silicon PLL register bank. */
+static MemTxResult zena_smd_pll_read(void *opaque, hwaddr addr, uint64_t *value,
+                                    unsigned size, MemTxAttrs attrs)
+{
+    ZenaFullState *s = opaque;
+
+    *value = 0;
+    if (!attrs.unspecified && !attrs.secure) {
+        return MEMTX_ERROR;
+    }
+    if (addr >= 0x10004 && addr <= 0x1002c) {
+        *value = s->ros_clock[(addr - 0x10004) / 4];
+        return MEMTX_OK;
+    }
+    if (addr == 0) {
+        *value = ARRAY_SIZE(s->pll_period);
+        return MEMTX_OK;
+    }
+    if (addr > sizeof(s->pll_period)) {
+        return MEMTX_OK; /* Reserved clock-bank registers read zero on FVP. */
+    }
+    *value = s->pll_period[addr / 4 - 1];
+    return MEMTX_OK;
+}
+
+static MemTxResult zena_smd_pll_write(void *opaque, hwaddr addr, uint64_t value,
+                                     unsigned size, MemTxAttrs attrs)
+{
+    ZenaFullState *s = opaque;
+
+    if (!attrs.unspecified && !attrs.secure) {
+        return MEMTX_ERROR;
+    }
+    if (addr >= 0x10004 && addr <= 0x1002c) {
+        s->ros_clock[(addr - 0x10004) / 4] = value & 0xffff3;
+        return MEMTX_OK;
+    }
+    if (addr < 4 || addr > sizeof(s->pll_period) || !(value & ~1U)) {
+        return MEMTX_ERROR;
+    }
+    /* shortcut: immediate lock; connect clock consumers for frequency tests. */
+    s->pll_period[addr / 4 - 1] = (value & ~1U) | 1;
+    return MEMTX_OK;
+}
+
+static const MemoryRegionOps zena_smd_pll_ops = {
+    .read_with_attrs = zena_smd_pll_read,
+    .write_with_attrs = zena_smd_pll_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+};
+
+static MemTxResult zena_full_sid_read(void *opaque, hwaddr addr,
+                                      uint64_t *value, unsigned size,
+                                      MemTxAttrs attrs)
+{
+    static const uint8_t id[] = {
+        4, 0, 0, 0, 0x3c, 0xb7, 0xb, 0, 0xd, 0xf0, 5, 0xb1,
+    };
+
+    *value = 0;
+    switch (addr) {
+    case 0x40:
+        *value = 0x47773c; /* RD-Aspen identity observed on FVP Cfg2. */
+        return MEMTX_OK;
+    case 0x50: /* SOC_ID */
+    case 0x60: /* NODE_ID: single chip */
+    case 0x70: /* SYSTEM_CFG */
+        return MEMTX_OK;
+    case 0xfd0 ... 0xffc:
+        *value = id[(addr - 0xfd0) / 4];
+        return MEMTX_OK;
+    default:
+        return MEMTX_OK; /* Reserved SID aperture reads zero. */
+    }
+}
+
+static MemTxResult zena_full_sid_write(void *opaque, hwaddr addr,
+                                       uint64_t value, unsigned size,
+                                       MemTxAttrs attrs)
+{
+    return MEMTX_ERROR;
+}
+
+static const MemoryRegionOps zena_full_sid_ops = {
+    .read_with_attrs = zena_full_sid_read,
+    .write_with_attrs = zena_full_sid_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+};
+
+/* Single-chip disabled sync interface: FVP identity and RAZ holes. */
+static MemTxResult zena_counter_sync_read(void *opaque, hwaddr addr,
+                                         uint64_t *value, unsigned size,
+                                         MemTxAttrs attrs)
+{
+    static const uint8_t id[] = {
+        4, 0, 0, 0, 0x98, 0xb0, 0x1b, 0, 0xd, 0xf0, 5, 0xb1,
+    };
+
+    *value = 0;
+    if (!attrs.unspecified && !attrs.secure) {
+        return MEMTX_ERROR;
+    }
+    addr &= 0xfff;
+    if (addr >= 0xfd0) {
+        *value = id[(addr - 0xfd0) / 4];
+    }
+    return MEMTX_OK;
+}
+
+static MemTxResult zena_counter_sync_write(void *opaque, hwaddr addr,
+                                          uint64_t value, unsigned size,
+                                          MemTxAttrs attrs)
+{
+    /* shortcut: no secondary chip; reject synchronization configuration. */
+    return MEMTX_ERROR;
+}
+
+static const MemoryRegionOps zena_counter_sync_ops = {
+    .read_with_attrs = zena_counter_sync_read,
+    .write_with_attrs = zena_counter_sync_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+    .impl.min_access_size = 4,
+    .impl.max_access_size = 4,
 };
 
 static void zena_full_parse_smp(MachineState *ms,
@@ -155,6 +458,73 @@ static void zena_full_create_mailboxes(ZenaFullState *s)
     }
 }
 
+static void zena_full_create_rse_mailboxes(ZenaFullState *s)
+{
+    static const struct {
+        const char *name;
+        hwaddr rse_frame, si_frame;
+        unsigned rse_irq, si_irq;
+        bool rse_sender;
+    } links[] = {
+        { "rse-to-si", 0x3c000000, 0x38140000, 138, 105, true },
+        { "si-to-rse", 0x3c020000, 0x38100000, 139, 104, false },
+    };
+
+    for (unsigned i = 0; i < ARRAY_SIZE(links); i++) {
+        DeviceState *dev = qdev_new(TYPE_ARM_MHUV3);
+        SysBusDevice *bus = SYS_BUS_DEVICE(dev);
+        unsigned rse_frame = links[i].rse_sender ? 0 : 1;
+
+        object_property_add_child(OBJECT(s), links[i].name, OBJECT(dev));
+        /* RSE/SI MHU-320AE implements eight doorbell channels. */
+        qdev_prop_set_uint32(dev, "num-channels", 8);
+        sysbus_realize_and_unref(bus, &error_fatal);
+        memory_region_add_subregion(&s->si_root, links[i].rse_frame,
+                                    sysbus_mmio_get_region(bus, rse_frame));
+        memory_region_add_subregion(&s->si_root, links[i].si_frame,
+                                    sysbus_mmio_get_region(bus, 1 - rse_frame));
+        zena_fabric_export(s->fabric, links[i].name,
+                           0x4000000000000ULL + links[i].rse_frame,
+                           &s->si_root, links[i].rse_frame, 0x10000,
+                           ZENA_FABRIC_SECURE);
+        sysbus_connect_irq(bus, rse_frame,
+                            zena_rse_get_irq(s->rse, links[i].rse_irq));
+        sysbus_connect_irq(bus, 1 - rse_frame,
+                            zena_si_get_irq(s->si, links[i].si_irq));
+    }
+}
+
+/* FVP RoS reset counters match the deployed TF-A certificate generation. */
+static MemTxResult zena_nv_counter_read(void *opaque, hwaddr addr,
+                                       uint64_t *value, unsigned size,
+                                       MemTxAttrs attrs)
+{
+    if ((!attrs.unspecified && !attrs.secure) || (addr != 0 && addr != 4)) {
+        *value = 0;
+        return MEMTX_ERROR;
+    }
+    *value = addr ? 223 : 31;
+    return MEMTX_OK;
+}
+
+static MemTxResult zena_nv_counter_write(void *opaque, hwaddr addr,
+                                        uint64_t value, unsigned size,
+                                        MemTxAttrs attrs)
+{
+    /* shortcut: immutable counters; add persistent storage for updates. */
+    return MEMTX_ERROR;
+}
+
+static const MemoryRegionOps zena_nv_counter_ops = {
+    .read_with_attrs = zena_nv_counter_read,
+    .write_with_attrs = zena_nv_counter_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+    .impl.min_access_size = 4,
+    .impl.max_access_size = 4,
+};
+
 static void zena_full_init(MachineState *ms)
 {
     ZenaFullState *s = ZENA_FULL_MACHINE(ms);
@@ -170,17 +540,27 @@ static void zena_full_init(MachineState *ms)
         error_report("zena-css-full requires 2 GiB AP RAM without hotplug");
         exit(1);
     }
-    if (ms->firmware || ms->dtb) {
+    if ((!s->rom_boot && (ms->firmware || s->ap_flash)) || ms->dtb) {
         error_report("zena-css-full integrated-runtime uses an AP Linux "
                      "-kernel and generated DT; -bios/-dtb are unsupported");
         exit(1);
     }
-    if (!qtest_enabled() &&
+    if (!s->rom_boot && !qtest_enabled() &&
         (!ms->kernel_filename || !s->rse_firmware || !s->rse_ns_firmware ||
          !s->scp_firmware || !s->zephyr_firmware)) {
         error_report("zena-css-full integrated-runtime requires -kernel, "
                      "rse-firmware, rse-ns-firmware, scp-firmware and "
                      "zephyr-firmware");
+        exit(1);
+    }
+
+    if (s->rom_boot &&
+        (ms->kernel_filename || ms->initrd_filename ||
+         (ms->kernel_cmdline && *ms->kernel_cmdline) || s->rse_firmware ||
+         s->rse_ns_firmware || s->scp_firmware || s->zephyr_firmware ||
+         (!qtest_enabled() && (!ms->firmware || !s->rse_flash)))) {
+        error_report("rse-rom requires -bios and rse-flash, without "
+                     "host-loaded runtime firmware");
         exit(1);
     }
 
@@ -196,22 +576,101 @@ static void zena_full_init(MachineState *ms)
 
     s->ap = zena_ap_create(ms, s->ap_root, get_system_memory(), nap, 0, true);
     s->si = zena_si_create(OBJECT(s), &s->si_root, nap, nap / 4, 1,
-                           s->scp_firmware, s->zephyr_firmware, false);
+                           s->scp_firmware, s->zephyr_firmware,
+                           false, s->rom_boot);
     /* Development-only shared payload storage; both views share SI SRAM. */
     memory_region_init_alias(&s->ap_si_mailbox, OBJECT(s), "ap-si-mailbox",
                              &s->si_root, 0x40000000, 0x1000);
-    memory_region_add_subregion(get_system_memory(), 0x180000,
-                                &s->ap_si_mailbox);
-    s->rse = zena_rse_create(OBJECT(s), &s->rse_root, nap / 4 + 2, 3,
-                             s->rse_firmware, s->rse_ns_firmware);
+    if (!s->rom_boot) {
+        memory_region_add_subregion(get_system_memory(), 0x180000,
+                                    &s->ap_si_mailbox);
+    }
+    s->fabric = zena_fabric_create(OBJECT(s));
+    if (s->rom_boot) {
+        DeviceState *flash = qdev_new(TYPE_PFLASH_CFI01);
+        DeviceState *uart = qdev_new(TYPE_PL011);
+        DeviceState *watchdog = qdev_new(TYPE_WDT_SBSA);
+        MemoryRegion *flash_mr;
+
+        object_property_add_child(OBJECT(s), "ap-secure-uart", OBJECT(uart));
+        qdev_prop_set_chr(uart, "chardev", serial_hd(4));
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(uart), &error_fatal);
+        zena_ap_map_primecell(get_system_memory(), OBJECT(s),
+            sysbus_mmio_get_region(SYS_BUS_DEVICE(uart), 0),
+            s->secure_uart_aliases, 0x1a410000);
+        sysbus_connect_irq(SYS_BUS_DEVICE(uart), 0, zena_ap_irq(s->ap, 53));
+
+        object_property_add_child(OBJECT(s), "ap-watchdog", OBJECT(watchdog));
+        qdev_prop_set_uint64(watchdog, "clock-frequency", 125000000);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(watchdog), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(watchdog), 0, 0x1a420000);
+        sysbus_mmio_map(SYS_BUS_DEVICE(watchdog), 1, 0x1a430000);
+        sysbus_connect_irq(SYS_BUS_DEVICE(watchdog), 0, zena_ap_irq(s->ap, 50));
+
+        memory_region_init_ram_flags_nomigrate(&s->ap_sram, OBJECT(s),
+            "ap-shared-sram", 2 * MiB, 0, &error_fatal);
+        memory_region_add_subregion(get_system_memory(), 0, &s->ap_sram);
+        zena_fabric_export(s->fabric, "ap-secure-sram", 0,
+                           get_system_memory(), 0, MiB, ZENA_FABRIC_SECURE);
+        zena_fabric_export(s->fabric, "ap-nonsecure-sram", MiB,
+                           get_system_memory(), MiB, MiB,
+                           ZENA_FABRIC_SECURE | ZENA_FABRIC_NONSECURE);
+        memory_region_init_ram_flags_nomigrate(&s->smd_sram, OBJECT(s),
+            "smd-shared-sram", MiB, 0, &error_fatal);
+        memory_region_add_subregion(get_system_memory(), 0x2000060000000ULL,
+                                    &s->smd_sram);
+        zena_fabric_export(s->fabric, "smd-shared-sram", 0x2000060000000ULL,
+                           get_system_memory(), 0x2000060000000ULL, MiB,
+                           ZENA_FABRIC_SECURE);
+        memory_region_init_ram_flags_nomigrate(&s->ap_high_ram, OBJECT(s),
+            "ap-high-dram", 2 * GiB, 0, &error_fatal);
+        memory_region_add_subregion(get_system_memory(), 0x20000000000ULL,
+                                    &s->ap_high_ram);
+        zena_fabric_export(s->fabric, "ap-high-dram", 0x20000000000ULL,
+                           get_system_memory(), 0x20000000000ULL, 2 * GiB,
+                           ZENA_FABRIC_SECURE | ZENA_FABRIC_NONSECURE);
+        object_property_add_child(OBJECT(s), "ap-boot-flash", OBJECT(flash));
+        qdev_prop_set_uint32(flash, "num-blocks", 512);
+        qdev_prop_set_uint64(flash, "sector-length", 256 * KiB);
+        qdev_prop_set_uint8(flash, "width", 1);
+        qdev_prop_set_uint8(flash, "device-width", 1);
+        qdev_prop_set_uint8(flash, "max-device-width", 4);
+        qdev_prop_set_uint16(flash, "id0", 0x89);
+        qdev_prop_set_uint16(flash, "id1", 0x18);
+        qdev_prop_set_string(flash, "name", "zena-ap.flash");
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(flash), &error_fatal);
+        flash_mr = pflash_cfi01_get_memory(PFLASH_CFI01(flash));
+        memset(memory_region_get_ram_ptr(flash_mr), 0xff, 128 * MiB);
+        memory_region_add_subregion(get_system_memory(), 0x38000000, flash_mr);
+        if (s->ap_flash && load_image_mr(s->ap_flash, flash_mr) < 0) {
+            error_report("Could not load AP flash image '%s' (maximum 128 MiB)",
+                         s->ap_flash);
+            exit(1);
+        }
+        zena_fabric_export(s->fabric, "ap-boot-flash", 0x38000000,
+                           get_system_memory(), 0x38000000, 128 * MiB,
+                           ZENA_FABRIC_SECURE);
+        for (unsigned i = 0; i < nap; i++) {
+            qemu_get_cpu(i)->start_powered_off = true;
+            /* arm_load_kernel normally registers the AP reset callbacks. */
+            qemu_register_reset(zena_full_reset_ap, qemu_get_cpu(i));
+        }
+        s->rse = zena_rse_create_rom(OBJECT(s), &s->rse_root, nap / 4 + 2,
+            3, s->fabric, ms->firmware, s->rse_flash, s->rse_otp,
+            s->rse_provisioning);
+    } else {
+        s->rse = zena_rse_create(OBJECT(s), &s->rse_root, nap / 4 + 2, 3,
+                                 s->rse_firmware, s->rse_ns_firmware);
+    }
     assert(CPU(zena_rse_get_cpu(s->rse))->cpu_index == nap + 5);
     assert(qemu_get_cpu(nap + 5));
     assert(!qemu_get_cpu(nap + 6));
 
-    zena_full_create_mailboxes(s);
+    if (!s->rom_boot) {
+        zena_full_create_mailboxes(s);
+    }
 
     /* Explicit development exports; this does not model NI APU programming. */
-    s->fabric = zena_fabric_create(OBJECT(s));
     zena_fabric_export(s->fabric, "ap-dram", 0x80000000,
                        get_system_memory(), 0x80000000, 2 * GiB,
                        ZENA_FABRIC_SECURE | ZENA_FABRIC_NONSECURE);
@@ -230,24 +689,176 @@ static void zena_full_init(MachineState *ms)
     zena_fabric_export(s->fabric, "si-uart0", 0x400002a400000ULL,
                        &s->si_root, 0x2a400000, 0x1000,
                        ZENA_FABRIC_SECURE);
-    zena_rse_register_reset_device(s->rse, DEVICE(zena_rse_atu_create(
-        OBJECT(s), &s->rse_root, s->fabric, zena_rse_get_irq(s->rse, 39))));
+    if (s->rom_boot) {
+        static const hwaddr controls[] = {
+            0x28080000, 0x28880000, 0x28010000, 0x28040000,
+            0x28810000, 0x28840000, 0x28940000, 0x28a40000, 0x28b40000,
+        };
 
-    /* All other CPUs exist here: AP boot must stay inside its domain. */
-    zena_ap_load_kernel(s->ap);
+        memory_region_init_io(&s->smd_pik, OBJECT(s), &zena_smd_pik_ops, s,
+                              "smd-systop-pik", 0x2000);
+        address_space_init(&s->smd_as, &s->smd_pik, "smd-systop-pik");
+        zena_fabric_export(s->fabric, "smd-systop-pik", 0x20000d0200000ULL,
+                           &s->smd_pik, 0, 0x2000, ZENA_FABRIC_SECURE);
+        memory_region_init_io(&s->smd_pll, OBJECT(s), &zena_smd_pll_ops, s,
+                              "smd-fvp-pll", 0x20000);
+        address_space_init(&s->smd_pll_as, &s->smd_pll, "smd-fvp-pll");
+        zena_fabric_export(s->fabric, "smd-fvp-pll", 0x20000d8000000ULL,
+                           &s->smd_pll, 0, 0x20000, ZENA_FABRIC_SECURE);
+        memory_region_init_io(&s->nv_counter, OBJECT(s),
+                              &zena_nv_counter_ops, s,
+                              "ros-nv-counter", 0x1000);
+        memory_region_add_subregion(get_system_memory(), 0x32030000,
+                                    &s->nv_counter);
+        memory_region_init_io(&s->sid, OBJECT(s), &zena_full_sid_ops, s,
+                              "zena-system-id", 0x10000);
+        memory_region_add_subregion(get_system_memory(), 0x1a4a0000, &s->sid);
+        zena_fabric_export(s->fabric, "smd-system-id", 0x20000d0400000ULL,
+                           get_system_memory(), 0x1a4a0000, 0x10000,
+                           ZENA_FABRIC_SECURE | ZENA_FABRIC_NONSECURE);
+        for (unsigned i = 0; i < 4; i++) {
+            hwaddr base = 0x20000000 + i * GIC720AE_VIEW_SIZE;
+            g_autofree char *name = g_strdup_printf("ap-gic-view%u", i);
+
+            zena_fabric_export(s->fabric, name, base, get_system_memory(),
+                               base, GIC720AE_VIEW_SIZE, ZENA_FABRIC_SECURE);
+        }
+        zena_host_atu_create(OBJECT(s), "ap-atu", get_system_memory(),
+                              0x40000000, 256 * MiB, s->fabric,
+                              0x20000d0080000ULL);
+        address_space_init(&s->ap_dma_as, get_system_memory(), "ap-smcf-dma");
+        memory_region_init(&s->smd_dma_root, OBJECT(s), "smd-expansion-dma",
+                           1ULL << 32);
+        zena_host_atu_create(OBJECT(s), "smd-expansion-atu", &s->smd_dma_root,
+                              0, 1ULL << 32, s->fabric, 0x20000d0070000ULL);
+        address_space_init(&s->smd_dma_as, &s->smd_dma_root, "smd-smcf-dma");
+        for (unsigned i = 0; i < 5; i++) {
+            hwaddr base = i ? 0x140200000ULL + (i - 1) * 0x4000000 :
+                             0x20000d8100000ULL;
+            unsigned irq = i ? 360 + (i - 1) * 2 : 288;
+            g_autofree char *name = g_strdup_printf("smcf-mgi%u", i);
+            DeviceState *smcf = zena_smcf_create(OBJECT(s), name,
+                i ? &s->ap_dma_as : &s->smd_dma_as,
+                zena_si_get_irq(s->si, irq));
+            MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(smcf), 0);
+
+            memory_region_add_subregion(get_system_memory(), base, mr);
+            zena_fabric_export(s->fabric, name, base, get_system_memory(),
+                               base, 0x10000, ZENA_FABRIC_SECURE);
+        }
+        ZenaSMDCounter *counter = zena_smd_counter_create(OBJECT(s));
+
+        s->counter = counter;
+        object_ref(OBJECT(counter));
+        for (unsigned i = 0; i < nap + 5; i++) {
+            arm_gt_set_counter(ARM_CPU(qemu_get_cpu(i)), zena_full_counter_read,
+                               zena_full_counter_deadline, counter);
+        }
+        s->counter_notifier.notify = zena_full_counter_changed;
+        zena_smd_counter_register_consumer(counter, &s->counter_notifier);
+
+        for (unsigned i = 0; i < 2; i++) {
+            hwaddr base = 0x20000d0100000ULL + i * 0x10000;
+            MemoryRegion *mr =
+                sysbus_mmio_get_region(SYS_BUS_DEVICE(counter), i);
+            g_autofree char *name = g_strdup_printf("smd-counter-%u", i);
+
+            memory_region_add_subregion(get_system_memory(), base, mr);
+            zena_fabric_export(s->fabric, name, base, get_system_memory(),
+                               base, 0x10000, ZENA_FABRIC_SECURE |
+                               (i ? ZENA_FABRIC_NONSECURE : 0));
+        }
+        ZenaSMDTimer *ap_timer = zena_smd_timer_create(OBJECT(s), "ap-timer",
+                                                     2, 125000000);
+
+        zena_smd_timer_set_counter(ap_timer, counter);
+        for (unsigned i = 0; i < 3; i++) {
+            memory_region_add_subregion(get_system_memory(),
+                i ? (i == 1 ? 0x1a830000 : 0x1a820000) : 0x1a810000,
+                sysbus_mmio_get_region(SYS_BUS_DEVICE(ap_timer), i));
+        }
+        sysbus_connect_irq(SYS_BUS_DEVICE(ap_timer), 0, zena_ap_irq(s->ap, 49));
+        sysbus_connect_irq(SYS_BUS_DEVICE(ap_timer), 1, zena_ap_irq(s->ap, 48));
+        memory_region_init_io(&s->counter_sync, OBJECT(s),
+            &zena_counter_sync_ops, s, "smd-counter-sync", 0x10000);
+        memory_region_add_subregion(get_system_memory(), 0x20000d0120000ULL,
+                                    &s->counter_sync);
+        zena_fabric_export(s->fabric, "smd-counter-sync", 0x20000d0120000ULL,
+                           get_system_memory(), 0x20000d0120000ULL, 0x10000,
+                           ZENA_FABRIC_SECURE);
+        zena_si_set_counter(s->si, counter);
+        zena_ap_cub_create(OBJECT(s), get_system_memory(),
+                           s->fabric, nap, s->si);
+        for (unsigned i = 0; i < 6; i++) {
+            static const unsigned slots[] = { 0, 1, 2, 3, 4, 6 };
+            static const unsigned critical[] = { 3, 18, 33, 48, 68, 167 };
+            static const unsigned noncritical[] = { 1, 16, 31, 46, 66, 165 };
+            hwaddr base = 0x20000d2000000ULL + slots[i] * 0x100000;
+            g_autofree char *name = g_strdup_printf("ni-fmu%u", i);
+            DeviceState *fmu = zena_ni710ae_fmu_create(OBJECT(s), name,
+                i < 4 ? ZENA_NI_FMU_CLUSTER : i == 4 ? ZENA_NI_FMU_SYSCTRL :
+                                                     ZENA_NI_FMU_SMD);
+            DeviceState *parent_fmu = DEVICE(object_resolve_path_component(
+                OBJECT(s->si), "fmu1"));
+
+            memory_region_add_subregion(get_system_memory(), base,
+                sysbus_mmio_get_region(SYS_BUS_DEVICE(fmu), 0));
+            zena_fabric_export(s->fabric, name, base, get_system_memory(),
+                               base, 0x10000, ZENA_FABRIC_SECURE);
+            sysbus_connect_irq(SYS_BUS_DEVICE(fmu), 0,
+                qdev_get_gpio_in_named(parent_fmu, "record", critical[i]));
+            sysbus_connect_irq(SYS_BUS_DEVICE(fmu), 2,
+                qdev_get_gpio_in_named(parent_fmu, "record", noncritical[i]));
+            /* shortcut: ERI route is unconfirmed; preserve local status/IRQ. */
+        }
+        qemu_register_reset(zena_full_reset_smd, s);
+        zena_full_create_rse_mailboxes(s);
+        zena_rom_mhu_create(OBJECT(s), &s->si_root, s->ap, s->si,
+                             s->rse, s->fabric);
+        zena_si_atu_create(OBJECT(s->si), &s->si_root, s->fabric);
+        zena_fabric_export(s->fabric, "ap-cmn-config", 0x100000000ULL,
+                           get_system_memory(), 0x100000000ULL, GiB,
+                           ZENA_FABRIC_SECURE);
+        zena_fabric_export(s->fabric, "si-atu-config", 0x4000031000000ULL,
+                           &s->si_root, 0x31000000, 0x1000,
+                           ZENA_FABRIC_SECURE);
+        zena_fabric_export(s->fabric, "si-systop-ppu", 0x400002a600000ULL,
+                           &s->si_root, 0x2a600000, 0x1000,
+                           ZENA_FABRIC_SECURE);
+        zena_fabric_export(s->fabric, "si-scr", 0x400002a6b0000ULL,
+                           &s->si_root, 0x2a6b0000, 0x10000,
+                           ZENA_FABRIC_SECURE);
+        for (unsigned i = 0; i < ARRAY_SIZE(controls); i++) {
+            g_autofree char *name = g_strdup_printf("si-cub-%u", i);
+
+            zena_fabric_export(s->fabric, name,
+                               0x4000000000000ULL + controls[i],
+                               &s->si_root, controls[i], 0x1000,
+                               ZENA_FABRIC_SECURE);
+        }
+    }
+    if (!s->rom_boot) {
+        zena_rse_register_reset_device(s->rse, DEVICE(zena_rse_atu_create(
+            OBJECT(s), &s->rse_root, s->fabric, zena_rse_get_irq(s->rse, 39))));
+        zena_ap_load_kernel(s->ap);
+    }
+
 }
 
 static char *zena_full_get_mode(Object *obj, Error **errp)
 {
-    return g_strdup("integrated-runtime");
+    return g_strdup(ZENA_FULL_MACHINE(obj)->rom_boot ?
+                    "rse-rom" : "integrated-runtime");
 }
 
 static void zena_full_set_mode(Object *obj, const char *value, Error **errp)
 {
-    if (strcmp(value, "integrated-runtime")) {
+    if (strcmp(value, "integrated-runtime") && strcmp(value, "rse-rom")) {
         error_setg(errp, "zena-css-full only supports boot-mode="
-                   "integrated-runtime; the RSE ROM boot chain is unsupported");
+                   "integrated-runtime or rse-rom");
+        return;
     }
+    ZENA_FULL_MACHINE(obj)->rom_boot = !strcmp(value, "rse-rom");
 }
 
 #define ZENA_FULL_FIRMWARE_PROPERTY(name, member)                           \
@@ -263,6 +874,10 @@ static void zena_full_set_mode(Object *obj, const char *value, Error **errp)
         s->member = g_strdup(value);                                      \
     }
 
+ZENA_FULL_FIRMWARE_PROPERTY(flash, rse_flash)
+ZENA_FULL_FIRMWARE_PROPERTY(ap_flash, ap_flash)
+ZENA_FULL_FIRMWARE_PROPERTY(otp, rse_otp)
+ZENA_FULL_FIRMWARE_PROPERTY(provisioning, rse_provisioning)
 ZENA_FULL_FIRMWARE_PROPERTY(rse, rse_firmware)
 ZENA_FULL_FIRMWARE_PROPERTY(rse_ns, rse_ns_firmware)
 ZENA_FULL_FIRMWARE_PROPERTY(scp, scp_firmware)
@@ -277,8 +892,27 @@ static void zena_full_finalize(Object *obj)
 {
     ZenaFullState *s = ZENA_FULL_MACHINE(obj);
 
+    if (s->counter) {
+        notifier_remove(&s->counter_notifier);
+        object_unref(OBJECT(s->counter));
+    }
+
     migrate_del_blocker(&s->migration_blocker);
+    if (s->smd_as.root) {
+        address_space_destroy(&s->smd_as);
+    }
+    if (s->smd_pll_as.root) {
+        address_space_destroy(&s->smd_pll_as);
+    }
+    if (s->ap_dma_as.root) {
+        address_space_destroy(&s->ap_dma_as);
+        address_space_destroy(&s->smd_dma_as);
+    }
     zena_ap_destroy(s->ap);
+    g_free(s->rse_flash);
+    g_free(s->ap_flash);
+    g_free(s->rse_otp);
+    g_free(s->rse_provisioning);
     g_free(s->rse_firmware);
     g_free(s->rse_ns_firmware);
     g_free(s->scp_firmware);
@@ -308,6 +942,15 @@ static void zena_full_class_init(ObjectClass *oc, const void *data)
     mc->cpu_index_to_instance_props = zena_full_cpu_props;
     object_class_property_add_str(oc, "boot-mode", zena_full_get_mode,
                                    zena_full_set_mode);
+    object_class_property_add_str(oc, "rse-flash", zena_full_get_flash,
+                                   zena_full_set_flash);
+    object_class_property_add_str(oc, "ap-flash", zena_full_get_ap_flash,
+                                   zena_full_set_ap_flash);
+    object_class_property_add_str(oc, "rse-otp", zena_full_get_otp,
+                                   zena_full_set_otp);
+    object_class_property_add_str(oc, "rse-provisioning",
+                                   zena_full_get_provisioning,
+                                   zena_full_set_provisioning);
     object_class_property_add_str(oc, "rse-firmware", zena_full_get_rse,
                                    zena_full_set_rse);
     object_class_property_add_str(oc, "rse-ns-firmware", zena_full_get_rse_ns,

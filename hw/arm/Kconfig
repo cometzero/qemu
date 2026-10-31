@@ -177,6 +177,7 @@ config ZENA_CSS_SI
     select ARM_GIC
     select ARM_DMA350
     select OR_IRQ
+    select SPLIT_IRQ
     select CPU_CLUSTER
     select PL011
 
