@@ -3,6 +3,7 @@
 #define HW_ARM_ZENA_CSS_RSE_H
 
 #include "hw/core/irq.h"
+#include "hw/arm/zena-css-fabric.h"
 #include "qemu/typedefs.h"
 #include "target/arm/cpu-qom.h"
 
@@ -22,9 +23,20 @@ ZenaRSEDomain *zena_rse_create(Object *parent, MemoryRegion *root,
                               unsigned cluster_id, unsigned serial_index,
                               const char *secure_elf, const char *ns_elf);
 
+/* ROM entry in the private RSE address space; external boot is board-owned. */
+ZenaRSEDomain *zena_rse_create_rom(Object *parent, MemoryRegion *root,
+                                  unsigned cluster, unsigned serial,
+                                  ZenaFabric *fabric, const char *rom,
+                                  const char *flash, const char *otp,
+                                  const char *provisioning);
+
 /* Get an NVIC external interrupt input (0..191). */
 qemu_irq zena_rse_get_irq(ZenaRSEDomain *s, unsigned irq);
 ARMCPU *zena_rse_get_cpu(ZenaRSEDomain *s);
+
+/* Secure-only board peripheral mapping; PPC reconfiguration is not modeled. */
+void zena_rse_map_secure_mmio(ZenaRSEDomain *s, MemoryRegion *mr, hwaddr base,
+                              const char *name);
 
 /* Board-owned devices reset with this runtime domain, with retained RAM. */
 void zena_rse_register_reset_device(ZenaRSEDomain *s, DeviceState *dev);

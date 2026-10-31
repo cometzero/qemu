@@ -184,6 +184,7 @@ config ZENA_CSS_RSE
     bool
     default y
     depends on TCG && ARM
+    select ARM_MHUV3
     select ARM_V7M
     select ARM_DMA350
     select ZENA_RSE_ATU
@@ -205,6 +206,7 @@ config ZENA_CSS_FULL
     select ARM_MHUV3
     select ZENA_RSE_ATU
     select CPU_CLUSTER
+    select WDT_SBSA
 
 config SBSA_REF
     bool

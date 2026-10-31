@@ -24,6 +24,7 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/cpu/cluster.h"
 #include "hw/dma/arm-dma350.h"
+#include "hw/misc/arm-mhuv3.h"
 #include "hw/misc/tz-mpc.h"
 #include "hw/misc/zena-rse-bootctrl.h"
 #include "hw/misc/zena-rse-crypto.h"
@@ -80,7 +81,8 @@ struct ZenaRSEDomain {
     MemoryRegion sacfg;
     MemoryRegion nsacfg;
     MemoryRegion sysinfo;
-    RSESecureFilter filters[8];
+    MemoryRegion flash_window;
+    RSESecureFilter filters[12];
     unsigned nfilters;
     Clock *clock;
     DeviceState *timers[4];
@@ -190,6 +192,13 @@ static MemoryRegion *rse_secure_filter(ZenaRSEDomain *s, MemoryRegion *mr,
     address_space_init(&f->downstream_as, mr, name);
     address_space_init(&f->blocked_as, &f->blocked, "zena-rse.blocked");
     return MEMORY_REGION(&f->iommu);
+}
+
+void zena_rse_map_secure_mmio(ZenaRSEDomain *s, MemoryRegion *mr, hwaddr base,
+                              const char *name)
+{
+    memory_region_add_subregion(s->root, base,
+                                 rse_secure_filter(s, mr, false, name));
 }
 
 static void rse_alias(ZenaRSEDomain *s, unsigned index, MemoryRegion *mr,
@@ -745,6 +754,21 @@ static void rse_domain_init(ZenaRSEDomain *s, Object *device_parent,
     }
     zena_rse_register_reset_device(s, s->dma);
 
+    for (i = 0; i < 2; i++) {
+        const char *name = i ? "monitor-to-rse" : "rse-to-monitor";
+        DeviceState *mhu = qdev_new(TYPE_ARM_MHUV3);
+        SysBusDevice *bus = SYS_BUS_DEVICE(mhu);
+
+        object_property_add_child(device_parent, name, OBJECT(mhu));
+        qdev_prop_set_uint32(mhu, "num-channels", 16);
+        sysbus_realize_and_unref(bus, &error_fatal);
+        zena_rse_map_secure_mmio(s, sysbus_mmio_get_region(bus, i),
+                                 0x50160000 + i * 0x10000, name);
+        sysbus_connect_irq(bus, i, zena_rse_get_irq(s, 40 + i));
+        zena_rse_register_reset_device(s, mhu);
+        /* shortcut: no AP monitor peer; its unmapped frame never ACKs. */
+    }
+
     /* Neither image loading nor reset may use the machine's first CPU. */
     address_space_init(&s->loader_as, root, "zena-rse.loader");
     rse_load_elf(s, secure_elf);
@@ -877,14 +901,35 @@ static void rse_domain_class_init(ObjectClass *oc, const void *data)
     ic->check = rse_idau_check;
 }
 
-static void rse_add_external_devices(ZenaRSEState *machine)
+static MemTxResult rse_flash_read(void *opaque, hwaddr addr, uint64_t *value,
+                                  unsigned size, MemTxAttrs attrs)
 {
-    ZenaRSEDomain *s = &machine->domain;
-    ZenaFabric *fabric;
+    return memory_region_dispatch_read(opaque, addr, value,
+                                       size_memop(size) | MO_LE, attrs);
+}
+
+static MemTxResult rse_flash_write(void *opaque, hwaddr addr, uint64_t value,
+                                   unsigned size, MemTxAttrs attrs)
+{
+    return memory_region_dispatch_write(opaque, addr, value,
+                                        size_memop(size) | MO_LE, attrs);
+}
+
+static const MemoryRegionOps rse_flash_ops = {
+    .read_with_attrs = rse_flash_read,
+    .write_with_attrs = rse_flash_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 8 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static void rse_add_external_devices(Object *parent, ZenaRSEDomain *s,
+                                     ZenaFabric *fabric, const char *image)
+{
     DeviceState *flash = qdev_new(TYPE_PFLASH_CFI01);
     MemoryRegion *flash_mr;
 
-    object_property_add_child(OBJECT(machine), "boot-flash", OBJECT(flash));
+    object_property_add_child(parent, "boot-flash", OBJECT(flash));
     qdev_prop_set_uint32(flash, "num-blocks", 16384);
     qdev_prop_set_uint64(flash, "sector-length", 4096);
     qdev_prop_set_uint8(flash, "width", 1);
@@ -896,23 +941,57 @@ static void rse_add_external_devices(ZenaRSEState *machine)
     sysbus_realize_and_unref(SYS_BUS_DEVICE(flash), &error_fatal);
     flash_mr = pflash_cfi01_get_memory(PFLASH_CFI01(flash));
     memset(memory_region_get_ram_ptr(flash_mr), 0xff, 64 * MiB);
+    /*
+     * Keep visibility in this stable MMIO window. Byte programming toggles
+     * the CFI backend's ROMD state repeatedly; publishing those changes in
+     * every fabric view needlessly rebuilds all CPU memory maps. The raw
+     * region is disabled and unmapped, but retains its storage and device
+     * callbacks. Dispatch still executes the complete CFI command protocol.
+     */
+    memory_region_set_enabled(flash_mr, false);
+    memory_region_init_io(&s->flash_window, OBJECT(s), &rse_flash_ops, flash_mr,
+                          "zena-rse.flash-window", 64 * MiB);
     memory_region_add_subregion(s->root, 0xb0000000,
-        rse_secure_filter(s, flash_mr, false, "zena-rse.flash-secure"));
-    if (machine->flash_image &&
-        load_image_mr(machine->flash_image, flash_mr) < 0) {
+        rse_secure_filter(s, &s->flash_window, false, "zena-rse.flash-secure"));
+    if (image &&
+        load_image_mr(image, flash_mr) < 0) {
         error_report("Could not load RSE flash image '%s' (maximum 64 MiB)",
-                     machine->flash_image);
+                     image);
         exit(1);
     }
     zena_rse_register_reset_device(s, flash);
-    fabric = zena_fabric_create(OBJECT(machine));
     zena_fabric_export(fabric, "host-uart", 0x20000d0300000ULL,
         sysbus_mmio_get_region(SYS_BUS_DEVICE(s->uart), 0), 0, 0x1000,
         ZENA_FABRIC_NONSECURE);
     zena_fabric_export(fabric, "boot-flash", 0x8000060000000ULL,
-        flash_mr, 0, 64 * MiB, ZENA_FABRIC_SECURE);
+        &s->flash_window, 0, 64 * MiB, ZENA_FABRIC_SECURE);
     zena_rse_register_reset_device(s, DEVICE(zena_rse_atu_create(
-        OBJECT(machine), s->root, fabric, zena_rse_get_irq(s, 39))));
+        parent, s->root, fabric, zena_rse_get_irq(s, 39))));
+}
+
+ZenaRSEDomain *zena_rse_create_rom(Object *parent, MemoryRegion *root,
+                                  unsigned cluster, unsigned serial,
+                                  ZenaFabric *fabric, const char *rom,
+                                  const char *flash, const char *otp,
+                                  const char *provisioning)
+{
+    ZenaRSEDomain *s = ZENA_RSE_DOMAIN(object_new(TYPE_ZENA_RSE_DOMAIN));
+
+    object_property_add_child(parent, "rse", OBJECT(s));
+    object_unref(OBJECT(s));
+    rse_domain_init(s, OBJECT(s), root, ARM_CPU_TYPE_NAME("cortex-m55"),
+                    0x11000000, cluster, serial, true, NULL, NULL);
+    if (rom) {
+        load_image_targphys_as(rom, 0x11000000, 128 * KiB,
+                              &s->loader_as, &error_fatal);
+    }
+    if (provisioning) {
+        load_image_targphys_as(provisioning, 0x31060000, 128 * KiB,
+                              &s->loader_as, &error_fatal);
+    }
+    rse_add_boot_devices(OBJECT(s), s, 0x11000000, otp, NULL);
+    rse_add_external_devices(OBJECT(s), s, fabric, flash);
+    return s;
 }
 
 static void rse_init(MachineState *ms)
@@ -970,7 +1049,8 @@ static void rse_init(MachineState *ms)
     }
     rse_add_boot_devices(OBJECT(s), &s->domain, s->init_svtor,
                           s->otp_image, s->otp_output);
-    rse_add_external_devices(s);
+    rse_add_external_devices(OBJECT(s), &s->domain,
+        zena_fabric_create(OBJECT(s)), s->flash_image);
 }
 
 static char *rse_get_boot_mode(Object *obj, Error **errp)
