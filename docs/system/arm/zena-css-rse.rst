@@ -43,9 +43,10 @@ Supported devices
   Secure VTOR/AIRCR, SAU and MPU locks.
 * LCM lifecycle, OTP programming/count checks, secure provisioning reset,
   ILCU/OTP-wrapper/DCSU registers, and SAM event status/interrupt routing.
-* CryptoCell SHA-224/256, AES and TRNG register paths, a bounded 2048-bit PKA,
-  KMU hardware/software key export, TRAM key registers and Integrity Checker
-  zero-bit counting. Unsupported crypto operations return errors.
+* CryptoCell SHA-224/256, AES/GHASH, ChaCha20 and TRNG register paths, a bounded
+  2048-bit PKA, KMU hardware/software key export, TRAM key registers and
+  Integrity Checker zero-bit counting. Unsupported crypto operations return
+  errors.
 * In the standalone machine, an RSE ATU and 64 MiB CFI NOR flash, with a host
   UART export at the physical address used by the reference firmware.
 
@@ -109,6 +110,60 @@ PPC clear is a level: write the bit to clear, then write zero to release it.
 NSCCFG bit 1 allows the SAU to designate an NSC veneer in region 3. This does
 not make all Secure VM callable: the SAU must still identify the NSC region.
 
+CryptoCell AES-GCM
+------------------
+
+The shared hash selector at offset ``0x6a4`` selects GHASH when programmed
+to 2. GHASH has a write-only subkey at ``0x960``, a readable/writable field
+state at ``0x970``, idle status at ``0x980`` and initialization at ``0x984``.
+Initialization preserves the separately programmed field state. Engine 7
+processes padded GHASH blocks; engine 10 encrypts with AES-CTR and hashes
+the ciphertext while writing it to memory; engine 3 hashes the input
+ciphertext while decrypting it. In-place operation is supported.
+
+The reference TF-M driver supplies padded associated data and the final
+length block. A partial final cipher block requires the matching
+AES_REMAIN value; only its actual bytes are written to memory, and its
+GHASH contribution is padded with zeros. GCTR increments the low 32 bits
+of the counter. Firmware calculates the tag by running the final GHASH
+state through AES-CTR with its saved initial counter, and performs tag
+comparison itself. The model does not bypass authentication or fabricate
+successful verification.
+
+The supported combined routes require AES-CTR and GHASH selection. Other
+combined routes, non-block-aligned standalone GHASH input and mismatched
+tail lengths produce DMA errors. Existing DMA bounds, transaction-error
+and security checks remain active. Native tests cover standard AES-GCM
+ciphertext and tag vectors, encryption/decryption, associated data,
+partial tails, altered ciphertext, state restoration and reset. FVP DMA
+comparison covers a full-block AES-GCM vector and register discovery;
+this is functional evidence, not hardware cryptographic qualification.
+
+CryptoCell ChaCha20
+-------------------
+
+The ChaCha engine uses the CC3XX register layout at CryptoCell offsets
+``0x380`` through ``0x3e8`` and the shared memory DMA interface with engine
+selection 16. It implements 20 rounds, a 256-bit key, 64-bit or 96-bit nonces,
+stream continuation across DMA transfers, and readable counter/nonce state.
+The 64-bit nonce configuration carries into the high counter word; in the
+96-bit configuration that word is part of the nonce and remains unchanged.
+The INIT control bit starts a new stream from the programmed state.
+
+Key registers are write-only. Software reset clears the ChaCha key, stream
+state and generated Poly1305 key registers. The Poly1305-key control bit
+captures the first 32 bytes of counter-zero output; authentication itself
+is performed by firmware using the PKA interface. DMA completion, output
+bounds, memory transaction errors and Secure/Non-secure attributes use the
+same paths as the other modeled CryptoCell engines.
+
+Salsa, 128-bit keys, reduced-round variants and nonzero byte/word-order
+configuration are unsupported and produce a DMA error.
+There is no claim of complete CryptoCell coverage, hardware timing or
+side-channel equivalence. The focused crypto qtests include the independent
+ChaCha block and cipher vectors from RFC 8439, segmented transfers,
+counter carry, reset and rejected configurations.
+
 Loading firmware
 ----------------
 
@@ -148,9 +203,11 @@ and complete boot gating are not modeled. Migration is blocked.
 
 The standalone ATU exports RSE flash and the host UART only. It does not supply
 SCP power responses, SI boot/reset handshakes, AP flash or a full CSS boot flow.
-The combined ``zena-css-full`` machine still uses its integrated-runtime entry
-contract. CFI storage is volatile; the reference driver's 256-byte simulated
-erase does not establish correct 4 KiB sector reuse.
+The combined ``zena-css-full`` machine also provides an RSE ROM entry mode;
+see its board documentation for the external domains and boot contract.
+CFI storage is volatile across process exits and retained across system
+resets. The reference driver's 256-byte simulated erase does not establish
+correct 4 KiB sector reuse.
 
 Cryptographic operations execute functional software algorithms with host
 entropy. They are not constant-time hardware, physical key isolation,

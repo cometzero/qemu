@@ -180,6 +180,22 @@ The standalone machine uses QEMU's native ``pflash_cfi01`` with 16,384
 width four. This matches the reference software's byte command path and
 query stride. It is not a statement about a physical flash package.
 
+The CFI backend is accessed through a stable MMIO window in both the
+standalone and combined ROM machines. Its raw ROMD region is disabled and
+unmapped; reads and writes dispatch to the original CFI command engine.
+This preserves command/status behavior, storage and reset while avoiding
+whole-machine memory-map rebuilds on each byte-program command. Direct
+RSE and ATU accesses share the same command state and Secure-only storage.
+Eight-byte reads split into supported four-byte accesses. The window does
+not provide ROMD/XIP acceleration; reference firmware copies executable
+images into RAM.
+
+This removes the host-side mapping cost that made blank ITS/PS formatting
+take hundreds of seconds in the combined model. It does not change the
+firmware's erase algorithm or establish physical flash timing. Flash data
+survives system reset, while command state returns to array mode; changes
+are not written back to the input image.
+
 There is a separate limitation in the reference firmware's
 ``spi_strataflashj3_flash_lib.c``: its sector erase entry point programs
 256 bytes of ``0xff`` instead of issuing a block-erase command for the

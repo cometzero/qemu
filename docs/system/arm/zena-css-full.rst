@@ -4,8 +4,9 @@ Zena CSS integrated development machine (``zena-css-full``)
 This local TCG machine combines AP Cortex-A720AE CPUs, five Safety Island
 Cortex-R82AE CPUs and one RSE Cortex-M55 in one AArch64 QEMU process.
 The currently implemented ``integrated-runtime`` profile loads independent
-development firmware images. It does not implement the reference RSE ROM
-authenticated boot chain; requesting ``boot-mode=rse-rom`` is an error.
+development firmware images. The experimental ``rse-rom`` profile starts
+the RSE at its ROM vector and has booted the deployed reference firmware
+through Linux's multi-user target.
 
 Topology and boot
 -----------------
@@ -19,7 +20,8 @@ RAM hotplug, KVM and migration are unsupported.
 The AP keeps the system memory and DMA address space. SI and RSE have
 private address spaces. AP direct Linux boot, GIC initialization and PSCI
 target lookup are restricted to AP CPUs/devices. SI keeps its own GIC and
-RSE its own NVIC. The UART order is AP, SI CL0, SI CL1, RSE.
+RSE its own NVIC. The UART order is AP, SI CL0, SI CL1, RSE, followed by the AP secure
+UART in the ROM profile.
 
 Example (all paths refer to separately built development images)::
 
@@ -41,9 +43,9 @@ reset contract does not establish physical warm-reset retention behavior.
 The shared RSE domain includes SYSCTRL/CPU security locks, LCM/OTP, KMU,
 SAM, CryptoCell and Integrity Checker register models described in
 :doc:`zena-css-rse`. They use the RSE private address space. Their presence does
-not change this machine's boot profile or connect the external RSE/SCP/SI
-boot handshakes. The standalone RSE flash and host-UART exports are not added
-to the combined machine.
+not by itself complete the reference boot chain. The ROM profile adds
+RSE/SCP links, firmware-controlled SI/AP release, RSE flash and host-UART
+exports as described below.
 
 Development communication
 -------------------------
@@ -79,10 +81,246 @@ Realm output and overlapping regions are rejected in this profile.
 Limitations
 -----------
 
-AP starts directly in Linux; RSE and CL0 are independently host-loaded.
+In the integrated-runtime profile AP starts directly in Linux; RSE and CL0
+are independently host-loaded.
 This profile does not establish RSE-controlled SCP/AP release, TF-A/OP-TEE/
 Trusted Services/U-Boot boot, provisioning, verified image loading or
 firmware-controlled AP power management. Physical lockstep, CHI coherence
 and timing or functional safety certification are outside this functional
 development model. See the standalone machine documentation for the CPU
 and peripheral limitations inherited by each domain.
+
+Experimental ROM entry
+----------------------
+
+``boot-mode=rse-rom`` accepts ``-bios`` as the raw RSE ROM, ``rse-flash``
+as its flash image, optional ``rse-otp`` as initial OTP, and optional
+``rse-provisioning`` as the provisioning message loaded at ``0x31060000``.
+ROM and provisioning loads use the private RSE address space. The RSE UART
+is serial index 3. The reference SCP requires AP16 (22 total CPUs).
+The deployed HW_CONFIG describes only the four AP CPUs in cluster 0; the
+captured FVP Linux boot likewise activates four AP CPUs. Modeled CPU count
+and firmware-enabled CPU count must therefore be reported separately. Each AP
+redistributor is a separate 256 KiB discovery region in OS views, matching
+the reference HW_CONFIG; the management view retains a contiguous list.
+AP and SI CPUs start powered off, and host-loaded AP,
+SCP, Zephyr and TF-M runtime images are rejected in this profile.
+
+For example::
+
+  qemu-system-aarch64 -M zena-css-full,boot-mode=rse-rom,ap-flash=ap-flash-image.img,rse-flash=rse-flash-image.img,rse-provisioning=combined_provisioning_message.bin \
+    -smp 22 -bios rse-rom-image.img -display none -monitor none \
+    -serial null -serial null -serial null -serial stdio
+
+The ROM profile exports the SI SYSTOP PPU at host address
+``0x400002a600000``, SCR at ``0x400002a6b0000``, and the CL0/CL1 cluster
+safety and PPU register pages through the RSE fabric. SYSTOP PWPR/PWSR
+support OFF (0), FULL_RET (5), and ON (8) before any SI CPU is released;
+power removal from a running CPU is rejected. These transitions complete
+synchronously. CL0/CL1 cluster/core PPU writes require the corresponding
+CLUSTERSAFETY write key (``0xba`` at offset ``0x60``) in this profile.
+A key is consumed by the next PPU write; writes without a key are ignored.
+Cluster/core PPUs implement static OFF/ON, dynamic minimum-OFF retaining an
+active core ON, cluster operating modes, lock/unlock status, event masks and
+W1C status. DEVACTIVE follows modeled power state; WFI-driven transitions,
+retention and removal of power from a running SI core are unsupported. PPU
+interrupt output routing remains unconnected. The development runtime keeps
+its existing PPU programming contract. Other Utility Bus registers and their
+write-key invalidation behavior are not implemented.
+
+SI SCR MEMPROTCTLR at offset ``0x500`` implements the Cfg2 reset and writable
+mask ``0x133``. This uses the guide's reset value and the reference TF-M
+driver's LM0/LM1/SH1/SH2 definitions (the guide's field table lists only
+LM0/SH1/ROM). BL2 can disable LM0/SH1 protection, initialize RAM and restore
+the control value. RAM is error-free in this functional profile; ECC error
+injection, detection and reporting are not implemented. These control bits
+do not grant memory access or change the fabric security allowlist.
+
+The SMD SYSTOP PIK at host address ``0x20000d0200000`` implements SISYSCLK
+force bit 27: status at ``0xa00``, write-one set at ``0xa04`` and write-one
+clear at ``0xa08``. The write-only aliases read as zero. Other clock controls
+are rejected. The model uses fixed clocks and does not simulate dynamic
+gating latency. Full system reset clears the force bit; local RSE reset
+preserves the SMD state.
+
+The adjacent SMD SYSTOP PPU page at host ``0x20000d0201000`` provides a
+bounded ON-only boot subset: PWPR/PWSR report ON (8), IMR stores bits 5:0
+(reset ``0x3a``), ISR is empty with W1C writes, and IESR accepts zero to
+keep input edges masked. Only a static ON policy is accepted; power-off,
+retention, dynamic policies and edge enabling return a transaction error.
+No transition or interrupt is generated by this subset. Register offsets
+and masks follow `PPU architecture v1.1, DEN0051E
+<https://documentation-service.arm.com/static/5f873177f86e16515cdb6d99>`_.
+
+The PPU permits both privileged and unprivileged Secure accesses: reference
+TF-M programs SI ATU output attributes to ``0xaaaa`` (including AxPROT[0]=0).
+Non-secure accesses are rejected. Clock-force registers retain their
+privileged-only restriction. This explicit boot export does not model the
+NI-710AE APU's requester allowlist or its firmware reconfiguration. Local
+RSE reset preserves IMR; full system reset restores the PPU boot state.
+
+The SI PCMA ATU configuration at ``0x31000000`` is exported to RSE at
+``0x4000031000000``. It reuses the RSE ATU register and translation engine:
+32 regions, 8 KiB pages, 32-bit input and 52-bit output. SI accesses at
+``0x80000000..0xffffffff`` use these translations. Disabled, overlapping or
+invalid-attribute mappings fail closed; live changes invalidate translations.
+The AP CMN configuration at host ``0x100000000`` is an additional secure
+fabric target. Other unexported targets still fault even if BL2 programs
+their mappings. SI PCPA and SI ATU error interrupt routing are not modeled;
+PCMA mismatch status/address and W1C are available. Local RSE reset preserves
+SI ATU state, while full system reset disables its regions.
+
+SI CL0 release now requires SYSTOP, cluster and core PPUs ON and CPUHALT
+deasserted. SCR CPUHALT uses bit 0 for CL0 and bits 8..11 for Cfg2 CL1, as in
+the reference TF-M driver. Reasserting CPUHALT does not stop a running core.
+The default CL0 reset vector is ``0x120000000``. The existing development
+runtime's release policy is unchanged.
+
+CL0 has 32 KiB ITCM at private ``0x100000000`` and 32 KiB DTCM at
+``0x100100000`` in the ROM profile, with global aliases at ``0x110000000``
+and ``0x110100000``. SCR CL0_C0_CONFIG_0/1 report the actual base pins and
+CFGITCMEN (``0x01000001``/``0x01001000``). The region registers report size
+encoding 6; ITCM resets enabled at EL2, while DTCM resets disabled. The
+existing TCM permission and DTCM execute-never checks apply. These static
+configuration fields are read-only in this model. Standalone CL1 retains
+its existing 128 KiB profile and reset behavior.
+
+Two ROM-profile MHUv3 links connect RSE and CL0 using the existing doorbell
+transport, with eight 32-bit doorbell channels per direction:
+
+==================  ===============  ==========  =====================
+Direction           RSE host frame   SI frame    Interrupts
+==================  ===============  ==========  =====================
+RSE sender / SI RX  0x400003c000000  0x38140000  RSE138 ACK / SI105 RX
+SI sender / RSE RX  0x400003c020000  0x38100000  SI104 ACK / RSE139 RX
+==================  ===============  ==========  =====================
+
+Each implemented frame is 64 KiB within its 128 KiB hardware slot. RSE
+accesses the secure fabric exports through its ATU; shared SRAM at host
+``0x4000040000000`` is the payload storage. Receive masking, W1C, ACK and
+interrupts are real device state. OP_REQ controls the local operational
+request and is not a remote firmware-ready handshake. No synthetic SCMI
+response is generated.
+Full system reset clears both links. These shared links are not reset by
+RSE-local SYSRESETREQ; this does not establish hardware warm-reset behavior.
+Per-channel TrustZone and MHU safety extensions remain unsupported.
+
+The ROM profile also includes the FVP system-control expansion at host
+``0x20000d8000000``: PLL period/lock registers and RoS clock controls used
+by SCP. SI ATU translates ``0xd0000004`` to ``0x20000d8000004``; the earlier
+interpretation as host ``0x20000d0000004`` was incorrect. PLL acknowledgement
+is immediate; clock rates are not changed by these programming registers.
+
+SI NI-710AE primary, secondary and MHU discovery records match the captured
+FVP Cfg2 topology. APU region storage, masks, enable and locks are modeled;
+requester-ID traffic filtering and safety/PMU behavior are not implemented.
+The fabric's explicit access allowlists remain the enforced boundary.
+
+The ROM profile connects QEMU's native SBSA generic watchdog refresh frame
+at ``0x1a420000`` and control frame at ``0x1a430000``, with WS0 on AP SPI50
+(INTID82) and ``clock-frequency=125000000``. Its offset timeout uses
+QEMU_CLOCK_VIRTUAL independently of the shared SMD counter: counter stop,
+reload and increment changes do not alter watchdog progression. Native WCV
+handling uses QEMU nanosecond deadlines. This integration does not establish
+shared-counter or silicon timing equivalence. Refresh, control disable and
+reset clear first-stage interrupt state. The focused test covers refresh
+before and after expiry, first-stage status/IRQ routing, control disable
+and system reset, not second-stage watchdog action.
+
+The A720AE CPU implements TRFCR_EL1/EL2 filter programming state, including
+VHE aliases and architectural access traps. IMP_CPUECTLR_EL1 retains its
+TRM reset value, masks reserved fields and caps L2 way partitions at eight;
+IMP_CPUPWRCTLR_EL1 retains retention controls and CORE_PWRDN_EN, with ACTLR
+write-enable gates. These controls do not generate ETE trace packets or
+model cache allocation and retention timing. Writing CORE_PWRDN_EN alone
+does not switch off a CPU.
+
+The SMD system counter at host ``0x20000d0100000`` has control and read
+frames. The model uses a 125 MHz reference clock and shares its counter
+with AP/SI CPU generic timers and the AP memory-mapped timer frames. Like
+the observed reference FVP boot, 64-bit stores to the 32-bit CNTENCR/CNTINCR
+extensions are ignored, so SCP's initialization leaves the counter advancing
+at 125 MHz. A supported 32-bit CNTINCR write changes the increment; CNTFID0
+is frequency metadata and does not change the reference clock. These are
+functional counter semantics, not CPU throughput or cycle-accurate timing.
+The adjacent synchronization frame provides disabled, single-chip state and
+FVP identification; cross-chip synchronization is unsupported.
+Five SMCF MGIs support manual/periodic sampling, DMA through the AP/SMD ATUs,
+interrupts and W1C. Monitor values are invalid until explicitly supplied;
+physical sensors and CPU AMU sampling are not synthesized.
+
+AP Cluster Utility Bus controls provide keyed PPU ON/OFF, reset-vector
+programming, firmware-owned CPU release and SI interrupts 260..279. Dynamic
+minimum-OFF policy retains an active CPU ON. A static OFF request remains
+pending until the A720AE core executes WFI with CORE_PWRDN_EN set; the same
+handshake permits a dynamic minimum-OFF transition. This lets firmware finish
+its PSCI bookkeeping before power removal. Merely setting CORE_PWRDN_EN or
+executing WFE does not acknowledge powerdown. Completion updates PWSR,
+DEVACTIVE and PPU events, then schedules CPU reset/power-off. Readiness is
+valid only while the CPU remains halted in WFI. Full reset cancels pending
+requests. Retention, general idle policies and hardware clock/reset timing
+remain unsupported. The existing
+DSU-120AE cluster-control and shared RAS register banks are exposed at CUB
+offsets ``0x01000000`` and ``0x01020000``; their Non-secure views are RAZ/WI.
+The reserved aperture at offsets ``0x01400000..0x01ffffff`` reads zero,
+including the endpoint used by SCP ATU verification; writes are rejected.
+DSU register behavior retains the existing model's identification values
+and does not establish cache/coherency or power-gating equivalence to FVP.
+
+RSE monitor MHU0 has 16 doorbell channels at Secure ``0x50160000`` (PBX)
+and ``0x50170000`` (MBX), with NVIC interrupts 40/41. The opposite endpoints
+have no monitor firmware service: sender requests remain pending until a
+real receiver clears them, and no acknowledgement or response is fabricated.
+RSE-local reset clears these local endpoint models.
+
+``ap-flash`` loads the reference AP image into 128 MiB CFI flash at
+``0x38000000`` without writing back to the source file. ROM mode also provides
+2 MiB AP SRAM and 1 MiB SMD SRAM, plus the reference high DRAM bank of 2 GiB
+at ``0x20000000000`` in addition to the existing low 2 GiB. The AP secure
+UART is serial index 4 at ``0x1a410000``. Both AP UARTs and the RoS RTC
+repeat their native 4 KiB register banks across the reference 64 KiB windows,
+including the peripheral IDs used by Linux AMBA enumeration. AP and SMD
+expansion ATUs reuse the
+bounded translation engine; unexported destinations fail closed. These fabric
+checks do not enforce AP TrustZone isolation for directly mapped SRAM, SMD RAM,
+boot flash or the secure UART; that separate protection boundary remains
+unsupported. In particular, exporting boot flash as Secure does not restrict
+Non-secure AP accesses to its direct ``0x38000000`` mapping.
+The RoS NV counter is Secure read-only with FVP reset values 31/223 matching
+the deployed TF-A certificates; persistent rollback-counter updates are absent.
+
+Captured QEMU and FVP runs both complete RSE, SCP, Zephyr, TF-A, U-Boot and
+Linux's multi-user target using the deployed reference firmware. QEMU
+register tests and the AP16 integrated-runtime run remain separate evidence.
+The workspace wrapper
+``scripts/zena/run_zena_full_boot.sh --check-boot`` requires all five UART
+milestones and an actual reached multi-user target or login prompt; a queued
+target is insufficient. It rejects fatal exceptions, PFDI monitor errors and
+SMMU command-queue timeouts, with a default 600-second timeout. Plain
+invocation streams RSE UART continuously. The wrapper attaches the reference
+OS and capsule disks in snapshot mode, plus virtio network and RNG devices.
+It uses single-thread TCG with
+``-icount shift=0,sleep=off`` to give firmware busy loops a reproducible
+instruction-clock scheduling profile; this does not model hardware CPU
+frequency, relative core throughput or boot timing. An intermittent SI PFDI
+timeout was observed in this profile. A separate trace delivered 88 online
+events per SI core but left as little as 0.240 ms before the firmware's
+60 ms deadline; interrupt loss was not established. A separate repeat also
+hit an SCP exception while restoring its FIQ stack; a later trace through
+60 seconds of guest counter time did not reproduce it. A separate forced
+timer interrupt after the firmware restored ELR reproduced return-address
+loss and repeated stack pops. This injected case is not proof of the
+natural failure's cause and is not counted as boot evidence. Passing boot runs
+do not establish repeat-run stability or qualify that timing margin.
+The integrated-runtime profile remains
+available for the existing development firmware.
+
+A separately built SCP variant preserves the previous DAIF.F mask across
+critical sections. Its signed/encrypted SI0 primary slot was tested through
+the same RSE ROM flow: three QEMU cold boots and one FVP run reached Linux
+multi-user, with at least 30 host seconds of additional observation each.
+These runs did not change QEMU IRQ delivery, counter rate or firmware PFDI
+deadlines. Select this RSE flash explicitly; the wrapper's default still
+uses the original deployment. ``--settle-time`` adds post-boot observation
+within the total ``--timeout`` budget. This is bounded firmware-fix evidence,
+not general timing or long-run stability qualification.

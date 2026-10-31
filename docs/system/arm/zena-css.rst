@@ -19,8 +19,10 @@ Supported configuration
 * The FVP 6x4 CMN discovery topology at ``0x100000000`` and per-RN SAM.
 * One generic PCIe ECAM host with SMMUv3 translation and ITS MSI support.
 * AP PL011 UART at ``0x1a400000``, SPI 52 (INTID 84).
-* RoS PL031 RTC at ``0x300d0000``, SPI 268 (INTID 300).
-* Three modern virtio-mmio transports at the FVP RoS addresses below.
+  Its 64 KiB window repeats the native 4 KiB register bank, as on FVP.
+* RoS PL031 RTC at ``0x300d0000``, SPI 268 (INTID 300), with the same
+  64 KiB register mirroring.
+* Six modern virtio-mmio transports at the FVP RoS addresses below.
 
 .. list-table:: Virtio transports
    :header-rows: 1
@@ -31,6 +33,15 @@ Supported configuration
    * - ``zena-virtio-blk0.0``
      - ``0x30020000``
      - 257 / 289
+   * - ``zena-virtio-blk1.0``
+     - ``0x30030000``
+     - 258 / 290
+   * - ``zena-virtio-blk2.0``
+     - ``0x30040000``
+     - 259 / 291
+   * - ``zena-virtio-blk3.0``
+     - ``0x30050000``
+     - 260 / 292
    * - ``zena-virtio-net0.0``
      - ``0x30060000``
      - 261 / 293
@@ -40,8 +51,10 @@ Supported configuration
 
 The machine creates the transports. Attach devices explicitly to these buses.
 The RTC and virtio devices are FVP RoS extensions, not physical CSS IP blocks.
-The generated DT describes actual MMIO register sizes, which can be smaller
-than the corresponding hardware apertures.
+The generated DT describes 64 KiB UART and RTC windows. Each window repeats
+the native 4 KiB register bank sixteen times, including the peripheral IDs
+that Linux reads at the end of the window. Virtio DT register sizes describe
+the native transport registers and can be smaller than FVP apertures.
 
 CPU configuration
 -----------------
