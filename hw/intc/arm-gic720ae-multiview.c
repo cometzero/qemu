@@ -190,8 +190,18 @@ static MemTxResult mv_view_read(void *opaque, hwaddr addr, uint64_t *value,
         } else if (off == 8) {
             bool last = true;
 
-            for (unsigned i = cpu + 1; i < s->gic->num_cpu; i++) {
-                last &= view && s->cpu_view[i] != view;
+            if (!view) {
+                /* The management view enumerates the complete aperture. */
+                last = cpu == s->gic->num_cpu - 1;
+            } else {
+                /* OS views terminate at native redistributor boundaries. */
+                for (unsigned i = cpu; i + 1 < s->gic->num_cpu &&
+                     !(s->gic->cpu[i].gicr_typer & GICR_TYPER_LAST); i++) {
+                    if (s->cpu_view[i + 1] == view) {
+                        last = false;
+                        break;
+                    }
+                }
             }
             *value = (*value & ~0x10ULL) | (last ? 0x10 : 0);
             if (view > 1) {
@@ -384,8 +394,14 @@ static void mv_realize(DeviceState *dev, Error **errp)
     address_space_init(&s->as, &s->backend, "gic720ae-private");
     memory_region_add_subregion(&s->backend, 0,
         sysbus_mmio_get_region(SYS_BUS_DEVICE(s->gic), 0));
-    memory_region_add_subregion(&s->backend, RD_BASE,
-        sysbus_mmio_get_region(SYS_BUS_DEVICE(s->gic), 1));
+    for (unsigned i = 0, offset = RD_BASE;
+         i < s->gic->nb_redist_regions; i++) {
+        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(s->gic),
+                                                 i + 1);
+
+        memory_region_add_subregion(&s->backend, offset, mr);
+        offset += memory_region_size(mr);
+    }
     memory_region_add_subregion(&s->backend, ITS_BASE,
         sysbus_mmio_get_region(SYS_BUS_DEVICE(s->its), 0));
     s->gic->view_opaque = s;
