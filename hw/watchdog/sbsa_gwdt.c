@@ -123,6 +123,7 @@ static void sbsa_gwdt_wor_update_timer(SBSA_GWDTState *s, WdtRefreshType rtype)
 
     if (rtype == EXPLICIT_REFRESH) {
         s->wcs &= ~(SBSA_GWDT_WCS_WS0 | SBSA_GWDT_WCS_WS1);
+        qemu_set_irq(s->irq, 0);
     }
 
     if (!(s->wcs & SBSA_GWDT_WCS_EN)) {
@@ -182,19 +183,16 @@ static void sbsa_gwdt_write(void *opaque, hwaddr offset, uint64_t data,
     switch (offset) {
     case SBSA_GWDT_WCS:
         s->wcs = data & SBSA_GWDT_WCS_EN;
-        qemu_set_irq(s->irq, 0);
         sbsa_gwdt_wor_update_timer(s, EXPLICIT_REFRESH);
         break;
 
     case SBSA_GWDT_WOR:
         s->worl = data;
-        qemu_set_irq(s->irq, 0);
         sbsa_gwdt_wor_update_timer(s, EXPLICIT_REFRESH);
         break;
 
     case SBSA_GWDT_WORU:
         s->woru = data & SBSA_GWDT_WOR_MASK;
-        qemu_set_irq(s->irq, 0);
         sbsa_gwdt_wor_update_timer(s, EXPLICIT_REFRESH);
         break;
 
@@ -227,6 +225,7 @@ static void wdt_sbsa_gwdt_reset(DeviceState *dev)
     s->worl = 0;
     s->woru = 0;
     s->id = SBSA_GWDT_ID;
+    qemu_set_irq(s->irq, 0);
 }
 
 static void sbsa_gwdt_timer_sysinterrupt(void *opaque)
