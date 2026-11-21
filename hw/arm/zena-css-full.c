@@ -27,6 +27,7 @@
 #include "system/system.h"
 #include "hw/misc/zena-rse-atu.h"
 #include "hw/misc/zena-smcf.h"
+#include "hw/misc/zena-ap-sbist.h"
 #include "hw/misc/zena-ni710ae-fmu.h"
 #include "hw/intc/arm-gic720ae-multiview.h"
 #include "hw/intc/arm-gic720ae-fmu.h"
@@ -591,6 +592,15 @@ static void zena_full_init(MachineState *ms)
     s->si = zena_si_create(OBJECT(s), &s->si_root, nap, nap / 4, 1,
                            s->scp_firmware, s->zephyr_firmware,
                            false, s->rom_boot);
+    for (unsigned i = 0; i < nap; i++) {
+        hwaddr base = 0x140100000ULL + (i / 4) * 0x4000000 +
+                      (i % 4) * 0x10000;
+        g_autofree char *name = g_strdup_printf("ap-sbist%u", i);
+
+        /* Active SI0 config_sbistc.c maps EQ_FAIL_CORE0..15 to 210..225. */
+        zena_ap_sbist_create(OBJECT(s), name, get_system_memory(), base,
+                             zena_si_get_fmu_record(s->si, 1, 210 + i));
+    }
     /* Development-only shared payload storage; both views share SI SRAM. */
     memory_region_init_alias(&s->ap_si_mailbox, OBJECT(s), "ap-si-mailbox",
                              &s->si_root, 0x40000000, 0x1000);

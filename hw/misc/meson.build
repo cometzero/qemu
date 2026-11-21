@@ -195,3 +195,5 @@ system_ss.add(when: 'CONFIG_ZENA_CSS_SI', if_true: files('zena-ni710ae.c'))
 
 system_ss.add(when: 'CONFIG_ZENA_CSS_SI', if_true: files('zena-ssu.c'))
 system_ss.add(when: 'CONFIG_ZENA_CSS_SI', if_true: files('zena-ni710ae-fmu.c'))
+
+system_ss.add(when: 'CONFIG_ZENA_CSS_FULL', if_true: files('zena-ap-sbist.c'))

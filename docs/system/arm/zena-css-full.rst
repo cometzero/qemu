@@ -268,6 +268,36 @@ including the endpoint used by SCP ATU verification; writes are rejected.
 DSU register behavior retains the existing model's identification values
 and does not establish cache/coherency or power-gating equivalence to FVP.
 
+AP SBIST fault-injection compatibility
+------------------------------------
+
+Each configured AP core has a Secure SBIST window at cluster CUB base plus
+``0x00100000 + core * 0x10000``. The implemented subset follows reference
+TF-A PFDI_ERROR and observed FVP Cfg2 behavior: an aligned 64-bit store of
+``4`` to FCTLR generates one ERR_IN event at SI FMU1 record ``210 + cpu``.
+Repeated stores generate repeated events without requiring a clear. The
+existing FMU enable, severity, acknowledgement and interrupt routing apply;
+the device does not fabricate SCP messages or PFDI return values.
+
+FCTLR resets to ``160 << 32``, SIDR reads ``0x41000000`` and FPIR/FFMIR/SOR
+read zero, matching paused cold-reset FVP observations on cluster 0. Only
+aligned Secure 64-bit accesses to these five words are supported (QEMU debug
+accesses with unspecified attributes are also accepted). Other commands,
+offsets and widths fail; FCTLR readback records the last accepted command.
+The active SCP configuration supplies the 16-core FMU record assignment;
+FVP runtime observations cover cluster 0 only. SBIST execution, deadlock
+watchdogs, E_CPU_CSR mirrors, undocumented commands and physical safety
+behavior remain unsupported.
+
+The reference TF-A image links a weak placeholder ``cpu_self_test_run``
+which returns success without executing diagnostic algorithms. Its advertised
+41 test IDs do not establish SBIST execution or diagnostic coverage. A real
+STL backend and its controller programming contract are required to extend
+this fault-injection subset into algorithm execution support.
+
+RSE monitor communication
+-------------------------
+
 RSE monitor MHU0 has 16 doorbell channels at Secure ``0x50160000`` (PBX)
 and ``0x50170000`` (MBX), with NVIC interrupts 40/41. The opposite endpoints
 have no monitor firmware service: sender requests remain pending until a

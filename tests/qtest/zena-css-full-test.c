@@ -95,6 +95,50 @@ static void test_topology(gconstpointer opaque)
     qtest_quit(qts);
 }
 
+/* Debug accesses use unspecified attributes, not CPU security transactions. */
+static void test_ap_sbist(gconstpointer opaque)
+{
+    unsigned ncpu = GPOINTER_TO_UINT(opaque);
+    unsigned nap = ncpu - 6;
+    QTestState *q = qtest_initf("-M zena-css-full,boot-mode=rse-rom "
+                               "-smp %u -nodefaults", ncpu);
+
+    for (unsigned i = 0; i < nap; i++) {
+        uint64_t base = UINT64_C(0x140100000) + (i / 4) * 0x4000000 +
+                        (i % 4) * 0x10000;
+
+        /* FVP cold-reset values; only the five observed 64-bit words exist. */
+        g_assert_cmphex(qtest_readq(q, base), ==, UINT64_C(160) << 32);
+        g_assert_cmphex(qtest_readq(q, base + 8), ==, 0);
+        g_assert_cmphex(qtest_readq(q, base + 16), ==, 0);
+        g_assert_cmphex(qtest_readq(q, base + 24), ==, 0x41000000);
+        g_assert_cmphex(qtest_readq(q, base + 32), ==, 0);
+
+        /* Narrow, unaligned and unsupported commands cannot arm a fault. */
+        qtest_writel(q, base, 4);
+        qtest_writeq(q, base + 1, 4);
+        qtest_writeq(q, base, 1);
+        qtest_writeq(q, base + 8, 4);
+        g_assert_cmphex(qtest_readq(q, base), ==, UINT64_C(160) << 32);
+        g_assert_cmphex(qtest_readq(q, base + 8), ==, 0);
+
+        qtest_writeq(q, base, 4);
+        g_assert_cmphex(qtest_readq(q, base), ==, 4);
+        qtest_writeq(q, base, 4);
+        g_assert_cmphex(qtest_readq(q, base), ==, 4);
+        qtest_writeq(q, base, 0); /* No invented clear operation. */
+        g_assert_cmphex(qtest_readq(q, base), ==, 4);
+    }
+    qtest_system_reset(q);
+    for (unsigned i = 0; i < nap; i++) {
+        uint64_t base = UINT64_C(0x140100000) + (i / 4) * 0x4000000 +
+                        (i % 4) * 0x10000;
+
+        g_assert_cmphex(qtest_readq(q, base), ==, UINT64_C(160) << 32);
+    }
+    qtest_quit(q);
+}
+
 /* HMP selects a CPU address space; these are debug, not security accesses. */
 static uint32_t cpu_read(QTestState *q, unsigned cpu, uint64_t addr)
 {
@@ -500,6 +544,10 @@ static void test_invalid(gconstpointer opaque)
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
+    qtest_add_data_func("zena-css-full/sbist-ap4", GUINT_TO_POINTER(10),
+                        test_ap_sbist);
+    qtest_add_data_func("zena-css-full/sbist-ap16", GUINT_TO_POINTER(22),
+                        test_ap_sbist);
     qtest_add_func("zena-css-full/persistent-flash", test_persistent_flash);
     qtest_add_func("zena-css-full/rom-topology", test_rom_topology);
     qtest_add_func("zena-css-full/rom-watchdog", test_rom_watchdog);
