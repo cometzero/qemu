@@ -128,6 +128,12 @@ on ``pcie.0`` use their 16-bit Requester ID as the Stream ID. The generated
 ``iommu-map`` and ``msi-map`` describe this contract. FVP RoS virtio-mmio
 devices continue to use the AP DMA address space.
 
+The Event queue reports discarded records through ``EVENTQ_PROD.OVFLG`` and
+``EVENTQ_CONS.OVACKFLG``. Full queues preserve existing records; making room
+permits new records even before overflow acknowledgement. A real Event queue
+write abort instead raises ``GERROR.EVENTQ_ABT_ERR`` and suspends delivery
+until software acknowledges it through ``GERRORN``.
+
 The PCI host uses the developer guide's example ECAM0 address
 ``0x10000000000`` (256 MiB), low MMIO at ``0x60000000`` (512 MiB), and high
 MMIO at ``0x10100000000`` (512 MiB). It supports MSI/MSI-X endpoints;

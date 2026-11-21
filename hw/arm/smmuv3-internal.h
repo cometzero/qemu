@@ -105,7 +105,8 @@ static inline bool smmuv3_q_empty(SMMUQueue *q)
 
 static inline void queue_prod_incr(SMMUQueue *q)
 {
-    q->prod = (q->prod + 1) & WRAP_INDEX_MASK(q);
+    /* Preserve the Event queue overflow flag while advancing the index. */
+    q->prod = deposit32(q->prod, 0, q->log2size + 1, q->prod + 1);
 }
 
 static inline void queue_cons_incr(SMMUQueue *q)

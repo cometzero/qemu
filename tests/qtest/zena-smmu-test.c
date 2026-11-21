@@ -150,6 +150,88 @@ static void test_bypass_abort_reset(void)
     cleanup(&s);
 }
 
+static void test_eventq_overflow(void)
+{
+    ZenaSMMUTest s = {};
+    uint64_t first;
+
+    setup(&s);
+    qtest_writel(s.qts, SMMU_BASE + A_CR0, 5);
+    qtest_writeq(s.qts, SMMU_BASE + A_EVENTQ_BASE, EVENTQ);
+    qtest_writel(s.qts, SMMU_BASE + A_CR0, 0xd);
+    qtest_writeq(s.qts, PGTABLE, UINT64_C(0x8000077d));
+    stream(&s, 6);
+    qtest_writel(s.qts, TARGET, 0xa55a1234);
+    g_assert_cmphex(dma(&s, IOVA), ==, ITD_DMA_ERR_TX_FAIL);
+    first = qtest_readq(s.qts, EVENTQ);
+    g_assert_cmphex(first & 0xff, ==, 0x13);
+    g_assert_cmphex(qtest_readl(s.qts, SMMU_BASE + A_EVENTQ_PROD), ==, 1);
+
+    /* Full queues lose new records, preserving the old record and index. */
+    qtest_writel(s.qts, 0x20000c18, 8); /* INTID 97 is edge-triggered. */
+    qtest_writel(s.qts, SMMU_BASE + A_IRQ_CTRL, 4);
+    qtest_writel(s.qts, 0x2000028c, 2); /* Clear combined SPI 65 pending. */
+    for (unsigned i = 0; i < 2; i++) {
+        g_assert_cmphex(dma(&s, IOVA + 4), ==, ITD_DMA_ERR_TX_FAIL);
+        g_assert_cmphex(qtest_readl(s.qts, SMMU_BASE + A_EVENTQ_PROD),
+                        ==, 0x80000001);
+        g_assert_cmphex(qtest_readq(s.qts, EVENTQ), ==, first);
+        g_assert_cmphex(qtest_readq(s.qts, EVENTQ + 16), ==, IOVA);
+        g_assert_cmphex(qtest_readl(s.qts, SMMU_BASE + A_GERROR), ==, 0);
+    }
+    g_assert_cmphex(qtest_readl(s.qts, 0x2000020c) & 2, ==, 2);
+    /* Space can be reused even before software acknowledges overflow. */
+    qtest_writel(s.qts, SMMU_BASE + A_EVENTQ_CONS, 1);
+    g_assert_cmphex(dma(&s, IOVA + 4), ==, ITD_DMA_ERR_TX_FAIL);
+    g_assert_cmphex(qtest_readl(s.qts, SMMU_BASE + A_EVENTQ_PROD),
+                    ==, 0x80000000);
+    g_assert_cmphex(qtest_readq(s.qts, EVENTQ + 16), ==, IOVA + 4);
+    g_assert_cmphex(dma(&s, IOVA), ==, ITD_DMA_ERR_TX_FAIL);
+    g_assert_cmphex(qtest_readl(s.qts, SMMU_BASE + A_EVENTQ_PROD),
+                    ==, 0x80000000);
+
+    /* Drain and acknowledge, then a new overflow toggles the flag back. */
+    qtest_writel(s.qts, SMMU_BASE + A_EVENTQ_CONS, 0x80000000);
+    g_assert_cmphex(dma(&s, IOVA), ==, ITD_DMA_ERR_TX_FAIL);
+    g_assert_cmphex(qtest_readl(s.qts, SMMU_BASE + A_EVENTQ_PROD),
+                    ==, 0x80000001);
+    g_assert_cmphex(dma(&s, IOVA), ==, ITD_DMA_ERR_TX_FAIL);
+    g_assert_cmphex(qtest_readl(s.qts, SMMU_BASE + A_EVENTQ_PROD), ==, 1);
+    g_assert_cmphex(qtest_readl(s.qts, TARGET), ==, 0xa55a1234);
+    qtest_system_reset(s.qts);
+    g_assert_cmphex(qtest_readl(s.qts, SMMU_BASE + A_EVENTQ_PROD), ==, 0);
+    g_assert_cmphex(qtest_readl(s.qts, SMMU_BASE + A_EVENTQ_CONS), ==, 0);
+    cleanup(&s);
+}
+
+static void test_eventq_abort_recovery(void)
+{
+    ZenaSMMUTest s = {};
+    uint64_t sam;
+
+    setup(&s);
+    qtest_writeq(s.qts, PGTABLE, UINT64_C(0x8000077d));
+    stream(&s, 6);
+    g_assert_cmphex(dma(&s, IOVA), ==, ITD_DMA_ERR_TX_FAIL);
+    g_assert_cmphex(qtest_readl(s.qts, SMMU_BASE + A_EVENTQ_PROD), ==, 1);
+    /* The configuration is cached; a fabric denial aborts event delivery. */
+    sam = qtest_readq(s.qts, RN344_STATUS);
+    qtest_writeq(s.qts, RN344_STATUS, sam & ~2ULL);
+    g_assert_cmphex(dma(&s, IOVA), ==, ITD_DMA_ERR_TX_FAIL);
+    g_assert_cmphex(qtest_readl(s.qts, SMMU_BASE + A_GERROR), ==, 4);
+    g_assert_cmphex(qtest_readl(s.qts, SMMU_BASE + A_EVENTQ_PROD), ==, 1);
+
+    /* Repairing the route must not restart delivery before GERRORN. */
+    qtest_writeq(s.qts, RN344_STATUS, sam);
+    g_assert_cmphex(dma(&s, IOVA), ==, ITD_DMA_ERR_TX_FAIL);
+    g_assert_cmphex(qtest_readl(s.qts, SMMU_BASE + A_EVENTQ_PROD), ==, 1);
+    qtest_writel(s.qts, SMMU_BASE + A_GERRORN, 4);
+    g_assert_cmphex(dma(&s, IOVA), ==, ITD_DMA_ERR_TX_FAIL);
+    g_assert_cmphex(qtest_readl(s.qts, SMMU_BASE + A_EVENTQ_PROD), ==, 2);
+    g_assert_cmphex(qtest_readq(s.qts, EVENTQ + 32) & 0xff, ==, 0x13);
+    cleanup(&s);
+}
+
 static void cmn_dma_check(ZenaSMMUTest *s, uint64_t addr, bool allowed)
 {
     const uint64_t sentinel = UINT64_C(0x1122334455667788);
@@ -246,5 +328,8 @@ int main(int argc, char **argv)
                    test_translate_and_invalidate);
     qtest_add_func("/zena/smmu/pci-bypass-abort-reset",
                    test_bypass_abort_reset);
+    qtest_add_func("/zena/smmu/eventq-overflow", test_eventq_overflow);
+    qtest_add_func("/zena/smmu/eventq-abort-recovery",
+                   test_eventq_abort_recovery);
     return g_test_run();
 }

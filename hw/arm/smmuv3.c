@@ -150,12 +150,18 @@ static MemTxResult smmuv3_write_eventq(SMMUv3State *s, Evt *evt)
     SMMUQueue *q = &s->eventq;
     MemTxResult r;
 
-    if (!smmuv3_eventq_enabled(s)) {
-        return MEMTX_ERROR;
+    if (!smmuv3_eventq_enabled(s) ||
+        ((s->gerror ^ s->gerrorn) & R_GERROR_EVENTQ_ABT_ERR_MASK)) {
+        return MEMTX_OK;
     }
 
     if (smmuv3_q_full(q)) {
-        return MEMTX_ERROR;
+        /* IHI0070 7.4: discard the record, reporting overflow, not an abort. */
+        if (!((q->prod ^ q->cons) & BIT(31))) {
+            q->prod ^= BIT(31);
+            smmuv3_trigger_irq(s, SMMU_IRQ_EVTQ, 0);
+        }
+        return MEMTX_OK;
     }
 
     r = queue_write(s, q, evt);
