@@ -289,6 +289,31 @@ Non-secure AP accesses to its direct ``0x38000000`` mapping.
 The RoS NV counter is Secure read-only with FVP reset values 31/223 matching
 the deployed TF-A certificates; persistent rollback-counter updates are absent.
 
+Persistent working images
+-------------------------
+
+ROM mode optionally accepts ``ap-flash-drive`` and ``rse-flash-drive`` naming
+QEMU block backends instead of ``ap-flash`` and ``rse-flash`` image loaders.
+The corresponding image and drive properties are mutually exclusive. Use
+separate working copies sized to the complete flash capacity (AP 128 MiB,
+RSE 64 MiB), with erased padding set to 0xff where needed. For example::
+
+  -drive if=none,id=apflash,format=raw,file=work/ap-flash.img
+  -drive if=none,id=rseflash,format=raw,file=work/rse-flash.img
+  -M zena-css-full,boot-mode=rse-rom,ap-flash-drive=apflash,rse-flash-drive=rseflash
+
+CFI program/erase operations update these backends using the native flash
+model. Block-layer read-only and snapshot options retain their usual meaning;
+do not attach reference deploy files writable. The ordinary image properties
+continue to load memory-only copies and never write the source images.
+
+``rse-otp-output`` exports the OTP state on orderly process exit. It must
+refer to a different path/inode from ``rse-otp``. Feed this exported file back
+through ``rse-otp`` on the next invocation, selecting a new output path.
+This exit snapshot does not provide crash-consistent OTP persistence or make
+the fixed RoS NV counters writable. Flash/OTP persistence alone does not
+establish capsule update, rollback protection, or AP warm-reset correctness.
+
 Captured QEMU and FVP runs both complete RSE, SCP, Zephyr, TF-A, U-Boot and
 Linux's multi-user target using the deployed reference firmware. QEMU
 register tests and the AP16 integrated-runtime run remain separate evidence.

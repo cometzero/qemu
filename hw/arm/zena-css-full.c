@@ -76,6 +76,9 @@ struct ZenaFullState {
     char *rse_flash;
     char *ap_flash;
     char *rse_otp;
+    char *rse_otp_output;
+    char *ap_flash_drive;
+    char *rse_flash_drive;
     char *rse_provisioning;
     char *rse_firmware;
     char *rse_ns_firmware;
@@ -540,6 +543,14 @@ static void zena_full_init(MachineState *ms)
         error_report("zena-css-full requires 2 GiB AP RAM without hotplug");
         exit(1);
     }
+    if ((!s->rom_boot && (s->ap_flash_drive || s->rse_flash_drive ||
+                         s->rse_otp_output)) ||
+        (s->ap_flash && s->ap_flash_drive) ||
+        (s->rse_flash && s->rse_flash_drive)) {
+        error_report("Zena persistent storage requires rse-rom; flash image "
+                     "and flash drive are mutually exclusive");
+        exit(1);
+    }
     if ((!s->rom_boot && (ms->firmware || s->ap_flash)) || ms->dtb) {
         error_report("zena-css-full integrated-runtime uses an AP Linux "
                      "-kernel and generated DT; -bios/-dtb are unsupported");
@@ -558,7 +569,8 @@ static void zena_full_init(MachineState *ms)
         (ms->kernel_filename || ms->initrd_filename ||
          (ms->kernel_cmdline && *ms->kernel_cmdline) || s->rse_firmware ||
          s->rse_ns_firmware || s->scp_firmware || s->zephyr_firmware ||
-         (!qtest_enabled() && (!ms->firmware || !s->rse_flash)))) {
+         (!qtest_enabled() && (!ms->firmware ||
+                              (!s->rse_flash && !s->rse_flash_drive))))) {
         error_report("rse-rom requires -bios and rse-flash, without "
                      "host-loaded runtime firmware");
         exit(1);
@@ -638,9 +650,15 @@ static void zena_full_init(MachineState *ms)
         qdev_prop_set_uint16(flash, "id0", 0x89);
         qdev_prop_set_uint16(flash, "id1", 0x18);
         qdev_prop_set_string(flash, "name", "zena-ap.flash");
+        if (s->ap_flash_drive) {
+            object_property_set_str(OBJECT(flash), "drive", s->ap_flash_drive,
+                                    &error_fatal);
+        }
         sysbus_realize_and_unref(SYS_BUS_DEVICE(flash), &error_fatal);
         flash_mr = pflash_cfi01_get_memory(PFLASH_CFI01(flash));
-        memset(memory_region_get_ram_ptr(flash_mr), 0xff, 128 * MiB);
+        if (!s->ap_flash_drive) {
+            memset(memory_region_get_ram_ptr(flash_mr), 0xff, 128 * MiB);
+        }
         memory_region_add_subregion(get_system_memory(), 0x38000000, flash_mr);
         if (s->ap_flash && load_image_mr(s->ap_flash, flash_mr) < 0) {
             error_report("Could not load AP flash image '%s' (maximum 128 MiB)",
@@ -657,7 +675,7 @@ static void zena_full_init(MachineState *ms)
         }
         s->rse = zena_rse_create_rom(OBJECT(s), &s->rse_root, nap / 4 + 2,
             3, s->fabric, ms->firmware, s->rse_flash, s->rse_otp,
-            s->rse_provisioning);
+            s->rse_provisioning, s->rse_flash_drive, s->rse_otp_output);
     } else {
         s->rse = zena_rse_create(OBJECT(s), &s->rse_root, nap / 4 + 2, 3,
                                  s->rse_firmware, s->rse_ns_firmware);
@@ -877,6 +895,9 @@ static void zena_full_set_mode(Object *obj, const char *value, Error **errp)
 ZENA_FULL_FIRMWARE_PROPERTY(flash, rse_flash)
 ZENA_FULL_FIRMWARE_PROPERTY(ap_flash, ap_flash)
 ZENA_FULL_FIRMWARE_PROPERTY(otp, rse_otp)
+ZENA_FULL_FIRMWARE_PROPERTY(otp_output, rse_otp_output)
+ZENA_FULL_FIRMWARE_PROPERTY(ap_flash_drive, ap_flash_drive)
+ZENA_FULL_FIRMWARE_PROPERTY(rse_flash_drive, rse_flash_drive)
 ZENA_FULL_FIRMWARE_PROPERTY(provisioning, rse_provisioning)
 ZENA_FULL_FIRMWARE_PROPERTY(rse, rse_firmware)
 ZENA_FULL_FIRMWARE_PROPERTY(rse_ns, rse_ns_firmware)
@@ -912,6 +933,9 @@ static void zena_full_finalize(Object *obj)
     g_free(s->rse_flash);
     g_free(s->ap_flash);
     g_free(s->rse_otp);
+    g_free(s->rse_otp_output);
+    g_free(s->ap_flash_drive);
+    g_free(s->rse_flash_drive);
     g_free(s->rse_provisioning);
     g_free(s->rse_firmware);
     g_free(s->rse_ns_firmware);
@@ -948,6 +972,15 @@ static void zena_full_class_init(ObjectClass *oc, const void *data)
                                    zena_full_set_ap_flash);
     object_class_property_add_str(oc, "rse-otp", zena_full_get_otp,
                                    zena_full_set_otp);
+    object_class_property_add_str(oc, "ap-flash-drive",
+                                   zena_full_get_ap_flash_drive,
+                                   zena_full_set_ap_flash_drive);
+    object_class_property_add_str(oc, "rse-flash-drive",
+                                   zena_full_get_rse_flash_drive,
+                                   zena_full_set_rse_flash_drive);
+    object_class_property_add_str(oc, "rse-otp-output",
+                                   zena_full_get_otp_output,
+                                   zena_full_set_otp_output);
     object_class_property_add_str(oc, "rse-provisioning",
                                    zena_full_get_provisioning,
                                    zena_full_set_provisioning);

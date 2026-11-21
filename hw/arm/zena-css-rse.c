@@ -1009,7 +1009,8 @@ static const MemoryRegionOps rse_flash_ops = {
 };
 
 static void rse_add_external_devices(Object *parent, ZenaRSEDomain *s,
-                                     ZenaFabric *fabric, const char *image)
+                                     ZenaFabric *fabric, const char *image,
+                                     const char *drive)
 {
     DeviceState *flash = qdev_new(TYPE_PFLASH_CFI01);
     MemoryRegion *flash_mr;
@@ -1023,9 +1024,14 @@ static void rse_add_external_devices(Object *parent, ZenaRSEDomain *s,
     qdev_prop_set_uint16(flash, "id0", 0x89);
     qdev_prop_set_uint16(flash, "id1", 0x18);
     qdev_prop_set_string(flash, "name", "zena-rse.flash");
+    if (drive) {
+        object_property_set_str(OBJECT(flash), "drive", drive, &error_fatal);
+    }
     sysbus_realize_and_unref(SYS_BUS_DEVICE(flash), &error_fatal);
     flash_mr = pflash_cfi01_get_memory(PFLASH_CFI01(flash));
-    memset(memory_region_get_ram_ptr(flash_mr), 0xff, 64 * MiB);
+    if (!drive) {
+        memset(memory_region_get_ram_ptr(flash_mr), 0xff, 64 * MiB);
+    }
     /*
      * Keep visibility in this stable MMIO window. Byte programming toggles
      * the CFI backend's ROMD state repeatedly; publishing those changes in
@@ -1058,7 +1064,9 @@ ZenaRSEDomain *zena_rse_create_rom(Object *parent, MemoryRegion *root,
                                   unsigned cluster, unsigned serial,
                                   ZenaFabric *fabric, const char *rom,
                                   const char *flash, const char *otp,
-                                  const char *provisioning)
+                                  const char *provisioning,
+                                  const char *flash_drive,
+                                  const char *otp_output)
 {
     ZenaRSEDomain *s = ZENA_RSE_DOMAIN(object_new(TYPE_ZENA_RSE_DOMAIN));
 
@@ -1074,8 +1082,8 @@ ZenaRSEDomain *zena_rse_create_rom(Object *parent, MemoryRegion *root,
         load_image_targphys_as(provisioning, 0x31060000, 128 * KiB,
                               &s->loader_as, &error_fatal);
     }
-    rse_add_boot_devices(OBJECT(s), s, 0x11000000, otp, NULL);
-    rse_add_external_devices(OBJECT(s), s, fabric, flash);
+    rse_add_boot_devices(OBJECT(s), s, 0x11000000, otp, otp_output);
+    rse_add_external_devices(OBJECT(s), s, fabric, flash, flash_drive);
     return s;
 }
 
@@ -1135,7 +1143,7 @@ static void rse_init(MachineState *ms)
     rse_add_boot_devices(OBJECT(s), &s->domain, s->init_svtor,
                           s->otp_image, s->otp_output);
     rse_add_external_devices(OBJECT(s), &s->domain,
-        zena_fabric_create(OBJECT(s)), s->flash_image);
+        zena_fabric_create(OBJECT(s)), s->flash_image, NULL);
 }
 
 static char *rse_get_boot_mode(Object *obj, Error **errp)

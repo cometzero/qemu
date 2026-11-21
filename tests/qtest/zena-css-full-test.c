@@ -350,6 +350,39 @@ static void test_rom_topology(void)
     qtest_quit(qts);
 }
 
+static void test_persistent_flash(void)
+{
+    g_autofree char *dir = g_dir_make_tmp("zena-full-flash-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(dir, "flash.bin", NULL);
+    g_autofree char *args = g_strdup_printf(
+        "-M zena-css-full,boot-mode=rse-rom,ap-flash-drive=flash "
+        "-smp 10 -nodefaults -drive if=none,id=flash,format=raw,file=%s", path);
+    uint8_t value = 0xff;
+    int fd = open(path, O_CREAT | O_RDWR, 0600);
+    QTestState *q;
+
+    g_assert_cmpint(fd, >=, 0);
+    g_assert_cmpint(ftruncate(fd, 128 * 1024 * 1024), ==, 0);
+    g_assert_cmpint(pwrite(fd, &value, 1, 0x1234), ==, 1);
+    close(fd);
+    q = qtest_init(args);
+    g_assert_cmphex(qtest_readb(q, 0x38001234), ==, 0xff);
+    qtest_writeb(q, 0x38001234, 0x40);
+    qtest_writeb(q, 0x38001234, 0x5a);
+    qtest_writeb(q, 0x38001234, 0xff);
+    g_assert_cmphex(qtest_readb(q, 0x38001234), ==, 0x5a);
+    qtest_system_reset(q);
+    g_assert_cmphex(qtest_readb(q, 0x38001234), ==, 0x5a);
+    qtest_qmp_assert_success(q, "{'execute':'quit'}");
+    qtest_wait_qemu(q);
+    qtest_quit(q);
+    q = qtest_init(args);
+    g_assert_cmphex(qtest_readb(q, 0x38001234), ==, 0x5a);
+    qtest_quit(q);
+    unlink(path);
+    rmdir(dir);
+}
+
 typedef struct InvalidArgs {
     const char *name;
     const char *option;
@@ -358,6 +391,18 @@ typedef struct InvalidArgs {
 } InvalidArgs;
 
 static const InvalidArgs invalid_args[] = {
+    { "otp-same-file", "-M",
+      "zena-css-full,boot-mode=rse-rom,rse-otp=/tmp/zena-same-otp,"
+      "rse-otp-output=/tmp/zena-same-otp",
+      "OTP output must differ" },
+    { "persistent-runtime", "-M", "zena-css-full,ap-flash-drive=flash",
+      "persistent storage requires rse-rom" },
+    { "flash-image-drive", "-M",
+      "zena-css-full,boot-mode=rse-rom,ap-flash=file,ap-flash-drive=flash",
+      "mutually exclusive" },
+    { "rse-image-drive", "-M",
+      "zena-css-full,boot-mode=rse-rom,rse-flash=file,rse-flash-drive=flash",
+      "mutually exclusive" },
     { "ap-only-count", "-smp", "4", "10 or 22 total CPUs" },
     { "other-count", "-smp", "16", "10 or 22 total CPUs" },
     { "count-overflow", "-smp", "4294967306", "10 or 22 total CPUs" },
@@ -393,6 +438,7 @@ static void test_invalid(gconstpointer opaque)
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
+    qtest_add_func("zena-css-full/persistent-flash", test_persistent_flash);
     qtest_add_func("zena-css-full/rom-topology", test_rom_topology);
     qtest_add_func("zena-css-full/rom-watchdog", test_rom_watchdog);
     qtest_add_func("zena-css-full/rom-mhu", test_rom_mhu);

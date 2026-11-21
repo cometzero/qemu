@@ -28,7 +28,9 @@ ZenaRSEDomain *zena_rse_create_rom(Object *parent, MemoryRegion *root,
                                   unsigned cluster, unsigned serial,
                                   ZenaFabric *fabric, const char *rom,
                                   const char *flash, const char *otp,
-                                  const char *provisioning);
+                                  const char *provisioning,
+                                  const char *flash_drive,
+                                  const char *otp_output);
 
 /* Get an NVIC external interrupt input (0..191). */
 qemu_irq zena_rse_get_irq(ZenaRSEDomain *s, unsigned irq);
