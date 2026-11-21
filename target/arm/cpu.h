@@ -792,6 +792,7 @@ typedef struct CPUArchState {
     uint64_t cll_actlr[2];
     uint64_t a720ae_cpuectlr;
     uint64_t a720ae_cpupwrctlr;
+    uint64_t r82_cpupwrctlr;
     uint64_t a720ae_trfcr[2];
 
     /* AArch64 R-profile PMSA state, separate from the AArch32 MPU banks. */

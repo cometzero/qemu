@@ -150,3 +150,75 @@ Its CRI/ERI/FHI outputs are
 not yet connected to System FMU inputs: those integration routes remain
 unconfirmed. Secondary/MHU NI FMUs and RSE requester-side filtering remain
 outside this implementation.
+
+ROM-profile core power control
+------------------------------
+
+The full machine's RSE-ROM profile supports bounded SI core OFF/ON control.
+``IMP_CPUPWRCTLR_EL1.PWRDN`` (bit 0, reset zero) followed by WFI makes a
+Cortex-R82AE core ready for OFF. Ordinary WFI keeps DEVACTIVE asserted and
+can wake through the GIC. Powerdown WFI masks interrupt wake until reset,
+including an interrupt already pending when WFI executes. WFIRET and WFERET
+control dynamic full retention; FPURET remains RAZ/WI. EL1 writes trap because
+ACTLR_EL2.POWER is not implemented; EL2 controls this register directly, and
+HCR_EL2.TIDCP gates EL1 reads.
+
+An OFF request waits for the core's powerdown WFI; it does not stop a busy
+core. CPU-thread work resets/stops the CPU before reporting PWSR OFF.
+ON resets the CPU after the parent cluster is ON. CPUHALT can still hold
+the first fetch while PWSR reports ON; clearing CPUHALT releases RVBAR.
+The execution engine uses its internal OFF state for this first-fetch hold,
+separately from the powered PPU status. Later CPUHALT assertions do not halt
+a running CPU, and repeated clears do not reset it.
+Queued transitions are generation-checked so a later policy or system reset
+cannot execute a stale start/stop. Reversing a pending OFF with ON resets the
+powerdown-WFI core rather than leaving it asleep. PPU LOCK requires UNLK,
+and each PPU write requires the cluster safety key in the ROM profile.
+
+A cluster cannot enter OFF while a child is powered or has pending power work.
+Local core and cluster transitions preserve shared RAM and other domains.
+The existing standalone development profiles retain their ON-only policy.
+PPU status remains polled: reference SCP SI1 PPU configuration uses
+``FWK_INTERRUPT_NONE`` and no CPU interrupt destination was inferred.
+
+``tests/qtest/zena-si-power.py`` runs actual CL0 controller and CL1 victim
+EL2 code in the full board. It checks busy/ordinary-WFI/PWRDN distinctions,
+GIC wake masking, reset reentry, sibling progress, key/LOCK, core-before-parent
+ordering, and back-to-back OFF/ON. Bootstrap memory writes are debug loaders;
+the tested policies and observations execute in the guest. This is not the
+reference firmware or FVP power test.
+
+Dynamic power and core full retention
+-------------------------------------
+
+With a dynamic OFF policy, the SI GIC's per-redistributor ``wake-request``
+output drives the corresponding core's DEVACTIVE. A level wake is retained
+through an in-progress OFF and brings the core back through cold reset.
+Static OFF and LOCKED OFF suppress this wake; UNLK reevaluates an already
+asserted request. A dynamic parent powers ON before a child and OFF after
+the last child finishes OFF. Powered children, including FULL_RET and
+CPUHALT-held cores, prevent parent removal. Existing AP wake behavior is
+unchanged.
+
+Dynamic core FULL_RET (policy ``0x105``) supports WFI and WFE. WFIRET[6:4]
+and WFERET[9:7] select delays of 2, 8, 32, 64, 128, 256 or 512 architectural
+counter ticks; zero disables that entry path. The full board uses the shared
+counter source, including its stopped state, rather than writable CNTFRQ.
+An OFF core first powers ON to satisfy this minimum policy. Retention leaves
+CPU context intact, with PWSR reporting 5 and DISR reporting bit 5. Interrupts,
+events and GIC WakeRequest return it to ON without CPU reset. Idle exit,
+policy change and reset cancel the pending entry timer. Only dynamic
+FULL_RET is advertised by IDR0; static FULL_RET is rejected.
+
+The actual guest also checks PPI/SPI wake, simultaneous core wake, repeated
+cluster OFF/ON, wake before powerdown WFI, a held wake through UNLK, and
+policy rewriting while context resume is queued. Retention checks cover
+GPR/FP/system-register preservation, WFI/WFE resume, the longest entry delay,
+disabled entry, policy changes while retained, and cancellation while the
+shared counter is stopped. The runner's debug writes stop/restart that counter;
+retention programming and context checks execute in the guest.
+
+Static FULL_RET, FUNC_RET, cluster MEM_RET, SYSTOP retention, coherent snoop
+and debug-triggered transient power-up, physical cache flushing and power
+timing remain outside this subset. Retained QEMU RAM is not proof of physical
+cache retention. Migration remains unsupported for this machine.

@@ -155,6 +155,11 @@ static bool arm_cpu_has_work(CPUState *cs)
         return false;
     }
 
+    /* R82 powerdown WFI masks all wake events until reset. */
+    if (halt_reason == HALT_WFI && (cpu->env.r82_cpupwrctlr & 1)) {
+        return false;
+    }
+
     /*
      * A wake-up event should only wake us if we are halted on a WFE
      */

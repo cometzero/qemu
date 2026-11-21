@@ -1602,11 +1602,39 @@ void aarch64_max_v9_tcg_initfn(Object *obj)
  * PMSA-only. RAS/error injection, PMU, TCM and the optional EL1 VMSA are
  * not advertised by this initial model.
  */
+static CPAccessResult r82_cpupwrctlr_access(CPUARMState *env,
+                                           const ARMCPRegInfo *ri, bool read)
+{
+    /* ACTLR_EL2.POWER is not implemented and reads zero. */
+    if (arm_current_el(env) == 1 &&
+        (!read || (arm_hcr_el2_eff(env) & HCR_TIDCP))) {
+        return CP_ACCESS_TRAP_EL2;
+    }
+    return CP_ACCESS_OK;
+}
+
+static void r82_cpupwrctlr_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                                uint64_t value)
+{
+    /* shortcut: FPURET remains absent until FP activity is modeled. */
+    env->r82_cpupwrctlr = value & 0x3f1;
+}
+
+static const ARMCPRegInfo r82_power_regs[] = {
+    { .name = "IMP_CPUPWRCTLR_EL1", .state = ARM_CP_STATE_AA64,
+      .type = ARM_CP_IO, /* PPU readers on other CPUs hold the BQL. */
+      .opc0 = 3, .opc1 = 0, .crn = 15, .crm = 2, .opc2 = 7,
+      .access = PL1_RW, .fieldoffset = offsetof(CPUARMState, r82_cpupwrctlr),
+      .writefn = r82_cpupwrctlr_write, .resetvalue = 0,
+      .accessfn = r82_cpupwrctlr_access },
+};
+
 static void cortex_r82ae_initfn(Object *obj)
 {
     ARMCPU *cpu = ARM_CPU(obj);
     ARMISARegisters *isar = &cpu->isar;
 
+    define_arm_cp_regs(cpu, r82_power_regs);
     cpu->dtb_compatible = "arm,cortex-r82ae";
     set_feature(&cpu->env, ARM_FEATURE_V8);
     set_feature(&cpu->env, ARM_FEATURE_AARCH64);

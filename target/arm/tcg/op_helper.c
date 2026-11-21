@@ -381,7 +381,7 @@ void HELPER(wfi)(CPUARMState *env, uint32_t insn_len)
     uint32_t excp;
     int target_el = check_wfx_trap(env, false, &excp);
 
-    if (cpu_has_work(cs)) {
+    if (!(env->r82_cpupwrctlr & 1) && cpu_has_work(cs)) {
         /* Don't bother to go into our "low power state" if
          * we would just wake up immediately.
          */

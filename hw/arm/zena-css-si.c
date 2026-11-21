@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
  * Local development: CL0 SCP and CL1 Zephyr, without the AP/RSE boot chain.
- * Physical lockstep, ATU and retention are not modeled.
+ * Physical lockstep and cache/coherency power behavior are not modeled.
  */
 #include "qemu/osdep.h"
 #include "qemu/error-report.h"
@@ -26,6 +26,7 @@
 #include "hw/cpu/cluster.h"
 #include "hw/char/pl011.h"
 #include "hw/timer/zena-smd-timer.h"
+#include "hw/timer/zena-smd-counter.h"
 #include "hw/misc/zena-ni710ae.h"
 #include "hw/misc/zena-ni710ae-fmu.h"
 #include "hw/intc/arm_gicv3.h"
@@ -69,6 +70,14 @@ typedef struct SIRegion {
     unsigned index;
 } SIRegion;
 
+typedef struct SIIdle {
+    ZenaSIDomain *s;
+    unsigned cpu;
+    QEMUTimer timer;
+    uint64_t from, target;
+    bool pending;
+} SIIdle;
+
 struct ZenaSIState {
     MachineState parent_obj;
     ZenaSIDomain *domain;
@@ -106,6 +115,15 @@ struct ZenaSIDomain {
     bool ppu_key[2];
     uint32_t rvbar_lo[SI_CPUS], rvbar_hi[SI_CPUS];
     bool released[SI_CPUS];
+    unsigned power_generation[SI_CPUS];
+    bool power_pending[SI_CPUS];
+    bool wake_request[SI_CPUS];
+    IRQState wake_in[SI_CPUS];
+    bool power_updating;
+    bool retained[SI_CPUS];
+    SIIdle idle[SI_CPUS];
+    Notifier counter_notifier;
+    bool counter_attached;
     bool direct;
     bool boot_hold;
     unsigned first_slot;
@@ -139,10 +157,26 @@ static const MemoryRegionOps si_denied_ops = {
     .valid.max_access_size = 8,
 };
 
+static void si_retention_rearm(SIIdle *idle);
+
+static void si_counter_changed(Notifier *n, void *opaque)
+{
+    ZenaSIDomain *s = container_of(n, ZenaSIDomain, counter_notifier);
+
+    for (unsigned i = s->first_slot; i < SI_CPUS; i++) {
+        if (s->idle[i].pending) {
+            si_retention_rearm(&s->idle[i]);
+        }
+    }
+}
+
 void zena_si_set_counter(ZenaSIDomain *s, ZenaSMDCounter *counter)
 {
     assert(s->initialized && s->boot_hold);
     zena_smd_timer_set_counter(s->timer, counter);
+    s->counter_notifier.notify = si_counter_changed;
+    zena_smd_counter_register_consumer(counter, &s->counter_notifier);
+    s->counter_attached = true;
 }
 
 static bool si_view_enabled(void *opaque, unsigned cpu, unsigned group)
@@ -453,14 +487,59 @@ static const MemoryRegionOps si_gic_ops = {
     .impl.max_access_size = 8,
 };
 
-static void si_start_cpu(CPUState *cs, run_on_cpu_data data)
-{
-    ARMCPU *cpu = ARM_CPU(cs);
+typedef struct SIPowerWork {
+    ZenaSIDomain *s;
+    unsigned cpu, generation;
+    uint64_t vector;
+    bool on;
+} SIPowerWork;
 
+static void si_release(ZenaSIDomain *s);
+static void si_update_dynamic(ZenaSIDomain *s);
+static void si_queue_retained_resume(ZenaSIDomain *s, unsigned i);
+static bool si_ppu_active(ZenaSIDomain *s, unsigned index);
+static void si_ppu_complete(ZenaSIDomain *s, unsigned index, unsigned mode);
+
+static void si_cpu_power(CPUState *cs, run_on_cpu_data data)
+{
+    g_autofree SIPowerWork *work = data.host_ptr;
+    ZenaSIDomain *s = work->s;
+    unsigned i = work->cpu;
+    unsigned halt_bit = i ? i + 7 : 0;
+    bool held = work->on && s->boot_hold &&
+                (s->cpuhalt & BIT(halt_bit));
+
+    if (work->generation != s->power_generation[i]) {
+        return;
+    }
+    timer_del(&s->idle[i].timer);
+    s->idle[i].pending = false;
+    s->retained[i] = false;
     cpu_reset(cs);
-    cpu_set_pc(cs, data.host_ulong);
-    arm_set_cpu_power_state(cpu, PSCI_ON);
-    cs->halted = false;
+    if (work->on) {
+        cpu_set_pc(cs, work->vector);
+    }
+    /* CPUHALT gates first fetch, not the PPU power-on acknowledgement. */
+    arm_set_cpu_power_state(s->cpu[i], work->on && !held ? PSCI_ON : PSCI_OFF);
+    cs->halted = !work->on || held;
+    s->released[i] = work->on && !held;
+    s->power_pending[i] = false;
+    si_ppu_complete(s, i ? i : 7, work->on ? 8 : 0);
+    si_update_dynamic(s);
+}
+
+static void si_queue_power(ZenaSIDomain *s, unsigned i, bool on)
+{
+    SIPowerWork *work = g_new0(SIPowerWork, 1);
+
+    work->s = s;
+    work->cpu = i;
+    work->on = on;
+    work->generation = ++s->power_generation[i];
+    work->vector = ((uint64_t)s->rvbar_lo[i] << 8) |
+                   ((s->rvbar_hi[i] >> 26) << 2);
+    s->power_pending[i] = true;
+    async_run_on_cpu(CPU(s->cpu[i]), si_cpu_power, RUN_ON_CPU_HOST_PTR(work));
 }
 
 static void si_release(ZenaSIDomain *s)
@@ -470,57 +549,69 @@ static void si_release(ZenaSIDomain *s)
         unsigned core_ppu = i ? i : 7;
         unsigned halt_bit = i ? i + 7 : 0;
 
-        if (s->boot_hold && (s->ppu_state[5] != 8 ||
-                            (s->cpuhalt & (1U << halt_bit)))) {
+        bool held = s->boot_hold && (s->cpuhalt & BIT(halt_bit));
+
+        if (s->boot_hold && s->ppu_state[5] != 8) {
             continue;
         }
         if ((s->ppu_state[cluster_ppu] & 0xf) == 8 &&
-            (s->ppu_state[core_ppu] & 0xf) == 8 &&
-            !s->released[i]) {
-            uint64_t vector = ((uint64_t)s->rvbar_lo[i] << 8) |
-                              ((s->rvbar_hi[i] >> 26) << 2);
-            s->released[i] = true;
-            async_run_on_cpu(CPU(s->cpu[i]), si_start_cpu,
-                             RUN_ON_CPU_HOST_ULONG(vector));
+            !(s->ppu_state[core_ppu] & BIT(12)) &&
+            ((s->ppu_policy[core_ppu] & 0xf) == 8 ||
+             (s->ppu_policy[core_ppu] & 0x10f) == 0x105 ||
+             ((s->ppu_policy[core_ppu] & BIT(8)) &&
+              si_ppu_active(s, core_ppu))) &&
+            !s->released[i] && !s->power_pending[i] &&
+            !(held && (s->ppu_state[core_ppu] & 0xf) == 8)) {
+            si_queue_power(s, i, true);
         }
     }
+}
+
+static bool si_powerdown_ready(ZenaSIDomain *s, unsigned i)
+{
+    return (s->cpu[i]->env.r82_cpupwrctlr & 1) &&
+           qatomic_read(&CPU(s->cpu[i])->halted) &&
+           qatomic_read(&s->cpu[i]->env.halt_reason) == HALT_WFI;
 }
 
 static bool si_ppu_active(ZenaSIDomain *s, unsigned index)
 {
     if (index == 0) {
         for (unsigned i = 1; i < SI_CPUS; i++) {
-            if ((s->ppu_state[i] & 0xf) == 8) {
+            if ((s->ppu_state[i] & 0xf) != 0 || s->power_pending[i] ||
+                (!(s->ppu_state[i] & BIT(12)) &&
+                 ((s->ppu_policy[i] & 0xf) == 8 ||
+                  (s->ppu_policy[i] & 0x10f) == 0x105 ||
+                  ((s->ppu_policy[i] & BIT(8)) && s->wake_request[i])))) {
                 return true;
             }
         }
         return false;
     }
-    return (s->ppu_state[index == 6 ? 7 : index] & 0xf) == 8;
+    if (index == 6) {
+        return (s->ppu_state[7] & 0xf) != 0 || s->power_pending[0] ||
+               (!(s->ppu_state[7] & BIT(12)) &&
+                ((s->ppu_policy[7] & 0xf) == 8 ||
+                 (s->ppu_policy[7] & 0x10f) == 0x105 ||
+                 ((s->ppu_policy[7] & BIT(8)) && s->wake_request[0])));
+    }
+    if (index == 5) {
+        return (s->ppu_state[index] & 0xf) == 8;
+    }
+    unsigned cpu = index == 7 ? 0 : index;
+
+    /* A wake cannot cancel powerdown before the OFF acknowledgement. */
+    return (s->ppu_state[index] & 0xf) != 0 ?
+           (!s->boot_hold || (!si_powerdown_ready(s, cpu) &&
+            (!s->retained[cpu] || s->wake_request[cpu]))) :
+           s->wake_request[cpu];
 }
 
-static MemTxResult si_ppu_policy(ZenaSIDomain *s, unsigned index, uint32_t value)
+static void si_ppu_complete(ZenaSIDomain *s, unsigned index, unsigned mode)
 {
-    bool cluster = index == 0 || index == 6;
-    bool active = si_ppu_active(s, index);
-    unsigned mode = value & 0xf;
-    unsigned opmode = (value >> 16) & 0xf;
+    uint32_t value = s->ppu_policy[index];
     uint32_t old = s->ppu_state[index];
 
-    if ((!s->boot_hold && value != 8) || (value & ~0x010f110fU) ||
-        (mode != 0 && mode != 8) ||
-        (cluster ? opmode > 7 : opmode || (value & BIT(24)))) {
-        return MEMTX_ERROR;
-    }
-    /* shortcut: powered-core DEVACTIVE; add WFI hooks for dynamic idle. */
-    if ((value & BIT(8)) && active) {
-        mode = 8;
-    }
-    if (!mode && (cluster ? active :
-        s->released[index == 7 ? 0 : index])) {
-        return MEMTX_ERROR; /* Running CPU power-off is not implemented. */
-    }
-    s->ppu_policy[index] = value;
     s->ppu_state[index] = mode | (value & 0x010f0100);
     if ((value & 0x1100) == 0x1100 && !mode) {
         s->ppu_state[index] |= BIT(12);
@@ -538,9 +629,228 @@ static MemTxResult si_ppu_policy(ZenaSIDomain *s, unsigned index, uint32_t value
             s->ppu_isr[index] |= BIT(16);
         }
     }
-    /* shortcut: polled status; wire PPU interrupt routes when specified. */
+}
+
+static MemTxResult si_ppu_policy(ZenaSIDomain *s, unsigned index, uint32_t value)
+{
+    bool cluster = index == 0 || index == 6;
+    bool active = si_ppu_active(s, index);
+    unsigned mode = value & 0xf;
+    unsigned opmode = (value >> 16) & 0xf;
+    unsigned i = index == 7 ? 0 : index;
+
+    if ((!s->boot_hold && value != 8) || (value & ~0x010f110fU) ||
+        (mode != 0 && mode != 8 &&
+         !(mode == 5 && !cluster && (value & BIT(8)))) ||
+        (cluster ? opmode > 7 : opmode || (value & BIT(24)))) {
+        return MEMTX_ERROR;
+    }
+    if (s->ppu_state[index] & BIT(12)) {
+        return MEMTX_OK;
+    }
+    if ((value & BIT(8)) && (active || (mode == 5 && !s->released[i]))) {
+        mode = 8;
+    }
+    if (cluster && !mode && active) {
+        return MEMTX_ERROR;
+    }
+    if (!cluster && value != s->ppu_policy[index]) {
+        timer_del(&s->idle[i].timer);
+        s->idle[i].pending = false;
+    }
+    s->ppu_policy[index] = value;
+    if (!cluster && s->boot_hold) {
+        bool restart = s->power_pending[i] && si_powerdown_ready(s, i);
+        /* A later policy invalidates queued CPU work, including start/reset. */
+        s->power_generation[i]++;
+        s->power_pending[i] = false;
+        if (mode == 5) {
+            if (s->retained[i]) {
+                si_ppu_complete(s, index, 5);
+            }
+            return MEMTX_OK;
+        }
+        if (mode == 8 && restart) {
+            si_queue_power(s, i, true);
+            return MEMTX_OK;
+        }
+        if (mode == 8 && !s->released[i]) {
+            si_update_dynamic(s);
+            si_release(s);
+            return MEMTX_OK;
+        }
+        if (!mode && s->released[i]) {
+            if (si_powerdown_ready(s, i)) {
+                si_queue_power(s, i, false);
+            }
+            return MEMTX_OK;
+        }
+    }
+    si_ppu_complete(s, index, mode);
+    if (!cluster && mode == 8 && (value & 0x10f) == 0x105 &&
+        s->wake_request[i] && s->released[i]) {
+        si_queue_retained_resume(s, i);
+    }
+    /* shortcut: polled PPU events; reference SCP has FWK_INTERRUPT_NONE. */
     si_release(s);
+    si_update_dynamic(s);
     return MEMTX_OK;
+}
+
+static void si_update_dynamic(ZenaSIDomain *s)
+{
+    if (!s->boot_hold || s->power_updating) {
+        return;
+    }
+    s->power_updating = true;
+    for (unsigned cluster = 0; cluster < 2; cluster++) {
+        unsigned ppu = cluster ? 0 : 6;
+        unsigned mode = si_ppu_active(s, ppu) ? 8 :
+                        s->ppu_policy[ppu] & 0xf;
+        if ((s->ppu_policy[ppu] & BIT(8)) &&
+            (s->ppu_state[ppu] & 0xf) != mode) {
+            si_ppu_policy(s, ppu, s->ppu_policy[ppu]);
+        }
+    }
+    for (unsigned i = s->first_slot; i < SI_CPUS; i++) {
+        unsigned ppu = i ? i : 7;
+        unsigned mode = si_ppu_active(s, ppu) ? 8 :
+                        s->ppu_policy[ppu] & 0xf;
+        if (!s->power_pending[i] && (s->ppu_policy[ppu] & BIT(8)) &&
+            (s->ppu_state[ppu] & 0xf) != mode) {
+            si_ppu_policy(s, ppu, s->ppu_policy[ppu]);
+        }
+    }
+    s->power_updating = false;
+}
+
+static void si_resume_retained(CPUState *cs, run_on_cpu_data data)
+{
+    g_autofree SIPowerWork *work = data.host_ptr;
+    ZenaSIDomain *s = work->s;
+    unsigned i = work->cpu;
+    ARMCPU *cpu = s->cpu[i];
+
+    if (work->generation == s->power_generation[i] && s->wake_request[i] &&
+        (s->ppu_policy[i ? i : 7] & 0x10f) == 0x105 &&
+        !(cpu->env.r82_cpupwrctlr & 1) &&
+        (cpu->env.halt_reason == HALT_WFI || cpu->env.halt_reason == HALT_WFE)) {
+        arm_cpu_notify_idle(cpu, false);
+        qatomic_set(&cpu->env.halt_reason, NOT_HALTED);
+        cs->halted = false;
+    }
+}
+
+static void si_queue_retained_resume(ZenaSIDomain *s, unsigned i)
+{
+    SIPowerWork *work = g_new0(SIPowerWork, 1);
+
+    work->s = s;
+    work->cpu = i;
+    work->generation = s->power_generation[i];
+    async_run_on_cpu(CPU(s->cpu[i]), si_resume_retained,
+                     RUN_ON_CPU_HOST_PTR(work));
+}
+
+static void si_cpu_wake(void *opaque, int irq, int level)
+{
+    ZenaSIDomain *s = opaque;
+
+    if (s->wake_request[irq] != !!level) {
+        s->wake_request[irq] = level;
+        si_update_dynamic(s);
+        if (level && (s->ppu_policy[irq ? irq : 7] & 0x10f) == 0x105 &&
+            s->released[irq]) {
+            si_queue_retained_resume(s, irq);
+        }
+    }
+}
+
+static uint64_t si_retention_counter(ARMCPU *cpu)
+{
+    return cpu->gt_counter_read ? cpu->gt_counter_read(cpu->gt_counter_opaque) :
+           qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / gt_cntfrq_period_ns(cpu);
+}
+
+static void si_retention_rearm(SIIdle *idle)
+{
+    ARMCPU *cpu = idle->s->cpu[idle->cpu];
+    uint64_t deadline;
+
+    if (cpu->gt_counter_deadline) {
+        deadline = cpu->gt_counter_deadline(cpu->gt_counter_opaque, idle->target,
+                                            idle->target < idle->from &&
+                                            si_retention_counter(cpu) >= idle->from);
+    } else {
+        deadline = idle->target * gt_cntfrq_period_ns(cpu);
+    }
+    if (deadline <= INT64_MAX) {
+        timer_mod(&idle->timer, deadline);
+    } else {
+        timer_del(&idle->timer);
+    }
+}
+
+static void si_retention_timeout(void *opaque)
+{
+    SIIdle *idle = opaque;
+    ZenaSIDomain *s = idle->s;
+    unsigned i = idle->cpu, ppu = i ? i : 7;
+    ARMCPU *cpu = s->cpu[i];
+
+    idle->pending = false;
+    if ((s->ppu_policy[ppu] & 0x10f) == 0x105 &&
+        qatomic_read(&CPU(cpu)->halted) &&
+        (cpu->env.halt_reason == HALT_WFI || cpu->env.halt_reason == HALT_WFE) &&
+        !(cpu->env.r82_cpupwrctlr & 1) && !s->wake_request[i]) {
+        s->retained[i] = true;
+        si_ppu_complete(s, ppu, 5);
+    }
+}
+
+static void si_cpu_idle(ARMCPU *cpu, void *opaque, bool entering)
+{
+    SIIdle *idle = opaque;
+    ZenaSIDomain *s = idle->s;
+    unsigned i = idle->cpu, ppu = i ? i : 7;
+    static const unsigned ticks[] = { 0, 2, 8, 32, 64, 128, 256, 512 };
+    unsigned shift = cpu->env.halt_reason == HALT_WFE ? 7 : 4;
+    unsigned timeout = extract64(cpu->env.r82_cpupwrctlr, shift, 3);
+
+    timer_del(&idle->timer);
+    idle->pending = false;
+    if (!entering) {
+        if (s->retained[i]) {
+            s->retained[i] = false;
+            si_ppu_complete(s, ppu, 8);
+        }
+    } else if (s->boot_hold && (s->ppu_policy[ppu] & 0x10f) == 0x105 &&
+               !(cpu->env.r82_cpupwrctlr & 1)) {
+        if (s->wake_request[i]) {
+            si_queue_retained_resume(s, i);
+        } else if (timeout) {
+            idle->pending = true;
+            idle->from = si_retention_counter(cpu);
+            idle->target = idle->from + ticks[timeout];
+            si_retention_rearm(idle);
+        }
+    }
+}
+
+static void si_cpu_wfi(ARMCPU *cpu, void *opaque)
+{
+    ZenaSIDomain *s = opaque;
+
+    if (!(cpu->env.r82_cpupwrctlr & 1)) {
+        return;
+    }
+    for (unsigned i = s->first_slot; i < SI_CPUS; i++) {
+        if (s->cpu[i] == cpu) {
+            unsigned ppu = i ? i : 7;
+            si_ppu_policy(s, ppu, s->ppu_policy[ppu]);
+            return;
+        }
+    }
 }
 
 static MemTxResult si_control_read(void *opaque, hwaddr addr, uint64_t *value,
@@ -568,6 +878,11 @@ static MemTxResult si_control_read(void *opaque, hwaddr addr, uint64_t *value,
             break;
         case 0x10:
             *value = si_ppu_active(s, r->index) ? BIT(8) : 0;
+            if ((r->index >= 1 && r->index <= 4) || r->index == 7) {
+                if (!*value && s->retained[r->index == 7 ? 0 : r->index]) {
+                    *value = BIT(5);
+                }
+            }
             break;
         case 0x1c:
             break;
@@ -586,6 +901,8 @@ static MemTxResult si_control_read(void *opaque, hwaddr addr, uint64_t *value,
                 *value |= BIT(28) | BIT(20) | BIT(8);
                 if (r->index == 0 || r->index == 6) {
                     *value |= 7 << 4; /* FVP cluster operating modes. */
+                } else {
+                    *value |= BIT(26); /* Dynamic FULL_RET. */
                 }
             }
             break;
@@ -663,7 +980,8 @@ static MemTxResult si_control_write(void *opaque, hwaddr addr, uint64_t value,
         /* Do not claim power removal from running CPUs in this boot subset. */
         if (value != 8) {
             for (unsigned i = s->first_slot; i < SI_CPUS; i++) {
-                if (s->released[i]) {
+                if (s->released[i] || s->power_pending[i] ||
+                    (s->ppu_state[i ? i : 7] & 0xf) != 0) {
                     return MEMTX_ERROR;
                 }
             }
@@ -691,6 +1009,7 @@ static MemTxResult si_control_write(void *opaque, hwaddr addr, uint64_t value,
                 return MEMTX_ERROR;
             }
             s->ppu_state[r->index] &= ~BIT(12);
+            si_update_dynamic(s);
             break;
         case 0x30:
             s->ppu_imr[r->index] = value & 0x3f;
@@ -785,6 +1104,12 @@ static void si_reset_hold(Object *obj, ResetType type)
         s->rvbar_lo[i] = s->entry[cluster] >> 8;
         s->rvbar_hi[i] = (s->entry[cluster] & 0xfc) << 24;
         s->released[i] = !s->boot_hold && (!cluster || s->direct);
+        s->power_generation[i]++;
+        s->power_pending[i] = false;
+        s->wake_request[i] = false;
+        s->retained[i] = false;
+        s->idle[i].pending = false;
+        timer_del(&s->idle[i].timer);
         cpu_reset(cs);
         cpu_set_pc(cs, s->entry[cluster]);
         arm_set_cpu_power_state(s->cpu[i], s->released[i] ? PSCI_ON : PSCI_OFF);
@@ -1147,6 +1472,12 @@ static ZenaSIDomain *si_create(Object *parent, MemoryRegion *root,
                                 &error_fatal);
         object_property_set_bool(OBJECT(s->cpu[i]), "start-powered-off",
                                  s->boot_hold || (i && !s->direct), &error_fatal);
+        s->idle[i].s = s;
+        s->idle[i].cpu = i;
+        timer_init_ns(&s->idle[i].timer, QEMU_CLOCK_VIRTUAL,
+                      si_retention_timeout, &s->idle[i]);
+        s->cpu[i]->idle_opaque = &s->idle[i];
+        s->cpu[i]->idle_callback = si_cpu_idle;
         qdev_realize(DEVICE(s->cpu[i]), NULL, &error_fatal);
         assert(CPU(s->cpu[i])->cpu_index ==
                first_cpu_index + i - s->first_slot);
@@ -1186,6 +1517,11 @@ static ZenaSIDomain *si_create(Object *parent, MemoryRegion *root,
         unsigned backend_cpu = i - s->first_slot;
         unsigned num_cpus = SI_CPUS - s->first_slot;
         unsigned base = SI_IRQS - 32 + backend_cpu * 32;
+        g_autofree char *wake = g_strdup_printf("wake-request[%u]", backend_cpu);
+
+        qemu_init_irq_child(OBJECT(s), wake, &s->wake_in[i],
+                            si_cpu_wake, s, i);
+        qdev_connect_gpio_out_named(DEVICE(s->gic), wake, 0, &s->wake_in[i]);
         for (unsigned j = 0; j < ARRAY_SIZE(timer_irq); j++) {
             qdev_connect_gpio_out(DEVICE(s->cpu[i]), j,
                                   qdev_get_gpio_in(DEVICE(s->gic),
@@ -1252,6 +1588,11 @@ static ZenaSIDomain *si_create(Object *parent, MemoryRegion *root,
         si_create_fmu(s);
     }
     si_create_dma(s);
+    if (s->boot_hold) {
+        for (unsigned i = s->first_slot; i < SI_CPUS; i++) {
+            arm_cpu_set_wfi_callback(s->cpu[i], si_cpu_wfi, s);
+        }
+    }
     qemu_register_resettable(OBJECT(s));
     s->initialized = true;
     return s;
@@ -1271,6 +1612,19 @@ static void si_domain_finalize(Object *obj)
     ZenaSIDomain *s = ZENA_SI_DOMAIN(obj);
 
     if (s->initialized) {
+        if (s->boot_hold) {
+            for (unsigned i = s->first_slot; i < SI_CPUS; i++) {
+                arm_cpu_set_wfi_callback(s->cpu[i], NULL, NULL);
+            }
+        }
+        for (unsigned i = s->first_slot; i < SI_CPUS; i++) {
+            s->cpu[i]->idle_callback = NULL;
+            s->cpu[i]->idle_opaque = NULL;
+            timer_del(&s->idle[i].timer);
+        }
+        if (s->counter_attached) {
+            notifier_remove(&s->counter_notifier);
+        }
         qemu_unregister_resettable(obj);
         address_space_destroy(&s->backend_as);
         for (unsigned c = s->first_slot; c < ARRAY_SIZE(s->cpu_as); c++) {
