@@ -1631,7 +1631,7 @@ static void cortex_r82ae_initfn(Object *obj)
     SET_IDREG(isar, ID_AA64DFR1, 0);
     /* TLB maintenance, FlagM, FHM, dot product, RDM, LSE and CRC32. */
     SET_IDREG(isar, ID_AA64ISAR0, 0x0211100010210000ULL);
-    SET_IDREG(isar, ID_AA64ISAR1, 0x00100001); /* SB and DPB */
+    SET_IDREG(isar, ID_AA64ISAR1, 0x00200001); /* LRCPC2 and DPB */
     SET_IDREG(isar, ID_AA64ISAR2, 0);
     /* MSA=15, MSA_frac=1: PMSAv8-64, without EL1 VMSA; PA=40. */
     SET_IDREG(isar, ID_AA64MMFR0, 0x001f000000101122ULL);
