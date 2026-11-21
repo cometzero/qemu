@@ -368,6 +368,18 @@ static void zena_create_gic(ZenaAPDomain *s)
                     qdev_get_gpio_in(s->gic, base + ARCH_GIC_MAINT_IRQ));
         qdev_connect_gpio_out_named(cpu, "pmu-interrupt", 0,
                     qdev_get_gpio_in(s->gic, base + ZENA_PMU_INTID));
+        /* Guide table 9-33; QEMU GPIO levels mean asserted, not pin voltage. */
+        qdev_connect_gpio_out_named(cpu, "ras-eri", 0,
+                    qdev_get_gpio_in(s->gic, base + 16));
+        qdev_connect_gpio_out_named(cpu, "ras-fhi", 0,
+                    qdev_get_gpio_in(s->gic, base + 17));
+        if (i % ZENA_CORES_PER_CLUSTER == 0) {
+            ARMDSU120AEState *dsu = ARM_DSU120AE(s->cpu[i]->ras_dsu);
+
+            /* Guide table 9-35: cluster PMU SPI offsets 184..187. */
+            sysbus_connect_irq(SYS_BUS_DEVICE(dsu->pmu), 0,
+                qdev_get_gpio_in(s->gic, 184 + i / ZENA_CORES_PER_CLUSTER));
+        }
         for (unsigned j = 0; j < ARRAY_SIZE(cpu_irq); j++) {
             sysbus_connect_irq(gicbus, i + j * ncpu,
                                qdev_get_gpio_in(cpu, cpu_irq[j]));
