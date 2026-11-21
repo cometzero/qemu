@@ -164,6 +164,59 @@ static void aes(void)
     qtest_quit(q);
 }
 
+static void cbc_mac_tail(void)
+{
+    QTestState *q = qtest_init("-M zena-css-rse -nodefaults");
+    /* AES-CBC with key 00..0f, zero IV, zero-padded input 00..(len-1). */
+    static const uint8_t expected[2][16] = {
+        { 0xfa, 0xbd, 0x53, 0xc9, 0xa7, 0xc1, 0x6b, 0x66,
+          0x2c, 0x18, 0xb0, 0xb1, 0xf5, 0x42, 0x1e, 0xf3 },
+        { 0xeb, 0x71, 0xfa, 0x7f, 0xb8, 0xc3, 0x1d, 0x28,
+          0x75, 0x76, 0x14, 0x4a, 0x46, 0x1a, 0x78, 0x94 },
+    };
+    uint8_t data[32], iv[16], zero[16] = { 0 };
+
+    for (unsigned i = 0; i < sizeof(data); i++) {
+        data[i] = i;
+    }
+    put_bytes(q, CC + 0x400, data, 16);
+    qtest_memwrite(q, SRC, data, sizeof(data));
+    qtest_writel(q, CC + 0x900, 1);
+    qtest_writel(q, CC + 0x4c0, 3 << 2);
+    qtest_writel(q, CC + 0xd28, DST);
+    qtest_writel(q, DST, 0xa5a5a5a5);
+
+    for (unsigned i = 0; i < 3; i++) {
+        put_bytes(q, CC + 0x440, zero, sizeof(zero));
+        qtest_writel(q, CC + 0x4bc, 7);
+        qtest_writel(q, CC + 0xc28, SRC);
+        qtest_writel(q, CC + 0xa08, UINT32_MAX);
+        qtest_writel(q, CC + 0xc2c, i == 0 ? 7 : i == 1 ? 23 : 16);
+        if (i == 2) {
+            /* A full block and the final tail in separate DMA requests. */
+            qtest_writel(q, CC + 0xa08, UINT32_MAX);
+            qtest_writel(q, CC + 0xc28, SRC + 16);
+            qtest_writel(q, CC + 0xc2c, 7);
+        }
+        g_assert_cmphex(qtest_readl(q, CC + 0xa00), ==, 0x840);
+        qtest_memread(q, CC + 0x440, iv, sizeof(iv));
+        g_assert_cmpmem(iv, sizeof(iv), expected[i != 0], sizeof(iv));
+        g_assert_cmphex(qtest_readl(q, DST), ==, 0xa5a5a5a5);
+    }
+
+    /* An unmarked or mismatched partial block remains an invalid request. */
+    for (unsigned remain = 0; remain < 2; remain++) {
+        put_bytes(q, CC + 0x440, zero, sizeof(zero));
+        qtest_writel(q, CC + 0x4bc, remain);
+        qtest_writel(q, CC + 0xa08, UINT32_MAX);
+        qtest_writel(q, CC + 0xc2c, 7);
+        g_assert_cmphex(qtest_readl(q, CC + 0xa00), ==, 0x100);
+        qtest_memread(q, CC + 0x440, iv, sizeof(iv));
+        g_assert_cmpmem(iv, sizeof(iv), zero, sizeof(zero));
+    }
+    qtest_quit(q);
+}
+
 static void cmac(void)
 {
     QTestState *q = qtest_init("-M zena-css-rse -nodefaults");
@@ -757,6 +810,7 @@ int main(int argc, char **argv)
     qtest_add_func("zena-rse-crypto/chacha-control", chacha_control);
     qtest_add_func("zena-rse-crypto/sha256", sha256);
     qtest_add_func("zena-rse-crypto/aes", aes);
+    qtest_add_func("zena-rse-crypto/cbc-mac-tail", cbc_mac_tail);
     qtest_add_func("zena-rse-crypto/cmac", cmac);
     qtest_add_func("zena-rse-crypto/rng-tram", rng_tram);
     qtest_add_func("zena-rse-crypto/kmu", kmu);

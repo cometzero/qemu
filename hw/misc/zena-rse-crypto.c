@@ -398,7 +398,10 @@ static bool crypto_dma(ZenaRSECryptoState *s)
             (mode != 0 && mode != 1 && mode != 2 && mode != 3 && mode != 7)) {
             return false;
         }
-        if ((mode == 0 || mode == 1 || mode == 3) && (len & 15)) {
+        if ((mode == 0 || mode == 1) && (len & 15)) {
+            return false;
+        }
+        if (mode == 3 && (len & 15) && R(s, AES_REMAIN) != (len & 15)) {
             return false;
         }
         get_iv(s, mode == 2 ? AES_CTR : AES_IV, iv);
@@ -423,6 +426,12 @@ static bool crypto_dma(ZenaRSECryptoState *s)
         } else if (engine == 1 && mode == 7) {
             cmac_update(s, &key, in, n);
         } else if (engine == 1 && mode == 3) {
+            /*
+             * The non-tunneled CC3XX CCM driver marks its final partial
+             * CBC-MAC block with AES_REMAINING_BYTES. CCM authenticates
+             * that tail padded with zeroes to the AES block boundary.
+             */
+            memset(in + n, 0, 16 - n);
             mac_block(s, &key, in);
         } else {
             if (engine == 16) {
