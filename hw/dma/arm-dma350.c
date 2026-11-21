@@ -97,7 +97,7 @@ struct ARMDMA350State {
     uint32_t chptr[2];
     uint32_t unit_status[2];
     bool was_busy[2];
-    bool accessing;
+    DMA350Channel *accessing;
 };
 
 static unsigned channel_world(DMA350Channel *c)
@@ -464,11 +464,11 @@ static MemTxResult channel_transfer(DMA350Channel *c, bool write, void *buf,
     uint64_t addr = channel_address(c, addr_reg) & ~(uint64_t)(size - 1);
     MemTxResult result;
 
-    /* DMA can reach peripherals, but cannot recursively access its own MMIO. */
-    c->dma->accessing = true;
+    /* Cross-channel programming is used by ROM ICS; self-access is blocked. */
+    c->dma->accessing = c;
     result = address_space_rw(&c->dma->as, addr, channel_attrs(c, cfg_reg),
                               buf, size, write);
-    c->dma->accessing = false;
+    c->dma->accessing = NULL;
     return result;
 }
 
@@ -603,6 +603,19 @@ static void channel_command(DMA350Channel *c, uint32_t value)
     }
 }
 
+/* Board calls this after reset release with stable automatic-boot pins. */
+void arm_dma350_boot(ARMDMA350State *s, uint32_t address, uint32_t attributes)
+{
+    DMA350Channel *c = &s->ch[0];
+
+    c->reg[CH_CMD] = CMD_ENABLE;
+    c->reg[CH_CTRL] = 0;
+    c->reg[CH_LINKATTR] = attributes & 0x3ff;
+    c->reg[CH_LINKADDR] = (address & ~3U) | 1;
+    c->between = true;
+    channel_schedule(c);
+}
+
 static bool dma350_access(ARMDMA350State *s, hwaddr addr, MemTxAttrs attrs,
                           MemTxResult *result)
 {
@@ -671,7 +684,9 @@ static MemTxResult dma350_read(void *opaque, hwaddr addr, uint64_t *value,
     MemTxResult result;
 
     *value = 0;
-    if (s->accessing) {
+    if (s->accessing && (addr < 0x1000 ||
+        addr >= 0x1000 + s->num_channels * 0x100 ||
+        (addr - 0x1000) / 0x100 == s->accessing->index)) {
         return MEMTX_ACCESS_ERROR;
     }
     if (!dma350_access(s, addr, attrs, &result)) {
@@ -760,7 +775,9 @@ static MemTxResult dma350_write(void *opaque, hwaddr addr, uint64_t value,
     ARMDMA350State *s = opaque;
     MemTxResult result;
 
-    if (s->accessing) {
+    if (s->accessing && (addr < 0x1000 ||
+        addr >= 0x1000 + s->num_channels * 0x100 ||
+        (addr - 0x1000) / 0x100 == s->accessing->index)) {
         return MEMTX_ACCESS_ERROR;
     }
     if (!dma350_access(s, addr, attrs, &result)) {

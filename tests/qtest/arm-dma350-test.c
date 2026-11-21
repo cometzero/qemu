@@ -357,9 +357,28 @@ static void test_template_global(void)
     qtest_quit(q);
 }
 
+static void test_cross_channel_programming(void)
+{
+    QTestState *q = start();
+
+    /* A ROM ICS channel can arm another channel, without recursive DMA. */
+    qtest_writel(q, SRC, 1);
+    qtest_writel(q, SRC + 4, 0x3500cafe);
+    configure(q, 1, SRC + 4, DST, 1, 2);
+    configure(q, 0, SRC, CH(1), 1, 2);
+    qtest_writel(q, CH(0), 1);
+    qtest_clock_step(q, 10);
+    qtest_clock_step(q, 10);
+    g_assert_cmphex(qtest_readl(q, DST), ==, 0x3500cafe);
+    g_assert_cmphex(qtest_readl(q, CH(0) + 4), ==, 0x10001);
+    g_assert_cmphex(qtest_readl(q, CH(1) + 4), ==, 0x10001);
+    qtest_quit(q);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
+    qtest_add_func("/arm-dma350/cross-channel", test_cross_channel_programming);
     qtest_add_func("/arm-dma350/copy-irq", test_copy_irq);
     qtest_add_func("/arm-dma350/errors", test_error);
     qtest_add_func("/arm-dma350/pause-stop-reset", test_pause_stop_reset);

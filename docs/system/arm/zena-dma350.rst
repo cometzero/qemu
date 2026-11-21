@@ -31,7 +31,8 @@ Implemented behavior
   including wait status and interrupts.
 * Memory and peripheral accesses through the owning domain's address space.
   UART loopback exercises both fixed-destination TX and fixed-source RX.
-  Recursive accesses to the DMA's own aperture return a bus error.
+  A channel may program another channel, as used by ROM ICS. Accesses to
+  its own channel or the unit control frames return a bus error.
 * Per-channel enable, clear, pause, resume, stop and disable; unit-wide
   Secure/Non-secure pause, stop, idle status and interrupt controls;
   initial/line working-register views. Enabled transfer configuration is
@@ -66,7 +67,7 @@ limitations preclude claiming full DMA-350/FVP or silicon equivalence.
 Validation
 ----------
 
-``tests/qtest/arm-dma350-test.c`` has nine cases covering all channels and
+``tests/qtest/arm-dma350-test.c`` covers all channels and
 transfer widths, interrupts, errors, secure-MPC rejection, pause/stop/reset,
 signed increments, linking, fill, reshape, wrap, autorepeat, software
 triggers, UART TX/RX, template packing, working registers and unit controls.
