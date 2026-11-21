@@ -63,6 +63,31 @@ static void sysctrl(void)
     qtest_quit(q);
 }
 
+static void watchdog_reset_sources(void)
+{
+    QTestState *q = start();
+
+    g_assert_cmphex(qtest_readl(q, SYSCTRL + 0x104), ==, 0x100);
+    qtest_set_irq_in(q, "/machine/bootctrl", "watchdog-reset", 0, 1);
+    g_assert_cmphex(qtest_readl(q, SYSCTRL + 0x100), ==, 0x80000000);
+    /* A pending level must also reset when its mask is opened later. */
+    qtest_writel(q, SYSCTRL + 0x104, UINT32_MAX);
+    wait_reset(q, 2);
+    g_assert_cmphex(qtest_readl(q, SYSCTRL + 0x104), ==, 0x100);
+    qtest_set_irq_in(q, "/machine/bootctrl", "watchdog-reset", 0, 0);
+    for (unsigned n = 1; n < 3; n++) {
+        qtest_writel(q, SYSCTRL + 0x104, 0);
+        qtest_writel(q, SYSCTRL + 0x110, 0x31001000);
+        qtest_writel(q, SYSCTRL + 0x10c, 0x12345678);
+        qtest_set_irq_in(q, "/machine/bootctrl", "watchdog-reset", n, 1);
+        wait_reset(q, 1 << (n + 1));
+        g_assert_cmphex(qtest_readl(q, SYSCTRL + 0x110), ==, 0x31000000);
+        g_assert_cmphex(qtest_readl(q, SYSCTRL + 0x10c), ==, 0);
+        qtest_set_irq_in(q, "/machine/bootctrl", "watchdog-reset", n, 0);
+    }
+    qtest_quit(q);
+}
+
 static void otp_lifecycle(void)
 {
     QTestState *q = start();
@@ -649,6 +674,8 @@ int main(int argc, char **argv)
     qtest_add_func("zena-rse-bootctrl/sysctrl", sysctrl);
     qtest_add_func("zena-rse-bootctrl/sam-four-counters", sam_four_counters);
     qtest_add_func("zena-rse-bootctrl/dma-cpu-hold", dma_cpu_hold);
+    qtest_add_func("zena-rse-bootctrl/watchdog-reset-sources",
+                   watchdog_reset_sources);
     qtest_add_func("zena-rse-bootctrl/otp-lifecycle", otp_lifecycle);
     qtest_add_func("zena-rse-bootctrl/otp-key-counts", otp_key_counts);
     qtest_add_func("zena-rse-bootctrl/integration", integration);

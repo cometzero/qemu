@@ -24,6 +24,7 @@ config K230_WDT
 
 config WDT_SBSA
     bool
+    select SSE_COUNTER
 
 config ALLWINNER_WDT
     bool

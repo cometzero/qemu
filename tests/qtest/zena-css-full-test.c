@@ -346,7 +346,9 @@ static void test_rom_watchdog(void)
 {
     QTestState *qts = qtest_init("-M zena-css-full,boot-mode=rse-rom "
                                 "-smp 10 -nodefaults");
-    const uint64_t refresh = 0x1a420000, control = 0x1a430000;
+    const uint64_t control = 0x1a420000, refresh = 0x1a430000;
+    const uint64_t counter = UINT64_C(0x20000d0100000);
+    const uint64_t secure = 0x1a460000;
 
     g_assert_cmpuint(get_uint(qts, "/machine/ap-watchdog", "clock-frequency"),
                      ==, 125000000);
@@ -358,6 +360,11 @@ static void test_rom_watchdog(void)
     /* 125 ticks at 125 MHz is a 1 us first-stage timeout. */
     qtest_writel(qts, control + 8, 125);
     qtest_writel(qts, control, 1);
+    /* FVP uses the shared SMD counter: stopped CNTCR stops the watchdog. */
+    qtest_clock_step(qts, 4000);
+    g_assert_cmphex(qtest_readl(qts, control), ==, 1);
+    g_assert_cmpuint(qtest_readq(qts, counter + 0x10000), ==, 0);
+    qtest_writel(qts, counter, 1);
     qtest_clock_step(qts, 600);
     qtest_writel(qts, refresh, 0);
     qtest_clock_step(qts, 999);
@@ -366,8 +373,10 @@ static void test_rom_watchdog(void)
     g_assert_cmphex(qtest_readl(qts, control), ==, 3);
     /* SPI50 is architectural INTID82, bit18 of GICD_ISPENDR2. */
     g_assert_cmphex(qtest_readl(qts, 0x20000208) & (1U << 18), ==, 1U << 18);
-    /* The native watchdog progresses even while the SMD counter is stopped. */
-    g_assert_cmpuint(qtest_readq(qts, UINT64_C(0x20000d0110000)), ==, 0);
+    qtest_clock_step(qts, 1000);
+    g_assert_cmphex(qtest_readl(qts, control), ==, 7);
+    g_assert_cmphex(qtest_readl(qts, 0x20000208) & (1U << 19), ==, 1U << 19);
+    g_assert_cmpuint(qtest_readq(qts, counter + 0x10000), >, 0);
     qtest_writel(qts, control, 0);
     qtest_writel(qts, 0x20000288, 1U << 18);
     g_assert_cmphex(qtest_readl(qts, 0x20000208) & (1U << 18), ==, 0);
@@ -391,6 +400,33 @@ static void test_rom_watchdog(void)
     g_assert_cmphex(qtest_readl(qts, control + 8), ==, 0);
     qtest_clock_step(qts, 2000);
     g_assert_false(qtest_get_irq(qts, 0));
+
+    /* Secure WS0 has AP SPI47; both stages also have dedicated SI inputs. */
+    g_assert_cmphex(qtest_readl(qts, secure + 0xfcc), ==, 0x1043b);
+    g_assert_cmphex(qtest_readl(qts, secure + 0x10000 + 0xfcc), ==, 0x1043b);
+    qtest_writel(qts, secure + 8, 125);
+    qtest_writel(qts, secure, 1);
+    qtest_clock_step(qts, 4000);
+    g_assert_cmphex(qtest_readl(qts, secure), ==, 1);
+    qtest_writel(qts, counter + 0xd0, 8);
+    qtest_writel(qts, counter, 1);
+    /* Increment8 reaches 125 ticks on the sixteenth 8ns reference edge. */
+    qtest_clock_step(qts, 127);
+    g_assert_cmphex(qtest_readl(qts, secure), ==, 1);
+    qtest_clock_step(qts, 1);
+    g_assert_cmphex(qtest_readl(qts, secure), ==, 3);
+    g_assert_cmphex(qtest_readl(qts, 0x20000208) & (1U << 15), ==, 1U << 15);
+    qtest_writel(qts, counter, 0);
+    qtest_clock_step(qts, 4000);
+    g_assert_cmphex(qtest_readl(qts, secure), ==, 3);
+    qtest_writel(qts, counter, 1);
+    qtest_clock_step(qts, 128);
+    g_assert_cmphex(qtest_readl(qts, secure), ==, 7);
+    qtest_writel(qts, secure + 0x10000, 0);
+    g_assert_cmphex(qtest_readl(qts, secure), ==, 1);
+    qtest_writel(qts, secure, 0);
+    qtest_writel(qts, 0x20000288, 1U << 15);
+    g_assert_cmphex(qtest_readl(qts, 0x20000208) & (1U << 15), ==, 0);
     qtest_quit(qts);
 }
 

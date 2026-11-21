@@ -20,6 +20,7 @@
 #include "hw/core/boards.h"
 #include "hw/core/resettable.h"
 #include "hw/core/irq.h"
+#include "hw/core/split-irq.h"
 #include "hw/core/loader.h"
 #include "hw/core/qdev-clock.h"
 #include "hw/core/qdev-properties.h"
@@ -33,7 +34,9 @@
 #include "hw/misc/tz-ppc.h"
 #include "hw/timer/sse-counter.h"
 #include "hw/timer/sse-timer.h"
+#include "hw/watchdog/sbsa_gwdt.h"
 #include "target/arm/internals.h"
+#include "hw/watchdog/cmsdk-apb-watchdog.h"
 #include "migration/blocker.h"
 #include "system/address-spaces.h"
 #include "system/reset.h"
@@ -86,10 +89,12 @@ struct ZenaRSEDomain {
     MemoryRegion nsacfg;
     MemoryRegion sysinfo;
     MemoryRegion flash_window;
-    RSESecureFilter filters[12];
+    RSESecureFilter filters[16];
     unsigned nfilters;
     Clock *clock;
     DeviceState *timers[4];
+    DeviceState *watchdog[2];
+    uint32_t nmi_sources;
     DeviceState *uart;
     DeviceState *dma;
     ZenaRSEBootCtrl *bootctrl;
@@ -219,13 +224,16 @@ static void rse_update_ppc(ZenaRSEDomain *s)
     unsigned i;
     uint32_t ap = (s->ppc_sp & ~s->ppc_ns) | (s->ppc_nsp & s->ppc_ns);
 
-    for (i = 0; i < 6; i++) {
+    for (i = 0; i < 7; i++) {
         qemu_set_irq(qdev_get_gpio_in_named(DEVICE(&s->ppc[0]),
                                            "cfg_nonsec", i),
                      extract32(s->ppc_ns, i, 1));
         qemu_set_irq(qdev_get_gpio_in_named(DEVICE(&s->ppc[0]), "cfg_ap", i),
                      extract32(ap, i, 1));
     }
+    /* Both fixed NS watchdog frames ignore transaction security. */
+    qemu_set_irq(qdev_get_gpio_in_named(DEVICE(&s->ppc[0]), "cfg_ap", 7),
+                 extract32(s->ppc_nsp, 6, 1));
     qemu_set_irq(qdev_get_gpio_in_named(DEVICE(&s->ppc[1]), "cfg_ap", 9),
                  !!s->ppc_exp_sp);
     for (i = 0; i < 2; i++) {
@@ -237,6 +245,16 @@ static void rse_update_ppc(ZenaRSEDomain *s)
         qemu_set_irq(qdev_get_gpio_in_named(dev, "irq_enable", 0),
                      extract32(s->ppc_irq_enable, bit, 1));
     }
+}
+
+/* NMI producers must be ORed: clearing one must not hide another source. */
+static void rse_nmi(void *opaque, int n, int level)
+{
+    ZenaRSEDomain *s = opaque;
+
+    s->nmi_sources = deposit32(s->nmi_sources, n, 1, !!level);
+    qemu_set_irq(qdev_get_gpio_in_named(DEVICE(&s->armv7m), "NMI", 0),
+                 !!s->nmi_sources);
 }
 
 static void rse_ppc_irq(void *opaque, int n, int level)
@@ -362,7 +380,7 @@ static MemTxResult rse_sacfg_write(void *opaque, hwaddr addr, uint64_t value,
         break;
     case 0x0b0:
         if (!s->spcsecctrl) {
-            s->ppc_sp = value & RSE_TIMER_MASK;
+            s->ppc_sp = value & (RSE_TIMER_MASK | (1 << 6));
         }
         break;
     case 0x0c0:
@@ -410,7 +428,7 @@ static MemTxResult rse_nsacfg_write(void *opaque, hwaddr addr, uint64_t value,
     if (attrs.user || addr != 0xb0) {
         return MEMTX_ERROR;
     }
-    s->ppc_nsp = value & RSE_TIMER_MASK;
+    s->ppc_nsp = value & (RSE_TIMER_MASK | (1 << 6));
     rse_update_ppc(s);
     return MEMTX_OK;
 }
@@ -726,6 +744,8 @@ static void rse_domain_init(ZenaRSEDomain *s, Object *device_parent,
     sysbus_realize(SYS_BUS_DEVICE(&s->counter), &error_fatal);
     object_initialize_child(device_parent, "ppc0", &s->ppc[0], TYPE_TZ_PPC);
     object_initialize_child(device_parent, "ppcexp0", &s->ppc[1], TYPE_TZ_PPC);
+    /* Internal ports 7/8 carry the fixed NS refresh/control frames. */
+    qdev_prop_set_uint32(DEVICE(&s->ppc[0]), "NONSEC_MASK", (1 << 7) | (1 << 8));
     for (i = 0; i < 4; i++) {
         g_autofree char *name = g_strdup_printf("timer%u", i);
         g_autofree char *port = g_strdup_printf("port[%u]", timer_port[i]);
@@ -742,6 +762,38 @@ static void rse_domain_init(ZenaRSEDomain *s, Object *device_parent,
                                  OBJECT(sysbus_mmio_get_region(
                                      SYS_BUS_DEVICE(timer), 0)), &error_abort);
     }
+    for (i = 0; i < 2; i++) {
+        DeviceState *wd = qdev_new(TYPE_WDT_SBSA);
+        const char *name = i ? "secure-watchdog" : "nonsecure-watchdog";
+        hwaddr base = i ? 0x58040000 : 0x48040000;
+
+        s->watchdog[i] = wd;
+        object_property_add_child(device_parent, name, OBJECT(wd));
+        qdev_prop_set_bit(wd, "ws1-action", false);
+        object_property_set_link(OBJECT(wd), "counter", OBJECT(&s->counter),
+                                 &error_abort);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(wd), &error_fatal);
+        mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(wd), 1);
+        if (i) {
+            mr = rse_secure_filter(s, mr, true, "rse-swd-control");
+            memory_region_add_subregion(sysmem, base, mr);
+        } else {
+            object_property_set_link(OBJECT(&s->ppc[0]), "port[8]", OBJECT(mr),
+                                     &error_abort);
+        }
+        mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(wd), 0);
+        if (i) {
+            object_property_set_link(OBJECT(&s->ppc[0]), "port[6]", OBJECT(mr),
+                                     &error_abort);
+        } else {
+            object_property_set_link(OBJECT(&s->ppc[0]), "port[7]", OBJECT(mr),
+                                     &error_abort);
+        }
+        sysbus_connect_irq(SYS_BUS_DEVICE(wd), 0,
+            i ? qemu_allocate_irq(rse_nmi, s, 1) :
+                zena_rse_get_irq(s, 1));
+        zena_rse_register_reset_device(s, wd);
+    }
     mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->counter), 0);
     object_property_set_link(OBJECT(&s->ppc[1]), "port[9]", OBJECT(mr),
                              &error_abort);
@@ -757,6 +809,12 @@ static void rse_domain_init(ZenaRSEDomain *s, Object *device_parent,
         memory_region_add_subregion(sysmem, 0x48000000 + i * 0x1000, mr);
         rse_alias(s, 4 + i, mr, 0x58000000 + i * 0x1000, name);
     }
+    memory_region_add_subregion(sysmem, 0x48040000,
+        sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->ppc[0]), 8));
+    memory_region_add_subregion(sysmem, 0x48041000,
+        sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->ppc[0]), 7));
+    memory_region_add_subregion(sysmem, 0x58041000,
+        sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->ppc[0]), 6));
     memory_region_add_subregion(sysmem, 0x5015a000,
         sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->ppc[1]), 9));
     mr = rse_secure_filter(s, sysbus_mmio_get_region(
@@ -835,6 +893,8 @@ static void rse_add_boot_devices(Object *parent, ZenaRSEDomain *s,
     DeviceState *ctrl = qdev_new(TYPE_ZENA_RSE_BOOTCTRL);
     DeviceState *crypto = qdev_new(TYPE_ZENA_RSE_CRYPTO);
     DeviceState *kmu = qdev_new(TYPE_ZENA_RSE_KMU);
+    DeviceState *slow_wd = qdev_new(TYPE_CMSDK_APB_WATCHDOG);
+    Clock *slowclk = clock_new(parent, "rse-slow-clock");
     static const hwaddr control_base[] = {
         0x58021000, 0x50010000, 0x500a0000, 0x5009f000, 0x58110000,
         0x58100000,
@@ -875,9 +935,37 @@ static void rse_add_boot_devices(Object *parent, ZenaRSEDomain *s,
                        qemu_allocate_irq(rse_system_resetreq, s, 0));
     sysbus_connect_irq(SYS_BUS_DEVICE(ctrl), 1, zena_rse_get_irq(s, 33));
     sysbus_connect_irq(SYS_BUS_DEVICE(ctrl), 2, zena_rse_get_irq(s, 32));
-    sysbus_connect_irq(SYS_BUS_DEVICE(ctrl), 3,
-        qdev_get_gpio_in_named(DEVICE(&s->armv7m), "NMI", 0));
+    sysbus_connect_irq(SYS_BUS_DEVICE(ctrl), 3, qemu_allocate_irq(rse_nmi, s, 0));
+    for (unsigned i = 0; i < 2; i++) {
+        qemu_irq reset = qdev_get_gpio_in_named(ctrl, "watchdog-reset", i);
+
+        if (!i) {
+            DeviceState *split = qdev_new(TYPE_SPLIT_IRQ);
+
+            qdev_prop_set_uint16(split, "num-lines", 2);
+            qdev_realize_and_unref(split, NULL, &error_fatal);
+            qdev_connect_gpio_out(split, 0, zena_rse_get_irq(s, 0));
+            qdev_connect_gpio_out(split, 1, reset);
+            reset = qdev_get_gpio_in(split, 0);
+        }
+        sysbus_connect_irq(SYS_BUS_DEVICE(s->watchdog[i]), 1, reset);
+    }
     zena_rse_register_reset_device(s, ctrl);
+
+    /* CRSAS Ma1 SLOWCLK watchdog, independent of the timestamp counter gate. */
+    clock_set_hz(slowclk, 32000);
+    object_property_add_child(parent, "slowclk-watchdog", OBJECT(slow_wd));
+    qdev_connect_clock_in(slow_wd, "WDOGCLK", slowclk);
+    qdev_prop_set_bit(slow_wd, "reset-action", false);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(slow_wd), &error_fatal);
+    memory_region_add_subregion(s->root, 0x5802e000,
+        rse_secure_filter(s, sysbus_mmio_get_region(SYS_BUS_DEVICE(slow_wd), 0),
+                          true, "rse-slowclk-watchdog"));
+    sysbus_connect_irq(SYS_BUS_DEVICE(slow_wd), 0,
+                       qemu_allocate_irq(rse_nmi, s, 2));
+    sysbus_connect_irq(SYS_BUS_DEVICE(slow_wd), 1,
+                       qdev_get_gpio_in_named(ctrl, "watchdog-reset", 2));
+    zena_rse_register_reset_device(s, slow_wd);
 
     object_property_add_child(parent, "crypto", OBJECT(crypto));
     object_property_set_link(OBJECT(crypto), "memory", OBJECT(s->root),

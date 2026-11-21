@@ -15,6 +15,7 @@
 #include "qemu/bitops.h"
 #include "hw/core/sysbus.h"
 #include "hw/core/irq.h"
+#include "hw/timer/sse-counter.h"
 
 #define TYPE_WDT_SBSA "sbsa-gwdt"
 #define SBSA_GWDT(obj) \
@@ -63,6 +64,14 @@ typedef struct SBSA_GWDTState {
     MemoryRegion rmmio;
     MemoryRegion cmmio;
     qemu_irq irq;
+    qemu_irq ws1;
+    bool ws1_action;
+    bool secure_only;
+    SSECounter *counter;
+    Notifier counter_notifier;
+    uint64_t (*counter_read)(void *opaque);
+    uint64_t (*counter_deadline)(void *opaque, uint64_t tick);
+    void *counter_opaque;
 
     QEMUTimer *timer;
     uint64_t freq;
@@ -75,5 +84,13 @@ typedef struct SBSA_GWDTState {
     uint32_t wcvu;
     bool wdat;
 } SBSA_GWDTState;
+
+/* Board-owned counter callbacks use ticks and absolute virtual nanoseconds. */
+void sbsa_gwdt_set_counter(SBSA_GWDTState *s,
+                           uint64_t (*read)(void *opaque),
+                           uint64_t (*deadline)(void *opaque, uint64_t tick),
+                           void *opaque);
+/* The board calls this after enable, increment or counter-value changes. */
+void sbsa_gwdt_counter_changed(SBSA_GWDTState *s);
 
 #endif /* WDT_SBSA_GWDT_H */

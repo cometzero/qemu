@@ -61,6 +61,7 @@ struct ZenaRSEBootCtrl {
     uint32_t otpw_gp[2];
     bool reset_seen;
     uint8_t otp[OTP_BYTES];
+    uint32_t watchdog_levels;
     uint32_t pending_syndrome;
     uint32_t cpupwrcfg;
     bool cm_keys_committed;
@@ -192,6 +193,7 @@ static void boot_reset_request(ZenaRSEBootCtrl *s, uint32_t syndrome)
     qemu_irq_pulse(s->irq[syndrome & (1 << 5) ? 4 : 0]);
 }
 
+/* Guide table 9-755/756: only the non-secure watchdog reset is maskable. */
 uint32_t zena_rse_bootctrl_dma_boot(ZenaRSEBootCtrl *s, uint32_t *attributes)
 {
     *attributes = s->sys[0x254 / 4] >> 8;
@@ -209,6 +211,16 @@ static void boot_dma_gpo(void *opaque, int n, int level)
     ZenaRSEBootCtrl *s = opaque;
 
     s->dma_gpo = deposit32(s->dma_gpo, n, 1, !!level);
+}
+
+static void boot_watchdog_reset(void *opaque, int n, int level)
+{
+    ZenaRSEBootCtrl *s = opaque;
+
+    s->watchdog_levels = deposit32(s->watchdog_levels, n, 1, !!level);
+    if (level && (n || (s->sys[0x104 / 4] & (1 << 1)))) {
+        boot_reset_request(s, 1U << (n + 1));
+    }
 }
 
 static void sam_update(ZenaRSEBootCtrl *s)
@@ -276,13 +288,18 @@ static MemTxResult sys_write(ZenaRSEBootCtrl *s, hwaddr addr, uint32_t value)
             boot_set_vtor(s, value);
         }
         break;
+    case 0x104:
+        s->sys[addr / 4] = value & 0x102;
+        if ((value & 2) && (s->watchdog_levels & 1)) {
+            boot_reset_request(s, 2);
+        }
+        break;
     case 0x120:
         s->sys[addr / 4] = value & 0xf;
         qemu_set_irq(s->irq[5], value & 1);
         break;
     case 0x18:
     case 0x100:
-    case 0x104:
     case 0x10c:
     case 0x124:
     case 0x1fc:
@@ -811,11 +828,13 @@ static void boot_reset_enter(Object *obj, ResetType type)
     s->integ_sys[1] = 0xf000f;
     s->integ_sys[4] = 3;
     s->cpupwrcfg = 0;
+    s->watchdog_levels = 0;
     s->sam_config_valid = false;
     s->integrity_success = false;
     s->lcm[4 / 4] = otp_key_errors(s);
     /* Keep the existing CPU-release profile unless DMA boot is selected. */
     s->sys[0x100 / 4] = s->pending_syndrome ?: 0x80000000;
+    s->sys[0x104 / 4] = 0x100;
     s->sys[0x110 / 4] = warm ? vector : s->init_svtor;
     s->sys[0x120 / 4] = warm && s->dma_boot ? cpuwait : s->dma_boot ? 0xf : 0xe;
     s->sys[0x254 / 4] = warm && s->dma_boot ? dma_enable : s->dma_boot ? 1 : 0;
@@ -972,6 +991,7 @@ static void boot_init(Object *obj)
                             "integrity-success", 1);
     qdev_init_gpio_in_named(DEVICE(s), boot_dma_gpo, "dma-gpo", 20);
     qdev_init_gpio_in_named(DEVICE(s), sam_event, "event", 64);
+    qdev_init_gpio_in_named(DEVICE(s), boot_watchdog_reset, "watchdog-reset", 3);
     object_property_add_uint32_ptr(obj, "lifecycle-state", &s->lcs,
                                    OBJ_PROP_FLAG_READ);
     object_property_add_bool(obj, "cm-keys-committed", boot_cm_committed, NULL);

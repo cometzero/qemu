@@ -212,21 +212,27 @@ interpretation as host ``0x20000d0000004`` was incorrect. PLL acknowledgement
 is immediate; clock rates are not changed by these programming registers.
 
 SI NI-710AE primary, secondary and MHU discovery records match the captured
-The ROM profile connects QEMU's native SBSA generic watchdog refresh frame
-at ``0x1a420000`` and control frame at ``0x1a430000``, with WS0 on AP SPI50
-(INTID82) and ``clock-frequency=125000000``. Its offset timeout uses
-QEMU_CLOCK_VIRTUAL independently of the shared SMD counter: counter stop,
-reload and increment changes do not alter watchdog progression. Native WCV
-handling uses QEMU nanosecond deadlines. This integration does not establish
-shared-counter or silicon timing equivalence. Refresh, control disable and
-reset clear first-stage interrupt state. The focused test covers refresh
-before and after expiry, first-stage status/IRQ routing, control disable
-and system reset, not second-stage watchdog action.
 FVP Cfg2 topology. ASNI/AMNI APUs enforce Secure and Non-secure read/write
 permissions on SI core, DMA and shared SRAM traffic. Enabled permission faults
 are reported to the primary NI-local FMU. See :doc:`zena-css-si` for the
 modeled endpoints and entity-ID handling.
 
+The ROM profile connects SBSA generic watchdogs with Non-secure control at
+``0x1a420000`` and refresh at ``0x1a430000``, and Secure control at
+``0x1a460000`` and refresh at ``0x1a470000``. Non-secure accesses to the
+Secure watchdog are RAZ/WI, matching the installed FVP. Both watchdogs use
+the shared SMD counter: counter stop/restart, value changes and increment
+changes reschedule their deadlines, and WCV stores counter ticks. The fixed
+125 MHz reference clock is independent of CPU PLL programming.
+
+Non-secure WS0/WS1 connect to AP SPI50/51 and SI INTID320/321. Secure WS0
+connects to AP SPI47, and Secure WS0/WS1 connect to SI INTID322/323. WS1
+does not directly invoke QEMU's global watchdog reset action; firmware owns
+the response to these interrupts. Refresh, control disable and system reset
+clear both stages. Native qtests cover counter gating, increment8, refresh,
+WS0/WS1 status and AP interrupt routing; a real EL3-to-Non-secure-EL1 guest
+checks Secure RAZ/WI and Non-secure programming. These are functional device
+checks, not watchdog-driven firmware recovery or silicon timing proof.
 
 The A720AE CPU implements TRFCR_EL1/EL2 filter programming state, including
 VHE aliases and architectural access traps. IMP_CPUECTLR_EL1 retains its
@@ -434,3 +440,12 @@ access for SYSCTRL, so the stricter default is retained. CPU-local controls
 and Non-secure access restrictions remain enforced. Four event counters
 match FVP ``NUM_SAMNEC=3`` and the reference OTP's ``SAMICV=0x1ce``; the
 existing default eight-counter profile is available for development tests.
+
+RSE Secure and Non-secure timestamp watchdogs consume the local counter,
+including its clock gate. The independent SLOWCLK watchdog uses the CMSDK
+32-bit model at a nominal 32 kHz. NS WS0/WS1 route to NVIC1/NVIC0; Secure
+and slow-clock first stages contribute to the NMI OR. Second stages request
+RSE reset through SYSCTRL, with the NS source controlled by RESET_MASK.
+AP NS WS0/WS1 also reach SI INTID320/321. These are functional interrupt and
+reset paths; reset-domain retention, physical clock switching and watchdog
+safety timing are not qualified.

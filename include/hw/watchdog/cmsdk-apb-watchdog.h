@@ -19,13 +19,15 @@
  *  + Clock input "WDOGCLK": clock for the watchdog's timer
  *  + sysbus MMIO region 0: the register bank
  *  + sysbus IRQ 0: watchdog interrupt
+ *  + sysbus IRQ 1: watchdog reset request
+ *  + reset-action: invoke the configured host watchdog action (default true)
  *
  * In real hardware the watchdog's reset output is just a GPIO line
  * which can then be masked by the board or treated as a simple interrupt.
  * (For instance the IoTKit does this with the non-secure watchdog, so that
  * secure code can control whether non-secure code can perform a system
- * reset via its watchdog.) In QEMU, we just wire up the watchdog reset
- * to watchdog_perform_action(), at least for the moment.
+ * reset via its watchdog.) Boards handling IRQ 1 themselves should disable
+ * reset-action to avoid also invoking watchdog_perform_action().
  */
 
 #ifndef CMSDK_APB_WATCHDOG_H
@@ -52,6 +54,8 @@ struct CMSDKAPBWatchdog {
     /*< public >*/
     MemoryRegion iomem;
     qemu_irq wdogint;
+    qemu_irq wdogres;
+    bool reset_action;
     bool is_luminary;
     struct ptimer_state *timer;
     Clock *wdogclk;

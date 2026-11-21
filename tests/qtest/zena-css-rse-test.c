@@ -113,6 +113,86 @@ static void test_peripherals(void)
     qtest_quit(qts);
 }
 
+static void test_timestamp_watchdog(void)
+{
+    QTestState *q = start_rse();
+    uint64_t ctl = 0x48040000, ref = 0x48041000;
+    const uint64_t counter = 0x5015a000;
+
+    qtest_irq_intercept_in(q, "/machine/armv7m");
+    /* qtest bus requests are NS: allow the counter port for this diagnostic. */
+    qtest_set_irq_in(q, "/machine/ppcexp0", "cfg_nonsec", 9, 1);
+    qtest_writel(q, ctl + 8, 100); /* 100 ticks at 100 MHz = 1 us. */
+    qtest_writel(q, ctl, 1);
+    qtest_clock_step(q, 10000);
+    g_assert_cmphex(qtest_readl(q, ctl), ==, 1); /* Counter remains gated. */
+    qtest_writel(q, counter, 1);
+    qtest_clock_step(q, 400);
+    qtest_writel(q, counter, 0);
+    qtest_clock_step(q, 10000);
+    g_assert_false(qtest_get_irq(q, 1));
+    qtest_writel(q, counter, 1);
+    qtest_clock_step(q, 599);
+    g_assert_false(qtest_get_irq(q, 1));
+    qtest_clock_step(q, 1);
+    g_assert_true(qtest_get_irq(q, 1));
+    g_assert_false(qtest_get_irq(q, 0));
+    qtest_clock_step(q, 1000);
+    g_assert_true(qtest_get_irq(q, 0)); /* NS reset masked; delivered as IRQ0. */
+    g_assert_cmphex(qtest_readl(q, ctl), ==, 7);
+    qtest_writel(q, ref, 0);
+    g_assert_false(qtest_get_irq(q, 0));
+    g_assert_false(qtest_get_irq(q, 1));
+    qtest_clock_step(q, 999);
+    g_assert_false(qtest_get_irq(q, 1));
+    qtest_clock_step(q, 1);
+    g_assert_true(qtest_get_irq(q, 1));
+    qtest_system_reset(q);
+    g_assert_false(qtest_get_irq(q, 1));
+    g_assert_cmphex(qtest_readl(q, ctl), ==, 0);
+    qtest_quit(q);
+}
+
+static void test_slowclk_watchdog(void)
+{
+    QTestState *q = start_rse();
+    const uint64_t wd = 0x5802e000;
+    int64_t deadline;
+
+    qtest_irq_intercept_out_named(q, "/machine/slowclk-watchdog", "sysbus-irq");
+    g_assert_cmphex(qtest_readl(q, wd + 0xfe0), ==, 0x24);
+    qtest_writel(q, wd, 32);
+    qtest_writel(q, wd + 8, 1);
+    /* The timestamp counter remains disabled throughout this test. */
+    qtest_clock_step(q, 999999);
+    g_assert_false(qtest_get_irq(q, 0));
+    qtest_clock_step(q, 2);
+    g_assert_true(qtest_get_irq(q, 0));
+    g_assert_cmphex(qtest_readl(q, wd + 0x10), ==, 1);
+    qtest_writel(q, wd + 0xc, 1);
+    g_assert_false(qtest_get_irq(q, 0));
+    qtest_writel(q, wd + 8, 3);
+    qtest_clock_step(q, 1000001);
+    qtest_clock_step(q, 1031250);
+    g_assert_true(qtest_get_irq(q, 1));
+    qtest_quit(q);
+
+    /* IRQ interception replaces the wire: repeat with the board reset path. */
+    q = start_rse();
+    qtest_writel(q, wd, 32);
+    qtest_writel(q, wd + 8, 3);
+    qtest_clock_step(q, 1000001);
+    qtest_clock_step(q, 1031250);
+    deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+    while (qtest_readl(q, 0x58021100) != 8 &&
+           g_get_monotonic_time() < deadline) {
+        g_usleep(1000);
+    }
+    g_assert_cmphex(qtest_readl(q, 0x58021100), ==, 8);
+    g_assert_cmphex(qtest_readl(q, wd + 8), ==, 0);
+    qtest_quit(q);
+}
+
 static void test_flash(void)
 {
     QTestState *qts = start_rse();
@@ -143,8 +223,8 @@ static void test_security_config_reset(void)
     qtest_writel(qts, NSACFG + 0xb0, 0xffffffff);
     qtest_writel(qts, SACFG + 0x14, 0xffffffff);
     g_assert_cmphex(qtest_readl(qts, SACFG + 0x70), ==, 0x27);
-    g_assert_cmphex(qtest_readl(qts, SACFG + 0xb0), ==, 0x27);
-    g_assert_cmphex(qtest_readl(qts, NSACFG + 0xb0), ==, 0x27);
+    g_assert_cmphex(qtest_readl(qts, SACFG + 0xb0), ==, 0x67);
+    g_assert_cmphex(qtest_readl(qts, NSACFG + 0xb0), ==, 0x67);
     g_assert_cmphex(qtest_readl(qts, SACFG + 0x14), ==, 3);
     /* Write-once configuration lock, RAZ on read. */
     qtest_writel(qts, SACFG, 1);
@@ -215,6 +295,8 @@ int main(int argc, char **argv)
     qtest_add_func("zena-css-rse/memory", test_memory);
     qtest_add_func("zena-css-rse/peripherals", test_peripherals);
     qtest_add_func("zena-css-rse/flash", test_flash);
+    qtest_add_func("zena-css-rse/timestamp-watchdog", test_timestamp_watchdog);
+    qtest_add_func("zena-css-rse/slowclk-watchdog", test_slowclk_watchdog);
     qtest_add_func("zena-css-rse/security-config-reset",
                    test_security_config_reset);
     for (unsigned i = 0; i < ARRAY_SIZE(invalid); i++) {

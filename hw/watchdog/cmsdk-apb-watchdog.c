@@ -112,7 +112,8 @@ static void cmsdk_apb_watchdog_update(CMSDKAPBWatchdog *s)
     }
 
     qemu_set_irq(s->wdogint, wdogint);
-    if (wdogres) {
+    qemu_set_irq(s->wdogres, wdogres);
+    if (wdogres && s->reset_action) {
         watchdog_perform_action();
     }
 }
@@ -348,6 +349,7 @@ static void cmsdk_apb_watchdog_init(Object *obj)
                           s, "cmsdk-apb-watchdog", 0x1000);
     sysbus_init_mmio(sbd, &s->iomem);
     sysbus_init_irq(sbd, &s->wdogint);
+    sysbus_init_irq(sbd, &s->wdogres);
     s->wdogclk = qdev_init_clock_in(DEVICE(s), "WDOGCLK",
                                     cmsdk_apb_watchdog_clk_update, s,
                                     ClockUpdate);
@@ -394,11 +396,16 @@ static const VMStateDescription cmsdk_apb_watchdog_vmstate = {
     }
 };
 
+static const Property cmsdk_apb_watchdog_props[] = {
+    DEFINE_PROP_BOOL("reset-action", CMSDKAPBWatchdog, reset_action, true),
+};
+
 static void cmsdk_apb_watchdog_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     dc->realize = cmsdk_apb_watchdog_realize;
+    device_class_set_props(dc, cmsdk_apb_watchdog_props);
     dc->vmsd = &cmsdk_apb_watchdog_vmstate;
     device_class_set_legacy_reset(dc, cmsdk_apb_watchdog_reset);
 }

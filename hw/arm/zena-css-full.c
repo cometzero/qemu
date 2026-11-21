@@ -21,6 +21,7 @@
 #include "hw/watchdog/sbsa_gwdt.h"
 #include "hw/misc/arm-mhuv3.h"
 #include "hw/core/loader.h"
+#include "hw/core/split-irq.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/block/flash.h"
 #include "hw/char/pl011.h"
@@ -74,6 +75,7 @@ struct ZenaFullState {
     ZenaFabric *fabric;
     ZenaSMDCounter *counter;
     Notifier counter_notifier;
+    SBSA_GWDTState *ap_watchdog[2];
     bool rom_boot;
     char *rse_flash;
     char *ap_flash;
@@ -102,6 +104,11 @@ static uint64_t zena_full_counter_deadline(void *opaque, uint64_t tick,
         zena_smd_counter_tick_to_time(opaque, tick);
 }
 
+static uint64_t zena_full_watchdog_deadline(void *opaque, uint64_t tick)
+{
+    return zena_smd_counter_tick_to_time(opaque, tick);
+}
+
 static void zena_full_counter_changed(Notifier *notifier, void *data)
 {
     ZenaFullState *s = container_of(notifier, ZenaFullState, counter_notifier);
@@ -109,6 +116,9 @@ static void zena_full_counter_changed(Notifier *notifier, void *data)
     /* AP and SI share the counter; the M-profile RSE has its own SysTick. */
     for (unsigned i = 0; i < MACHINE(s)->smp.cpus - 1; i++) {
         arm_gt_counter_changed(ARM_CPU(qemu_get_cpu(i)));
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(s->ap_watchdog); i++) {
+        sbsa_gwdt_counter_changed(s->ap_watchdog[i]);
     }
 }
 
@@ -616,7 +626,6 @@ static void zena_full_init(MachineState *ms)
     if (s->rom_boot) {
         DeviceState *flash = qdev_new(TYPE_PFLASH_CFI01);
         DeviceState *uart = qdev_new(TYPE_PL011);
-        DeviceState *watchdog = qdev_new(TYPE_WDT_SBSA);
         MemoryRegion *flash_mr;
 
         object_property_add_child(OBJECT(s), "ap-secure-uart", OBJECT(uart));
@@ -627,12 +636,36 @@ static void zena_full_init(MachineState *ms)
             s->secure_uart_aliases, 0x1a410000);
         sysbus_connect_irq(SYS_BUS_DEVICE(uart), 0, zena_ap_irq(s->ap, 53));
 
-        object_property_add_child(OBJECT(s), "ap-watchdog", OBJECT(watchdog));
-        qdev_prop_set_uint64(watchdog, "clock-frequency", 125000000);
-        sysbus_realize_and_unref(SYS_BUS_DEVICE(watchdog), &error_fatal);
-        sysbus_mmio_map(SYS_BUS_DEVICE(watchdog), 0, 0x1a420000);
-        sysbus_mmio_map(SYS_BUS_DEVICE(watchdog), 1, 0x1a430000);
-        sysbus_connect_irq(SYS_BUS_DEVICE(watchdog), 0, zena_ap_irq(s->ap, 50));
+        for (unsigned n = 0; n < ARRAY_SIZE(s->ap_watchdog); n++) {
+            DeviceState *watchdog = qdev_new(TYPE_WDT_SBSA);
+            hwaddr base = n ? 0x1a460000 : 0x1a420000;
+
+            object_property_add_child(OBJECT(s),
+                n ? "ap-secure-watchdog" : "ap-watchdog", OBJECT(watchdog));
+            s->ap_watchdog[n] = SBSA_GWDT(watchdog);
+            qdev_prop_set_uint64(watchdog, "clock-frequency", 125000000);
+            qdev_prop_set_bit(watchdog, "ws1-action", false);
+            qdev_prop_set_bit(watchdog, "secure-only", n != 0);
+            sysbus_realize_and_unref(SYS_BUS_DEVICE(watchdog), &error_fatal);
+            /* Zena maps control before refresh, matching its reference DT. */
+            sysbus_mmio_map(SYS_BUS_DEVICE(watchdog), 1, base);
+            sysbus_mmio_map(SYS_BUS_DEVICE(watchdog), 0, base + 0x10000);
+            for (unsigned i = 0; i < 2; i++) {
+                DeviceState *split = qdev_new(TYPE_SPLIT_IRQ);
+
+                qdev_prop_set_uint16(split, "num-lines", 2);
+                qdev_realize_and_unref(split, NULL, &error_fatal);
+                /* Secure WS1 reaches SI INTID323; it has no AP SPI. */
+                if (!n || !i) {
+                    qdev_connect_gpio_out(split, 0,
+                        zena_ap_irq(s->ap, n ? 47 : 50 + i));
+                }
+                qdev_connect_gpio_out(split, 1,
+                    zena_si_get_irq(s->si, 320 + n * 2 + i));
+                sysbus_connect_irq(SYS_BUS_DEVICE(watchdog), i,
+                                   qdev_get_gpio_in(split, 0));
+            }
+        }
 
         memory_region_init_ram_flags_nomigrate(&s->ap_sram, OBJECT(s),
             "ap-shared-sram", 2 * MiB, 0, &error_fatal);
@@ -785,6 +818,10 @@ static void zena_full_init(MachineState *ms)
 
         s->counter = counter;
         object_ref(OBJECT(counter));
+        for (unsigned i = 0; i < ARRAY_SIZE(s->ap_watchdog); i++) {
+            sbsa_gwdt_set_counter(s->ap_watchdog[i], zena_full_counter_read,
+                                  zena_full_watchdog_deadline, counter);
+        }
         for (unsigned i = 0; i < nap + 5; i++) {
             arm_gt_set_counter(ARM_CPU(qemu_get_cpu(i)), zena_full_counter_read,
                                zena_full_counter_deadline, counter);

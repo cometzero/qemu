@@ -183,6 +183,9 @@ config ZENA_CSS_SI
 
 config ZENA_CSS_RSE
     bool
+    select CMSDK_APB_WATCHDOG
+    select SPLIT_IRQ
+    select WDT_SBSA
     default y
     depends on TCG && ARM
     select ARM_MHUV3
