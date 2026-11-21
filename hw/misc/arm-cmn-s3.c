@@ -736,9 +736,13 @@ static bool cmn_route(CMNRequester *req, hwaddr addr, unsigned size)
         uint64_t base = sam->region[i] & CMN_ADDR_MASK;
         uint64_t end = (sam->end[i] & CMN_ADDR_MASK) | (4 * MiB - 1);
 
-        if (!(sam->region[i] & 1) || addr < base || addr > end ||
-            size - 1 > end - addr) {
+        if (!(sam->region[i] & 1) || end < base ||
+            addr > end || addr + size - 1 < base) {
             continue;
+        }
+        /* A partial match must not fall through to a lower-priority route. */
+        if (addr < base || size - 1 > end - addr) {
+            return false;
         }
         id = extract64(sam->target[i / 4], (i % 4) * 12, 11);
         type = extract64(sam->region[i], 2, 3);
@@ -751,9 +755,12 @@ static bool cmn_route(CMNRequester *req, hwaddr addr, unsigned size)
         uint64_t base = sam->hash_region[i] & CMN_ADDR_MASK;
         uint64_t end = (sam->hash_end[i] & CMN_ADDR_MASK) | (4 * MiB - 1);
 
-        if (!(sam->hash_region[i] & 1) || addr < base || addr > end ||
-            size - 1 > end - addr) {
+        if (!(sam->hash_region[i] & 1) || end < base || addr > end ||
+            addr + size - 1 < base) {
             continue;
+        }
+        if (addr < base || size - 1 > end - addr) {
+            return false;
         }
         /* A sub-cacheline transaction can straddle two target hash slices. */
         return cmn_hash_target_valid(sam, i, addr) &&

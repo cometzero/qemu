@@ -55,14 +55,17 @@ with ``arm_cmn_s3_requester()``. Requests through that input consult its SAM:
 
 * Clearing ``nstall_req`` rejects transactions.
 * ``use_default_node`` selects the programmed default target.
-* Otherwise the first valid matching non-hashed base/end region selects
-  its packed target ID and target type. The complete transaction must fit
-  in the region. Range boundaries have the configured 4 MiB granularity.
+* Otherwise the first valid non-hashed base/end region overlapping the
+  transaction selects its packed target ID and target type. The complete
+  transaction must fit in that region: a partial overlap returns an error
+  instead of falling through to a lower-priority region or hashed route.
+  Empty/reversed ranges are ignored. Boundaries have 4 MiB granularity.
 * If no non-hashed region matches, the first matching primary hashed region
   selects an HN-F target. Local power-of-two groups of 1..128 table entries
   are supported. The address mask is applied before the TRM XOR hash, and
   preceding group counts determine the target-table base. The selected ID
-  must identify an HN-S in the discovery topology.
+  must identify an HN-S in the discovery topology. The same complete-fit
+  rule applies to overlapping primary hashed groups.
 * Unknown targets, unsupported target types, reserved trust encoding and
   unmapped addresses return a transaction error.
 * Accepted requests retain their original address and security attributes
@@ -189,3 +192,24 @@ Register definitions come from the
 ``module/cmn_cyprus`` and
 ``product/automotive-rd/rdaspen/si0_ramfw/config_cmn_cyprus.c`` in the
 reference SCP firmware checkout.
+
+Range-boundary and requester regression
+--------------------------------------
+
+A native PCI DMA regression found that an unaligned eight-byte transaction
+crossing a four-MiB non-hashed range boundary could skip that range's invalid
+target and reach memory through a broad hashed fallback. The routing check
+now rejects partially overlapping transactions before fallback. This is a
+conservative functional transaction-boundary rule, not a model of physical
+CHI burst splitting or delayed backpressure. Larger DMA operations can still
+be split by the caller; rejection does not promise operation-wide atomicity.
+
+``zena-smmu-test`` checks both ends of non-hashed and primary hashed ranges,
+valid/invalid targets, untouched destination bytes on rejection, and
+recovery through invalidated or empty ranges. It uses a stage-2 block so
+page splitting does not hide the range-crossing transaction. Another case
+confirms that RN72 register changes do not affect the wired RN344 PCI path,
+then stalls and releases RN344 without changing RN72 state. It does not
+prove concurrent traffic through two wired RNs; only RN344 is connected to
+this DMA validation path. No new CPU requester wiring or trust/CAL/secondary
+hash behavior is introduced by these regressions.

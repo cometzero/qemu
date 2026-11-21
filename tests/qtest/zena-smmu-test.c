@@ -150,9 +150,98 @@ static void test_bypass_abort_reset(void)
     cleanup(&s);
 }
 
+static void cmn_dma_check(ZenaSMMUTest *s, uint64_t addr, bool allowed)
+{
+    const uint64_t sentinel = UINT64_C(0x1122334455667788);
+
+    qtest_writeq(s->qts, addr, sentinel);
+    g_assert_cmphex(qos_iommu_testdev_trigger_dma(s->dev, s->bar,
+                    addr - UINT64_C(0x80000000), addr, 8, 0xa), ==,
+                    allowed ? 0 : ITD_DMA_ERR_TX_FAIL);
+    if (!allowed) {
+        g_assert_cmphex(qtest_readq(s->qts, addr), ==, sentinel);
+    }
+}
+
+static void test_cmn_boundary(gconstpointer opaque)
+{
+    bool hashed = GPOINTER_TO_INT(opaque);
+    ZenaSMMUTest s = {};
+    const uint64_t rn = UINT64_C(0x10ae00000);
+    unsigned region = hashed ? 0xe00 : 0xc00;
+    unsigned end = hashed ? 0x3100 : 0xcc0;
+    unsigned target = hashed ? 0xf00 : 0xd80;
+    uint64_t descriptor = UINT64_C(0x80400000) | (hashed ? 1 : 5);
+    uint64_t valid_target = hashed ? 76 : 4;
+
+    setup(&s);
+    qtest_writeq(s.qts, PGTABLE, UINT64_C(0x800007fd));
+    stream(&s, 6);
+    /* The lower-priority hash range covers all memory, including tables. */
+    qtest_writeq(s.qts, rn + 0xe00 + (hashed ? 8 : 0), 1);
+    qtest_writeq(s.qts, rn + 0x3100 + (hashed ? 8 : 0),
+                  UINT64_C(0xffffffc00000));
+    qtest_writeq(s.qts, rn + 0xea0, hashed ? 0x101 : 1);
+    qtest_writeq(s.qts, rn + 0xf00, hashed ? 76 << 12 : 76);
+    qtest_writeq(s.qts, rn + 0x1100, 2);
+    qtest_writeq(s.qts, rn + region, descriptor);
+    qtest_writeq(s.qts, rn + end, UINT64_C(0x80400000));
+
+    for (unsigned bad = 0; bad < 2; bad++) {
+        qtest_writeq(s.qts, rn + target,
+                      (bad ? 0x7ff : valid_target) | (hashed ? 76 << 12 : 0));
+        /* An 8-byte S2 block access is not split at the 4MiB SAM boundary. */
+        cmn_dma_check(&s, UINT64_C(0x803ffff8), true);
+        cmn_dma_check(&s, UINT64_C(0x803ffffc), false);
+        cmn_dma_check(&s, UINT64_C(0x80400000), !bad);
+        cmn_dma_check(&s, UINT64_C(0x807ffff8), !bad);
+        cmn_dma_check(&s, UINT64_C(0x807ffffc), false);
+        cmn_dma_check(&s, UINT64_C(0x80800000), true);
+    }
+    /* Invalid and reversed ranges do not shadow the valid fallback. */
+    qtest_writeq(s.qts, rn + region, descriptor & ~1);
+    cmn_dma_check(&s, UINT64_C(0x807ffffc), true);
+    qtest_writeq(s.qts, rn + region, descriptor);
+    qtest_writeq(s.qts, rn + end, UINT64_C(0x80000000));
+    cmn_dma_check(&s, UINT64_C(0x803ffffc), true);
+    cmn_dma_check(&s, UINT64_C(0x807ffffc), true);
+    cleanup(&s);
+}
+
+static void test_cmn_requester_isolation(void)
+{
+    ZenaSMMUTest s = {};
+    const uint64_t other = UINT64_C(0x1024a0000); /* RN72, not PCI's RN344 */
+    uint64_t status;
+
+    setup(&s);
+    qtest_writeq(s.qts, PGTABLE, UINT64_C(0x800007fd));
+    stream(&s, 6);
+    status = qtest_readq(s.qts, RN344_STATUS);
+    /* Another RN's stall and unusable route cannot affect PCI DMA. */
+    qtest_writeq(s.qts, other + 0x1100, 0);
+    qtest_writeq(s.qts, other + 0xc00, UINT64_C(0x80000005));
+    qtest_writeq(s.qts, other + 0xcc0, UINT64_C(0x80000000));
+    qtest_writeq(s.qts, other + 0xd80, 0x7ff);
+    cmn_dma_check(&s, TARGET, true);
+    qtest_writeq(s.qts, RN344_STATUS, status & ~2);
+    cmn_dma_check(&s, TARGET, false);
+    g_assert_cmphex(qtest_readq(s.qts, other + 0x1100), ==, 0);
+    g_assert_cmphex(qtest_readq(s.qts, other + 0xd80), ==, 0x7ff);
+    qtest_writeq(s.qts, RN344_STATUS, status);
+    cmn_dma_check(&s, TARGET, true);
+    cleanup(&s);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
+    qtest_add_data_func("/zena/smmu/cmn-boundary/non-hash",
+                        GINT_TO_POINTER(0), test_cmn_boundary);
+    qtest_add_data_func("/zena/smmu/cmn-boundary/hash",
+                        GINT_TO_POINTER(1), test_cmn_boundary);
+    qtest_add_func("/zena/smmu/cmn-requester-isolation",
+                   test_cmn_requester_isolation);
     qtest_add_func("/zena/smmu/pci-translate-invalidate",
                    test_translate_and_invalidate);
     qtest_add_func("/zena/smmu/pci-bypass-abort-reset",
