@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "qemu/osdep.h"
 #include "libqtest.h"
+#include "qemu/bswap.h"
 
 #define DMA 0x50002000
 #define CH(n) (DMA + 0x1000 + (n) * 0x100)
@@ -357,6 +358,39 @@ static void test_template_global(void)
     qtest_quit(q);
 }
 
+static void test_hardware_trigger_gpo(void)
+{
+    QTestState *q = start();
+
+    qtest_writel(q, SRC, 0x35003500);
+    configure(q, 0, SRC, DST, 1, 2);
+    qtest_writel(q, CH(0) + 12, 0x12200202);
+    qtest_writel(q, CH(0) + 0x4c, 0x205);
+    qtest_writel(q, CH(0) + 0x58, 0x1f);
+    qtest_writel(q, CH(0) + 0x60, 0x15);
+    qtest_writel(q, CH(0), 1);
+    qtest_clock_step(q, 10);
+    g_assert_cmphex(qtest_readl(q, CH(0) + 4) & 0x1000000, ==, 0x1000000);
+    g_assert_cmphex(qtest_readl(q, DST), ==, 0);
+    g_assert_cmphex(qtest_readl(q, 0x58112050), ==, 0x15);
+    qtest_set_irq_in(q, "/machine/dma350", "trigger", 4, 1);
+    qtest_clock_step(q, 10);
+    g_assert_cmphex(qtest_readl(q, DST), ==, 0);
+    qtest_set_irq_in(q, "/machine/dma350", "trigger", 5, 1);
+    qtest_clock_step(q, 10);
+    g_assert_cmphex(qtest_readl(q, DST), ==, 0x35003500);
+    g_assert_cmphex(qtest_readl(q, CH(0)), ==, 0);
+    g_assert_cmphex(qtest_readl(q, 0x58112050), ==, 0x15);
+    qtest_system_reset(q);
+    g_assert_cmphex(qtest_readl(q, 0x58112050), ==, 0);
+    configure(q, 0, SRC, DST, 1, 2);
+    qtest_writel(q, CH(0) + 12, 0x02200202);
+    qtest_writel(q, CH(0) + 0x4c, 0x225); /* Invalid 37 must not alias input5. */
+    qtest_writel(q, CH(0), 1);
+    g_assert_cmphex(qtest_readl(q, CH(0) + 0x90), ==, 0x2000002);
+    qtest_quit(q);
+}
+
 static void flow_configure(QTestState *q, unsigned ch, unsigned side,
                            unsigned input, unsigned count)
 {
@@ -557,6 +591,131 @@ static void test_flow_security_and_last(void)
     qtest_quit(q);
 }
 
+static void test_autoboot(void)
+{
+    g_autofree char *path = NULL;
+    g_autoptr(GError) error = NULL;
+    int fd = g_file_open_tmp("zena-dma-boot-XXXXXX", &path, &error);
+    /* Selected CTRL, SRC/DST, XSIZE, transaction attrs, increment and LINK. */
+    uint32_t descriptor[] = {
+        0x40001d58, 0x00200202, SRC, DST, 0x00010001, 0, 0, 0x00010001, 0,
+    };
+
+    g_assert_no_error(error);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    for (unsigned bad = 0; bad < 3; bad++) {
+        uint32_t encoded[ARRAY_SIZE(descriptor)];
+        QTestState *q;
+
+        /* CPUWAIT is privileged: an unprivileged DMA must fault and hold. */
+        descriptor[3] = bad ? 0x58021120 : DST;
+        for (unsigned i = 0; i < ARRAY_SIZE(encoded); i++) {
+            encoded[i] = cpu_to_le32(descriptor[i]);
+        }
+        g_assert_true(g_file_set_contents(path, (char *)encoded,
+                                         sizeof(encoded), &error));
+        g_assert_no_error(error);
+        q = qtest_initf("-M zena-css-rse -nodefaults "
+                       "-global zena-rse-bootctrl.dma-boot=on "
+                       "-device loader,file=%s,addr=0x1101f000,force-raw=on %s",
+                       path, bad == 2 ?
+                       "-global zena-rse-bootctrl.fvp-secure-unprivileged=on" : "");
+        qtest_writel(q, SRC, bad == 2 ? 0xe : 0x3500beef);
+        g_assert_cmphex(qtest_readl(q, 0x58021120) & 1, ==, 1);
+        g_assert_cmphex(qtest_readl(q, DST), ==, 0);
+        qtest_clock_step(q, 10);
+        qtest_clock_step(q, 10);
+        g_assert_cmphex(qtest_readl(q, CH(0) + 4), ==,
+                        bad == 1 ? 0x20000 : 0x10000);
+        g_assert_cmphex(qtest_readl(q, DST), ==, bad ? 0 : 0x3500beef);
+        g_assert_cmphex(qtest_readl(q, 0x58021120) & 1, ==, bad == 2 ? 0 : 1);
+        if (bad == 1) {
+            g_assert_cmphex(qtest_readl(q, CH(0) + 0x90), ==, 0x20001);
+        } else if (bad == 2) {
+            /* Compatibility never grants a Non-secure DMA SYSCTRL access. */
+            qtest_writel(q, 0x5802110c, 0x12345678);
+            qtest_writel(q, DMA, 2);
+            qtest_writel(q, CH(1) + 12, 0x00200602);
+            qtest_writel(q, CH(1) + 24, 0x5802110c);
+            qtest_writel(q, CH(1) + 32, 0x10000);
+            qtest_writel(q, CH(1) + 0x38, 0xcafe);
+            qtest_writel(q, CH(1), 1);
+            qtest_clock_step(q, 10);
+            g_assert_cmphex(qtest_readl(q, CH(1) + 0x90), ==, 0x20001);
+            g_assert_cmphex(qtest_readl(q, 0x5802110c), ==, 0x12345678);
+        }
+        qtest_quit(q);
+    }
+    unlink(path);
+}
+
+static void test_integrity_trigger(void)
+{
+    QTestState *q = start();
+    const uint64_t ic = 0x5015c000;
+
+    qtest_writeq(q, SRC, UINT64_MAX);
+    qtest_writel(q, SRC + 16, 1); /* Wrong zero count. */
+    configure(q, 0, SRC, DST, 1, 2);
+    qtest_writel(q, CH(0) + 12, 0x02200202);
+    qtest_writel(q, CH(0) + 0x4c, 0x205);
+    qtest_writel(q, CH(0), 1);
+    qtest_writel(q, ic + 0x18, SRC);
+    qtest_writel(q, ic + 0x1c, 1);
+    qtest_writel(q, ic + 0x20, SRC + 16);
+    qtest_writel(q, 0x58110004, 2); /* ILCU selects Integrity Checker. */
+    qtest_writel(q, ic + 4, 0x81);
+    qtest_clock_step(q, 10);
+    g_assert_cmphex(qtest_readl(q, ic + 8), ==, 3);
+    g_assert_cmphex(qtest_readl(q, DST), ==, 0);
+    g_assert_cmphex(qtest_readl(q, CH(0) + 4) & 0x1000000, ==, 0x1000000);
+    qtest_writel(q, ic + 0x14, 7);
+    qtest_writel(q, SRC + 16, 0);
+    qtest_writel(q, 0x58110004, 0); /* Successful check, wrong mux source. */
+    qtest_writel(q, ic + 4, 0x81);
+    qtest_clock_step(q, 10);
+    g_assert_cmphex(qtest_readl(q, ic + 8), ==, 1);
+    g_assert_cmphex(qtest_readl(q, DST), ==, 0);
+    qtest_writel(q, 0x58110004, 2);
+    qtest_clock_step(q, 10);
+    g_assert_cmphex(qtest_readl(q, DST), ==, UINT32_MAX);
+    g_assert_cmphex(qtest_readl(q, CH(0)), ==, 0);
+    qtest_quit(q);
+}
+
+static void test_boot_triggers(void)
+{
+    for (unsigned trigger = 0; trigger <= 4; trigger += 4) {
+        QTestState *q = start();
+
+        qtest_writel(q, SRC, 0xcafe3500);
+        configure(q, 0, SRC, DST, 1, 2);
+        qtest_writel(q, CH(0) + 12, 0x02200202);
+        qtest_writel(q, CH(0) + 0x4c, 0x200 | trigger);
+        qtest_writel(q, CH(0), 1);
+        qtest_clock_step(q, 10);
+        g_assert_cmphex(qtest_readl(q, DST), ==, 0);
+        if (trigger == 0) {
+            /* Virgin CM diagnostic trigger waits for actual seed VALID. */
+            qtest_writel(q, 0x58110068, 1);
+        } else {
+            /* SAM zero-count validation must reject a wrong integrity value. */
+            for (unsigned a = 0x14; a < 0x70; a += 4) {
+                qtest_writel(q, 0x5009f000 + a, 0);
+            }
+            qtest_writel(q, 0x5009f070, 735);
+            qtest_clock_step(q, 10);
+            g_assert_cmphex(qtest_readl(q, DST), ==, 0);
+            qtest_writel(q, 0x5009f070, 736);
+        }
+        qtest_clock_step(q, 10);
+        g_assert_cmphex(qtest_readl(q, DST), ==, 0xcafe3500);
+        g_assert_cmphex(qtest_readl(q, CH(0)), ==, 0);
+        qtest_quit(q);
+    }
+}
+
 static void test_cross_channel_programming(void)
 {
     QTestState *q = start();
@@ -583,6 +742,10 @@ int main(int argc, char **argv)
     qtest_add_func("/arm-dma350/flow-control", test_flow_control);
     qtest_add_func("/arm-dma350/flow-pause-stop-reset", test_flow_pause_stop_reset);
     qtest_add_func("/arm-dma350/flow-security-last", test_flow_security_and_last);
+    qtest_add_func("/arm-dma350/boot-triggers", test_boot_triggers);
+    qtest_add_func("/arm-dma350/integrity-trigger", test_integrity_trigger);
+    qtest_add_func("/arm-dma350/autoboot", test_autoboot);
+    qtest_add_func("/arm-dma350/hardware-trigger-gpo", test_hardware_trigger_gpo);
     qtest_add_func("/arm-dma350/cross-channel", test_cross_channel_programming);
     qtest_add_func("/arm-dma350/copy-irq", test_copy_irq);
     qtest_add_func("/arm-dma350/errors", test_error);

@@ -28,7 +28,11 @@ Implemented behavior
   automatic finite/infinite restart, configurable register reload and
   done-pause. Descriptor fetches use the channel's security and privilege.
 * Software source/destination command triggers and output acknowledgement,
-  including wait status and interrupts.
+  including wait status and interrupts. RSE additionally exposes six Secure
+  hardware command-trigger inputs and five persistent GPO bits per channel.
+  The board connects LCM mode, SAM configuration validation and the Integrity
+  Checker success output through the ILCU trigger mux. GPO values appear in
+  DCSU STATUS8. Failed integrity checks do not release a waiting command.
 * DMA-driven 1D flow control with equal source/destination counts: SINGLE
   and BLOCK requests limit transfers to their quota. Source and destination
   may use independent trigger inputs. ACK is asserted only after successful
@@ -80,6 +84,20 @@ request mapping is invented: current RSE wiring still supplies the known
 ICS command triggers only. A future peripheral connection must supply its
 actual trigger index, request qualifier, ACK consumption and reset contract.
 
+The RSE ``zena-rse-bootctrl.dma-boot`` property enables real channel-0
+bootstrap from ``0x1101f000`` after device reset. CPUWAIT holds the CPU until
+a successful guest write clears bit 0; DMA completion alone does not release
+it. A descriptor or bus error leaves the CPU held. The default remains the
+existing CPU-release development profile.
+
+Reference FVP ICS also requires two explicit board-profile settings:
+``zena-rse-bootctrl.fvp-secure-unprivileged=on`` permits the observed FVP
+Secure unprivileged accesses to SYSCTRL, LCM, SAM and integration registers;
+``zena-rse-bootctrl.sam-event-counters=4`` excludes unimplemented SAMEC4..7
+from SAM integrity validation. The former deliberately differs from the
+CRSAS Secure-privileged-only SYSCTRL contract. Neither option grants
+Non-secure access or bypasses integrity checks. See the full-board
+instructions for an end-to-end ROM boot command.
 
 Each timer callback handles at most 256 transfer units and reschedules after
 one virtual nanosecond. This bounds host work; it does not model bus timing,

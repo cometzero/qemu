@@ -18,6 +18,7 @@
 #include "hw/char/pl011.h"
 #include "hw/block/flash.h"
 #include "hw/core/boards.h"
+#include "hw/core/resettable.h"
 #include "hw/core/irq.h"
 #include "hw/core/loader.h"
 #include "hw/core/qdev-clock.h"
@@ -32,6 +33,7 @@
 #include "hw/misc/tz-ppc.h"
 #include "hw/timer/sse-counter.h"
 #include "hw/timer/sse-timer.h"
+#include "target/arm/internals.h"
 #include "migration/blocker.h"
 #include "system/address-spaces.h"
 #include "system/reset.h"
@@ -68,6 +70,7 @@ typedef struct RSESecureFilter {
 
 struct ZenaRSEDomain {
     Object parent_obj;
+    ResettableState reset_state;
     MemoryRegion *root;
     AddressSpace loader_as;
     CPUClusterState cluster;
@@ -92,6 +95,7 @@ struct ZenaRSEDomain {
     ZenaRSEBootCtrl *bootctrl;
     bool initialized;
     bool local_reset_pending;
+    bool boot_wait;
     GPtrArray *reset_devices;
     uint32_t secrespcfg;
     uint32_t nsccfg;
@@ -505,11 +509,47 @@ static void rse_reset(void *opaque)
 static void rse_cpu_reset(void *opaque)
 {
     ZenaRSEDomain *s = opaque;
+    uint32_t attrs, address;
 
     object_property_set_int(OBJECT(s->armv7m.cpu), "init-svtor",
                              zena_rse_bootctrl_reset_vector(s->bootctrl),
                              &error_abort);
     cpu_reset(CPU(s->armv7m.cpu));
+    s->boot_wait = zena_rse_bootctrl_cpu_wait(s->bootctrl);
+    if (s->boot_wait) {
+        arm_set_cpu_power_state(s->armv7m.cpu, PSCI_OFF);
+        CPU(s->armv7m.cpu)->halted = 1;
+    }
+    address = zena_rse_bootctrl_dma_boot(s->bootctrl, &attrs);
+
+    if (address) {
+        arm_dma350_boot(ARM_DMA350(s->dma), address, attrs);
+    }
+}
+
+static void rse_release_cpu(CPUState *cpu, run_on_cpu_data data)
+{
+    ZenaRSEDomain *s = data.host_ptr;
+
+    if (!zena_rse_bootctrl_cpu_wait(s->bootctrl)) {
+        object_property_set_int(OBJECT(s->armv7m.cpu), "init-svtor",
+            zena_rse_bootctrl_reset_vector(s->bootctrl), &error_abort);
+        cpu_reset(cpu);
+        cpu->halted = 0;
+        arm_set_cpu_power_state(s->armv7m.cpu, PSCI_ON);
+        s->boot_wait = false;
+    }
+}
+
+static void rse_cpuwait(void *opaque, int n, int level)
+{
+    ZenaRSEDomain *s = opaque;
+
+    /* CPUWAIT is sampled at reset; writing one does not stop a running CPU. */
+    if (!level && s->boot_wait) {
+        async_run_on_cpu(CPU(s->armv7m.cpu), rse_release_cpu,
+                         RUN_ON_CPU_HOST_PTR(s));
+    }
 }
 
 static int rse_reset_cpu_device(Object *obj, void *opaque)
@@ -785,7 +825,6 @@ static void rse_domain_init(ZenaRSEDomain *s, Object *device_parent,
     rse_load_elf(s, secure_elf);
     rse_load_elf(s, ns_elf);
     qemu_register_reset(rse_reset, s);
-    qemu_register_reset(rse_cpu_reset, s);
     s->initialized = true;
 }
 
@@ -818,6 +857,18 @@ static void rse_add_boot_devices(Object *parent, ZenaRSEDomain *s,
         memory_region_add_subregion(s->root, control_base[i],
             sysbus_mmio_get_region(SYS_BUS_DEVICE(ctrl), i));
     }
+    for (unsigned i = 0; i < 6; i++) {
+        qdev_connect_gpio_out_named(ctrl, "dma-trigger", i,
+            qdev_get_gpio_in_named(s->dma, "trigger", i));
+    }
+    sysbus_connect_irq(SYS_BUS_DEVICE(ctrl), 5,
+                       qemu_allocate_irq(rse_cpuwait, s, 0));
+    for (unsigned ch = 0; ch < ARM_DMA350_CHANNELS; ch++) {
+        for (unsigned bit = 0; bit < 5; bit++) {
+            qdev_connect_gpio_out_named(s->dma, "gpo", ch * 32 + bit,
+                qdev_get_gpio_in_named(ctrl, "dma-gpo", ch * 5 + bit));
+        }
+    }
     sysbus_connect_irq(SYS_BUS_DEVICE(ctrl), 0,
                        qemu_allocate_irq(rse_sysresetreq, s, 0));
     sysbus_connect_irq(SYS_BUS_DEVICE(ctrl), 4,
@@ -840,6 +891,11 @@ static void rse_add_boot_devices(Object *parent, ZenaRSEDomain *s,
         sysbus_mmio_get_region(SYS_BUS_DEVICE(crypto), 2));
     sysbus_connect_irq(SYS_BUS_DEVICE(crypto), 0, zena_rse_get_irq(s, 58));
     sysbus_connect_irq(SYS_BUS_DEVICE(crypto), 1, zena_rse_get_irq(s, 62));
+    /* TF-M rse_sam_config.h: RSE_SAM_EVENT_INTEGRITY_CHECKER_ALARM. */
+    sysbus_connect_irq(SYS_BUS_DEVICE(crypto), 3,
+                       qdev_get_gpio_in_named(ctrl, "integrity-success", 0));
+    sysbus_connect_irq(SYS_BUS_DEVICE(crypto), 2,
+                       qdev_get_gpio_in_named(ctrl, "event", 35));
     zena_rse_register_reset_device(s, crypto);
 
     object_property_add_child(parent, "kmu", OBJECT(kmu));
@@ -853,6 +909,8 @@ static void rse_add_boot_devices(Object *parent, ZenaRSEDomain *s,
     sysbus_connect_irq(SYS_BUS_DEVICE(kmu), 0, zena_rse_get_irq(s, 20));
     zena_rse_register_reset_device(s, kmu);
 
+    /* Sample SYSCTRL boot pins only after the boot devices reset. */
+    qemu_register_resettable(OBJECT(s));
 }
 
 ZenaRSEDomain *zena_rse_create(Object *parent, MemoryRegion *root,
@@ -898,7 +956,7 @@ static void rse_domain_finalize(Object *obj)
 
     if (s->initialized) {
         qemu_unregister_reset(rse_reset, s);
-        qemu_unregister_reset(rse_cpu_reset, s);
+        qemu_unregister_resettable(OBJECT(s));
         address_space_destroy(&s->loader_as);
     }
     for (i = 0; i < s->nfilters; i++) {
@@ -907,10 +965,24 @@ static void rse_domain_finalize(Object *obj)
     }
 }
 
+static ResettableState *rse_domain_get_reset_state(Object *obj)
+{
+    return &ZENA_RSE_DOMAIN(obj)->reset_state;
+}
+
+static void rse_domain_reset_exit(Object *obj, ResetType type)
+{
+    /* Autoboot must start after the DMA's legacy reset hold phase. */
+    rse_cpu_reset(ZENA_RSE_DOMAIN(obj));
+}
+
 static void rse_domain_class_init(ObjectClass *oc, const void *data)
 {
     IDAUInterfaceClass *ic = IDAU_INTERFACE_CLASS(oc);
+    ResettableClass *rc = RESETTABLE_CLASS(oc);
 
+    rc->get_state = rse_domain_get_reset_state;
+    rc->phases.exit = rse_domain_reset_exit;
     ic->check = rse_idau_check;
 }
 
@@ -1200,7 +1272,9 @@ static const TypeInfo rse_types[] = {
         .instance_size = sizeof(ZenaRSEDomain),
         .instance_finalize = rse_domain_finalize,
         .class_init = rse_domain_class_init,
-        .interfaces = (const InterfaceInfo[]) { { TYPE_IDAU_INTERFACE }, { } },
+        .interfaces = (const InterfaceInfo[]) {
+            { TYPE_IDAU_INTERFACE }, { TYPE_RESETTABLE_INTERFACE }, { }
+        },
     }, {
         .name = TYPE_ZENA_RSE,
         .parent = TYPE_MACHINE,

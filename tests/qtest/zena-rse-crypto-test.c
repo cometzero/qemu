@@ -1,11 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "qemu/osdep.h"
 #include "libqtest.h"
+#include "qemu/bitops.h"
 
 #define CC 0x50154000
 #define KMU 0x5009e000
 #define TRAM 0x5015d000
 #define IC 0x5015c000
+#define SAM 0x5009f000
 #define SRC 0x31010000
 #define DST 0x31011000
 
@@ -425,6 +427,81 @@ static void integrity(void)
     qtest_quit(q);
 }
 
+/* Commit the SAM shadow configuration using its zero-count integrity check. */
+static void sam_configure(QTestState *q, unsigned response, bool input,
+                          bool output)
+{
+    uint32_t config[(0x70 - 0x14) / 4] = { 0 };
+    unsigned zeros = 0;
+
+    /* TF-M event 35: integrity checker alarm, bank 1 bit 3. */
+    config[1] = output ? 1U << 3 : 0;
+    config[3] = input ? 1U << 3 : 0;
+    config[8] = (8 | response) << 12;
+    for (unsigned i = 0; i < ARRAY_SIZE(config); i++) {
+        qtest_writel(q, SAM + 0x14 + 4 * i, config[i]);
+        zeros += 32 - ctpop32(config[i]);
+    }
+    qtest_writel(q, SAM + 0x70, zeros);
+}
+
+static void integrity_mismatch(QTestState *q)
+{
+    qtest_writel(q, IC + 0x14, 0xff);
+    qtest_writel(q, IC + 4, 0x2e1);
+    g_assert_cmphex(qtest_readl(q, IC + 8), ==, 3);
+}
+
+static void integrity_sam(gconstpointer opaque)
+{
+    unsigned response = GPOINTER_TO_UINT(opaque);
+    unsigned irq = response == 4 ? 1 : response == 3 ? 2 : 3;
+    QTestState *q = qtest_init("-M zena-css-rse -nodefaults");
+
+    /* Observe the final SAM response without bypassing the IC -> SAM wire. */
+    qtest_irq_intercept_out_named(q, "/machine/bootctrl", "sysbus-irq");
+    qtest_writeq(q, SRC, UINT64_MAX); /* Zero count is zero. */
+    qtest_writel(q, DST, 1); /* Deliberately incorrect expected count. */
+    qtest_writel(q, IC + 0x18, SRC);
+    qtest_writel(q, IC + 0x1c, 1);
+    qtest_writel(q, IC + 0x20, DST);
+    qtest_writel(q, IC + 0x10, 2);
+
+    sam_configure(q, response, false, true);
+    integrity_mismatch(q);
+    g_assert_cmphex(qtest_readl(q, SAM + 8), ==, 0);
+    g_assert_false(qtest_get_irq(q, irq));
+
+    sam_configure(q, response, true, false);
+    integrity_mismatch(q);
+    g_assert_cmphex(qtest_readl(q, SAM + 8), ==, 1 << 3);
+    g_assert_false(qtest_get_irq(q, irq));
+    qtest_writel(q, IC + 0x14, 0xff);
+    qtest_writel(q, SAM + 0x10, 1 << 3);
+
+    sam_configure(q, response, true, true);
+    qtest_writel(q, IC + 0x10, 0);
+    integrity_mismatch(q);
+    g_assert_cmphex(qtest_readl(q, SAM + 8), ==, 0);
+    g_assert_false(qtest_get_irq(q, irq));
+    qtest_writel(q, IC + 0x10, 2); /* Unmask an existing mismatch. */
+    g_assert_cmphex(qtest_readl(q, SAM + 8), ==, 1 << 3);
+    g_assert_true(qtest_get_irq(q, irq));
+    for (unsigned i = 1; i <= 3; i++) {
+        g_assert_cmpint(qtest_get_irq(q, i), ==, i == irq);
+    }
+    qtest_writel(q, IC + 0x14, 0xff); /* Leaf clear preserves SAM latch. */
+    g_assert_true(qtest_get_irq(q, irq));
+    qtest_writel(q, SAM + 0x10, 1 << 3);
+    g_assert_false(qtest_get_irq(q, irq));
+    integrity_mismatch(q);
+    g_assert_true(qtest_get_irq(q, irq));
+    qtest_system_reset(q);
+    g_assert_cmphex(qtest_readl(q, SAM + 8), ==, 0);
+    g_assert_false(qtest_get_irq(q, irq));
+    qtest_quit(q);
+}
+
 static void readonly_status(void)
 {
     QTestState *q = qtest_init("-M zena-css-rse -nodefaults");
@@ -817,6 +894,12 @@ int main(int argc, char **argv)
     qtest_add_func("zena-rse-crypto/dma-error", dma_error);
     qtest_add_func("zena-rse-crypto/nonsecure-dma", nonsecure_dma);
     qtest_add_func("zena-rse-crypto/integrity", integrity);
+    qtest_add_data_func("zena-rse-crypto/integrity-sam-severe",
+                        GUINT_TO_POINTER(4), integrity_sam);
+    qtest_add_data_func("zena-rse-crypto/integrity-sam-critical",
+                        GUINT_TO_POINTER(3), integrity_sam);
+    qtest_add_data_func("zena-rse-crypto/integrity-sam-nmi",
+                        GUINT_TO_POINTER(2), integrity_sam);
     qtest_add_func("zena-rse-crypto/readonly-status", readonly_status);
     qtest_add_func("zena-rse-crypto/dma-attributes", dma_attributes);
     return g_test_run();

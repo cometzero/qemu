@@ -576,10 +576,79 @@ static void subpage_fetch(void)
     qtest_quit(q);
 }
 
+static void sam_four_counters(void)
+{
+    static const uint32_t config[23] = {
+        0xffffffff, 0x1f, 0xf99fffff, 0x1f,
+        0xccccbb8b, 0xcccccccc, 0xcccccccc, 0xcccccccc, 0x000cccac,
+    };
+    QTestState *q = qtest_init("-M zena-css-rse -nodefaults "
+                              "-global zena-rse-bootctrl.sam-event-counters=4");
+
+    g_assert_cmphex(qtest_readl(q, SAM) & 0x700, ==, 0x300);
+    for (unsigned i = 0; i < ARRAY_SIZE(config); i++) {
+        qtest_writel(q, SAM + 0x14 + 4 * i, config[i]);
+    }
+    /* Reserved SAMEC4..7 neither accept writes nor contribute zero bits. */
+    qtest_writel(q, SAM + 0x54, UINT32_MAX);
+    qtest_writel(q, SAM + 0x70, 0x24e); /* Wrong eight-counter value. */
+    g_assert_cmphex(qtest_readl(q, SAM + 0x14), ==, 0);
+    qtest_writel(q, SAM + 0x70, 0x1ce); /* Value in the reference OTP ICS. */
+    g_assert_cmphex(qtest_readl(q, SAM + 0x14), ==, UINT32_MAX);
+    g_assert_cmphex(qtest_readl(q, SAM + 0x54), ==, 0);
+    g_assert_cmphex(qtest_readl(q, SAM + 0x70), ==, 0x1ce);
+    qtest_quit(q);
+}
+
+static void dma_cpu_hold(void)
+{
+    /* Secure reset handler stores DONE then sleeps. */
+    static const uint8_t code[] = {
+        0x03, 0x48, 0x69, 0x46, 0x41, 0x60, 0x03, 0x49,
+        0x01, 0x60, 0x30, 0xbf, 0xff, 0xf7, 0xfd, 0xbf,
+        0x00, 0x08, 0x00, 0x31, 0xfe, 0xca, 0x07, 0xb0,
+    };
+    QTestState *q;
+    int64_t deadline;
+
+    if (!qtest_has_accel("tcg")) {
+        g_test_skip("TCG is required for DMA CPU hold checks");
+        return;
+    }
+    q = qtest_init("-M zena-css-rse -accel tcg -S -nodefaults "
+                   "-global zena-rse-bootctrl.dma-boot=on");
+    qtest_writel(q, 0x31000000, 0x3107f000);
+    qtest_writel(q, 0x31000004, 0x31000201);
+    qtest_memwrite(q, 0x31000200, code, sizeof(code));
+    qtest_system_reset(q);
+    qtest_qmp_assert_success(q, "{'execute':'cont'}");
+    /* The empty ROM descriptor fails; no CPU instruction may run. */
+    deadline = g_get_monotonic_time() + 100 * G_TIME_SPAN_MILLISECOND;
+    while (g_get_monotonic_time() < deadline) {
+        g_assert_cmphex(qtest_readl(q, COMPLETE), ==, 0);
+        g_usleep(1000);
+    }
+    g_assert_cmphex(qtest_readl(q, 0x50003004) & 0x20000, ==, 0x20000);
+    g_assert_cmphex(qtest_readl(q, SYSCTRL + 0x120) & 1, ==, 1);
+    /* An explicit debugger release remains possible after diagnosing error. */
+    qtest_writel(q, SYSCTRL + 0x120, 0xe);
+    deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+    while (qtest_readl(q, COMPLETE) != DONE &&
+           g_get_monotonic_time() < deadline) {
+        g_usleep(1000);
+    }
+    qtest_qmp_assert_success(q, "{'execute':'stop'}");
+    g_assert_cmphex(qtest_readl(q, COMPLETE), ==, DONE);
+    g_assert_cmphex(qtest_readl(q, COMPLETE + 4), ==, 0x3107f000);
+    qtest_quit(q);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("zena-rse-bootctrl/sysctrl", sysctrl);
+    qtest_add_func("zena-rse-bootctrl/sam-four-counters", sam_four_counters);
+    qtest_add_func("zena-rse-bootctrl/dma-cpu-hold", dma_cpu_hold);
     qtest_add_func("zena-rse-bootctrl/otp-lifecycle", otp_lifecycle);
     qtest_add_func("zena-rse-bootctrl/otp-key-counts", otp_key_counts);
     qtest_add_func("zena-rse-bootctrl/integration", integration);

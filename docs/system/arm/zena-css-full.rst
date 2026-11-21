@@ -324,3 +324,30 @@ deadlines. Select this RSE flash explicitly; the wrapper's default still
 uses the original deployment. ``--settle-time`` adds post-boot observation
 within the total ``--timeout`` budget. This is bounded firmware-fix evidence,
 not general timing or long-run stability qualification.
+
+RSE DMA initialization command stream
+------------------------------------
+
+The CPU-release profile remains the default. To execute the ROM DMA ICS
+before RSE CPU boot, use these additional QEMU arguments with the workspace
+launcher::
+
+  ZENA_DEPLOY_DIR=/path/to/verified/image-bundle \
+    ./scripts/zena/run_zena_full_boot.sh --check-boot --timeout 600 -- \
+    -global zena-rse-bootctrl.dma-boot=on \
+    -global zena-rse-bootctrl.fvp-secure-unprivileged=on \
+    -global zena-rse-bootctrl.sam-event-counters=4
+
+These settings run the real ROM descriptor at ``0x1101f000``, channel-to-channel
+programming, LCM trigger selection and the OTP ICS integrity checks. CPUWAIT
+is released by the descriptor's SYSCTRL write, not by a model completion
+shortcut. Descriptor faults and failed integrity checks retain the hold.
+The final image bundle used for validation includes the separately built
+firmware fixes; the launcher does not modify its inputs.
+
+The Secure unprivileged option matches an observed FVP 11.31.25 behavior in
+SYSCTRL, LCM, SAM and integration frames. CRSAS specifies privileged-only
+access for SYSCTRL, so the stricter default is retained. CPU-local controls
+and Non-secure access restrictions remain enforced. Four event counters
+match FVP ``NUM_SAMNEC=3`` and the reference OTP's ``SAMICV=0x1ce``; the
+existing default eight-counter profile is available for development tests.

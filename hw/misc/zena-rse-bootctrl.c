@@ -35,7 +35,14 @@ typedef struct RSEBootRegion {
 struct ZenaRSEBootCtrl {
     SysBusDevice parent_obj;
     RSEBootRegion region[ZENA_RSE_BOOT_NUM_REGIONS];
-    qemu_irq irq[5];
+    qemu_irq irq[6];
+    bool dma_boot;
+    bool fvp_secure_unprivileged;
+    uint32_t sam_event_counters;
+    uint32_t dma_gpo;
+    qemu_irq dma_trigger[6];
+    bool integrity_success;
+    bool sam_config_valid;
     ARMCPU *cpu;
     char *otp_image;
     char *otp_output;
@@ -60,9 +67,16 @@ struct ZenaRSEBootCtrl {
     bool dm_keys_committed;
 };
 
-static bool rse_boot_access(MemTxAttrs attrs)
+static bool rse_boot_access(RSEBootRegion *r, MemTxAttrs attrs)
 {
-    return attrs.unspecified || (attrs.secure && !attrs.user);
+    bool fvp_region = r->index == ZENA_RSE_BOOT_SYSCTRL ||
+                      r->index == ZENA_RSE_BOOT_LCM ||
+                      r->index == ZENA_RSE_BOOT_SAM ||
+                      r->index == ZENA_RSE_BOOT_INTEGRATION;
+
+    /* FVP permits these Secure unprivileged accesses; CRSAS specifies SP. */
+    return attrs.unspecified || (attrs.secure &&
+           (!attrs.user || (r->s->fvp_secure_unprivileged && fvp_region)));
 }
 
 static uint32_t boot_id(hwaddr addr, uint8_t part)
@@ -101,6 +115,31 @@ static uint32_t otp_tp_mode(ZenaRSEBootCtrl *s)
     default:
         return LCS_INVALID;
     }
+}
+
+static void boot_dma_triggers(ZenaRSEBootCtrl *s)
+{
+    bool ready = s->ilcu[0x68 / 4] & 1;
+    bool diagnostic = s->lcs == LCS_RMA ||
+                      (s->lcs == LCS_CM && !otp_word(s, 0xe0));
+    bool mission = s->lcs == LCS_CM || s->lcs == LCS_DM || s->lcs == LCS_SE;
+
+    /* TF-M dma_config.yaml trigger assignments and LCM seed-valid gating. */
+    qemu_set_irq(s->dma_trigger[0], ready && diagnostic);
+    qemu_set_irq(s->dma_trigger[1], ready && mission && !diagnostic);
+    qemu_set_irq(s->dma_trigger[2], ready && !diagnostic &&
+                  (s->lcs == LCS_CM || s->lcs == LCS_DM));
+    qemu_set_irq(s->dma_trigger[3], ready && s->lcs == LCS_SE);
+    qemu_set_irq(s->dma_trigger[4], s->sam_config_valid);
+    qemu_set_irq(s->dma_trigger[5], s->ilcu[4 / 4] == 2 && s->integrity_success);
+}
+
+static void boot_integrity_success(void *opaque, int n, int level)
+{
+    ZenaRSEBootCtrl *s = opaque;
+
+    s->integrity_success = level;
+    boot_dma_triggers(s);
 }
 
 static unsigned otp_key_zeros(ZenaRSEBootCtrl *s, unsigned key)
@@ -151,6 +190,25 @@ static void boot_reset_request(ZenaRSEBootCtrl *s, uint32_t syndrome)
     s->pending_syndrome = syndrome;
     /* SWRESET is system cold reset; other sources retain their local route. */
     qemu_irq_pulse(s->irq[syndrome & (1 << 5) ? 4 : 0]);
+}
+
+uint32_t zena_rse_bootctrl_dma_boot(ZenaRSEBootCtrl *s, uint32_t *attributes)
+{
+    *attributes = s->sys[0x254 / 4] >> 8;
+    return (s->sys[0x254 / 4] & 1) ?
+           0x10000000 | s->sys[0x258 / 4] : 0;
+}
+
+bool zena_rse_bootctrl_cpu_wait(ZenaRSEBootCtrl *s)
+{
+    return s->sys[0x120 / 4] & 1;
+}
+
+static void boot_dma_gpo(void *opaque, int n, int level)
+{
+    ZenaRSEBootCtrl *s = opaque;
+
+    s->dma_gpo = deposit32(s->dma_gpo, n, 1, !!level);
 }
 
 static void sam_update(ZenaRSEBootCtrl *s)
@@ -218,11 +276,14 @@ static MemTxResult sys_write(ZenaRSEBootCtrl *s, hwaddr addr, uint32_t value)
             boot_set_vtor(s, value);
         }
         break;
+    case 0x120:
+        s->sys[addr / 4] = value & 0xf;
+        qemu_set_irq(s->irq[5], value & 1);
+        break;
     case 0x18:
     case 0x100:
     case 0x104:
     case 0x10c:
-    case 0x120:
     case 0x124:
     case 0x1fc:
     case 0x250:
@@ -231,10 +292,7 @@ static MemTxResult sys_write(ZenaRSEBootCtrl *s, hwaddr addr, uint32_t value)
         s->sys[addr / 4] = value;
         break;
     case 0x254:
-        if (value & 1) {
-            qemu_log_mask(LOG_UNIMP, "RSE DMA auto-boot is not implemented\n");
-            return MEMTX_ERROR;
-        }
+        s->sys[addr / 4] = value & 0x3ff01;
         break;
     default:
         break;
@@ -366,8 +424,16 @@ static MemTxResult lcm_write(ZenaRSEBootCtrl *s, hwaddr addr,
     return MEMTX_OK;
 }
 
+static bool sam_reserved_counter(ZenaRSEBootCtrl *s, hwaddr addr)
+{
+    return addr >= 0x44 + 4 * s->sam_event_counters && addr <= 0x60;
+}
+
 static MemTxResult sam_write(ZenaRSEBootCtrl *s, hwaddr addr, uint32_t value)
 {
+    if (sam_reserved_counter(s, addr)) {
+        return MEMTX_OK;
+    }
     if (addr == 0xc || addr == 0x10) {
         s->sam[(addr - 8) / 4] &= ~value;
     } else if (addr >= 0x14 && addr < 0x70) {
@@ -378,12 +444,16 @@ static MemTxResult sam_write(ZenaRSEBootCtrl *s, hwaddr addr, uint32_t value)
         unsigned zeros = 0;
 
         for (unsigned i = 0; i < SAM_CFG_WORDS; i++) {
-            zeros += 32 - ctpop32(s->sam_shadow[i]);
+            if (!sam_reserved_counter(s, 4 * (SAM_CFG_FIRST + i))) {
+                zeros += 32 - ctpop32(s->sam_shadow[i]);
+            }
         }
         if (value == zeros && !(s->sam[0x6c / 4] & 1)) {
             memcpy(s->sam + SAM_CFG_FIRST, s->sam_shadow,
                    sizeof(s->sam_shadow));
             s->sam[addr / 4] = value;
+            s->sam_config_valid = true;
+            boot_dma_triggers(s);
         } else if (value != zeros) {
             sam_event(s, 0, 1);
         }
@@ -404,6 +474,8 @@ static uint32_t dcsu_status(ZenaRSEBootCtrl *s, hwaddr addr)
     case 0x48:
     case 0x4c:
         return s->sam[1 + (addr - 0x48) / 4];
+    case 0x50:
+        return s->dma_gpo;
     case 0x60:
         return s->ilcu[0xc / 4] & 0x700;
     default:
@@ -477,6 +549,7 @@ static MemTxResult integration_write(ZenaRSEBootCtrl *s, hwaddr addr,
             s->ilcu[addr / 4] |= value & 1;
             break;
         }
+        boot_dma_triggers(s);
         return MEMTX_OK;
     }
     if (addr < 0x2000) {
@@ -564,7 +637,7 @@ static MemTxResult boot_read(void *opaque, hwaddr addr, uint64_t *value,
     ZenaRSEBootCtrl *s = r->s;
 
     *value = 0;
-    if (!rse_boot_access(attrs)) {
+    if (!rse_boot_access(r, attrs)) {
         return MEMTX_ERROR;
     }
     if (r->index == ZENA_RSE_BOOT_LCM && addr >= 0x1000) {
@@ -656,7 +729,7 @@ static MemTxResult boot_write(void *opaque, hwaddr addr, uint64_t value,
     RSEBootRegion *r = opaque;
     ZenaRSEBootCtrl *s = r->s;
 
-    if (!rse_boot_access(attrs)) {
+    if (!rse_boot_access(r, attrs)) {
         return MEMTX_ERROR;
     }
     if (r->index == ZENA_RSE_BOOT_LCM) {
@@ -702,7 +775,11 @@ static void boot_reset_enter(Object *obj, ResetType type)
     uint32_t gret = s->sys[0x10c / 4];
     uint32_t gretex = s->sys[0x250 / 4];
     uint32_t vector = s->sys[0x110 / 4];
-    bool warm = s->pending_syndrome && !(s->pending_syndrome & (1 << 5));
+    uint32_t cpuwait = s->sys[0x120 / 4];
+    uint32_t dma_enable = s->sys[0x254 / 4];
+    uint32_t dma_address = s->sys[0x258 / 4];
+    bool warm = s->pending_syndrome &&
+                !(s->pending_syndrome & ((1 << 5) | (7 << 1)));
     bool provisioning = s->pending_syndrome & (1 << 6);
     uint32_t dcu[8];
 
@@ -734,18 +811,22 @@ static void boot_reset_enter(Object *obj, ResetType type)
     s->integ_sys[1] = 0xf000f;
     s->integ_sys[4] = 3;
     s->cpupwrcfg = 0;
+    s->sam_config_valid = false;
+    s->integrity_success = false;
     s->lcm[4 / 4] = otp_key_errors(s);
-    /* CPU-release profile: DMA pre-CPU boot is not executed by this model. */
+    /* Keep the existing CPU-release profile unless DMA boot is selected. */
     s->sys[0x100 / 4] = s->pending_syndrome ?: 0x80000000;
     s->sys[0x110 / 4] = warm ? vector : s->init_svtor;
-    s->sys[0x120 / 4] = 0xe;
+    s->sys[0x120 / 4] = warm && s->dma_boot ? cpuwait : s->dma_boot ? 0xf : 0xe;
+    s->sys[0x254 / 4] = warm && s->dma_boot ? dma_enable : s->dma_boot ? 1 : 0;
+    s->sys[0x258 / 4] = warm && s->dma_boot ? dma_address : 0x0101f000;
     s->sys[0x1fc / 4] = 3;
     s->sys[0x25c / 4] = 0xaaaaaaaa;
     if (warm) {
         s->sys[0x10c / 4] = gret;
         s->sys[0x250 / 4] = gretex;
     }
-    s->sam[0] = 0x700; /* Eight event counters. */
+    s->sam[0] = (s->sam_event_counters - 1) << 8;
     for (unsigned i = 0; i < 4; i++) {
         s->lcm[0x100 / 4 + i] = UINT32_MAX;
     }
@@ -763,6 +844,7 @@ static void boot_reset_hold(Object *obj, ResetType type)
     for (unsigned i = 0; i < ARRAY_SIZE(s->irq); i++) {
         qemu_set_irq(s->irq[i], 0);
     }
+    boot_dma_triggers(s);
 }
 
 static void boot_otp_save(Notifier *notifier, void *data)
@@ -790,6 +872,10 @@ static void boot_realize(DeviceState *dev, Error **errp)
 {
     ZenaRSEBootCtrl *s = ZENA_RSE_BOOTCTRL(dev);
 
+    if (s->sam_event_counters < 1 || s->sam_event_counters > 8) {
+        error_setg(errp, "RSE SAM requires 1..8 event counters");
+        return;
+    }
     if (s->otp_image && s->otp_output) {
         g_autofree char *input = g_canonicalize_filename(s->otp_image, NULL);
         g_autofree char *output = g_canonicalize_filename(s->otp_output, NULL);
@@ -838,6 +924,11 @@ static void boot_realize(DeviceState *dev, Error **errp)
 }
 
 static const Property boot_props[] = {
+    DEFINE_PROP_UINT32("sam-event-counters", ZenaRSEBootCtrl,
+                       sam_event_counters, 8),
+    DEFINE_PROP_BOOL("fvp-secure-unprivileged", ZenaRSEBootCtrl,
+                     fvp_secure_unprivileged, false),
+    DEFINE_PROP_BOOL("dma-boot", ZenaRSEBootCtrl, dma_boot, false),
     DEFINE_PROP_STRING("otp-image", ZenaRSEBootCtrl, otp_image),
     DEFINE_PROP_STRING("otp-output", ZenaRSEBootCtrl, otp_output),
     DEFINE_PROP_UINT32("lcs", ZenaRSEBootCtrl, initial_lcs, 0),
@@ -876,6 +967,10 @@ static void boot_init(Object *obj)
     for (unsigned i = 0; i < ARRAY_SIZE(s->irq); i++) {
         sysbus_init_irq(SYS_BUS_DEVICE(s), &s->irq[i]);
     }
+    qdev_init_gpio_out_named(DEVICE(s), s->dma_trigger, "dma-trigger", 6);
+    qdev_init_gpio_in_named(DEVICE(s), boot_integrity_success,
+                            "integrity-success", 1);
+    qdev_init_gpio_in_named(DEVICE(s), boot_dma_gpo, "dma-gpo", 20);
     qdev_init_gpio_in_named(DEVICE(s), sam_event, "event", 64);
     object_property_add_uint32_ptr(obj, "lifecycle-state", &s->lcs,
                                    OBJ_PROP_FLAG_READ);

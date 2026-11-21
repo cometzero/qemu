@@ -75,6 +75,7 @@ struct ZenaRSECryptoState {
     qemu_irq irq;
     qemu_irq integrity_irq;
     qemu_irq integrity_alarm;
+    qemu_irq integrity_success;
     uint32_t regs[CC_SIZE / 4];
     ZenaRSEPKAState pka;
     uint8_t chacha_block[64];
@@ -766,6 +767,8 @@ static void integrity_irq(ZenaRSECryptoState *s)
 {
     qemu_set_irq(s->integrity_irq, IC(s, IC_STATUS) & IC(s, IC_ENABLE));
     qemu_set_irq(s->integrity_alarm, IC(s, IC_STATUS) & IC(s, IC_ALARM));
+    qemu_set_irq(s->integrity_success,
+                 (IC(s, IC_STATUS) & (IC_DONE | IC_MISMATCH | IC_ERROR)) == IC_DONE);
 }
 
 static void integrity_start(ZenaRSECryptoState *s)
@@ -959,6 +962,7 @@ static void crypto_init(Object *obj)
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->integrity_irq);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->integrity_alarm);
+    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->integrity_success);
 }
 
 static const VMStateDescription crypto_vmstate = {

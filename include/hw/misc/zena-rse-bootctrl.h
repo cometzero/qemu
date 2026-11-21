@@ -19,7 +19,7 @@ enum {
     ZENA_RSE_BOOT_NUM_REGIONS,
 };
 
-/* IRQ 0: local reset; 1: severe; 2: critical; 3: NMI; 4: system cold reset. */
+/* IRQ 0: local reset; 1: severe; 2: critical; 3: NMI; 4: cold reset; 5: CPUWAIT. */
 
 /* Hardware key consumers bypass the software-readable OTP key filter. */
 bool zena_rse_bootctrl_otp_read(ZenaRSEBootCtrl *s, unsigned offset,
@@ -27,5 +27,9 @@ bool zena_rse_bootctrl_otp_read(ZenaRSEBootCtrl *s, unsigned offset,
 
 /* Finalized during reset enter; the board applies it before resetting CPU. */
 uint32_t zena_rse_bootctrl_reset_vector(ZenaRSEBootCtrl *s);
+
+/* Reset-time automatic boot pins; address zero disables the request. */
+uint32_t zena_rse_bootctrl_dma_boot(ZenaRSEBootCtrl *s, uint32_t *attributes);
+bool zena_rse_bootctrl_cpu_wait(ZenaRSEBootCtrl *s);
 
 #endif
