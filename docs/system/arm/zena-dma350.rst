@@ -29,6 +29,17 @@ Implemented behavior
   done-pause. Descriptor fetches use the channel's security and privilege.
 * Software source/destination command triggers and output acknowledgement,
   including wait status and interrupts.
+* DMA-driven 1D flow control with equal source/destination counts: SINGLE
+  and BLOCK requests limit transfers to their quota. Source and destination
+  may use independent trigger inputs. ACK is asserted only after successful
+  transfers, carries LAST OKAY for the final (possibly short) block, and
+  remains asserted until REQ falls. Completion waits for handshake idle.
+  Port ownership lasts for the command; stop preserves outstanding ACK,
+  pause preserves pending requests, and device reset clears ACK state.
+* ``SCFG_TRIGINSEC0`` selects each input's Secure/Non-secure owner, respects
+  ``SEC_CFG_LCK`` and refuses changes while selected or acknowledging.
+  Hardware channel/trigger security must match. Software SINGLE/BLOCK
+  injection can substitute for a waiting hardware flow-control request.
 * Memory and peripheral accesses through the owning domain's address space.
   UART loopback exercises both fixed-destination TX and fixed-source RX.
   A channel may program another channel, as used by ROM ICS. Accesses to
@@ -52,12 +63,23 @@ all DMA accesses, and the TCG security probe checks CPU access restrictions.
 Unimplemented and qualification boundaries
 ------------------------------------------
 
-Hardware trigger ports/matrix, DMA/peripheral flow-control trigger modes,
-AXI4-Stream, GPO, autoboot/OTP/LCM sequencing and retention remain absent.
-Their capability bits/port counts are not advertised. Unsupported trigger
-modes produce configuration errors; absent registers are RAZ/WI. Descriptor
-linking is functional but does not establish complete authenticated TF-M
-boot. Reference DMA autoboot is a separate platform initialization path.
+Peripheral-driven unknown-length flow control, flow-controlled 2D/reshape,
+hardware output-trigger handshakes, AXI4-Stream and retention remain absent.
+Unsupported trigger modes produce configuration errors. Flow-controlled reads
+and writes progress as paired beats; no internal FIFO prefetch or bus timing
+is modeled. The existing ICS command-level input retains its level-triggered
+behavior rather than gaining a four-phase command ACK requirement.
+
+The generic GPIO interface adds ``trigger-type`` (two bits per input),
+``trigger-ack`` (one bit per input) and ``trigger-ack-type`` (two bits per
+input), alongside the existing ``trigger`` REQ inputs. Request qualifiers
+must be set before REQ rises. Type encoding follows the TRM: SINGLE=0,
+LAST SINGLE=1, BLOCK=2, LAST BLOCK=3; DMA-driven length uses the programmed
+count. ACK types are OKAY=0 and LAST OKAY=2. No board UART/MHU peripheral
+request mapping is invented: current RSE wiring still supplies the known
+ICS command triggers only. A future peripheral connection must supply its
+actual trigger index, request qualifier, ACK consumption and reset contract.
+
 
 Each timer callback handles at most 256 transfer units and reschedules after
 one virtual nanosecond. This bounds host work; it does not model bus timing,

@@ -40,7 +40,7 @@ static void test_copy_irq(void)
     g_assert_cmphex(qtest_readl(qts, 0x5802000c), ==, 0x1000);
     g_assert_cmphex(qtest_readl(qts, DMA + 0xfc8), ==, 0x3a00043b);
     g_assert_cmphex(qtest_readl(qts, DMA + 0xfb0), ==, 0x37c30);
-    g_assert_cmphex(qtest_readl(qts, CH(0) + 0xfc), ==, 0x71f);
+    g_assert_cmphex(qtest_readl(qts, CH(0) + 0xfc), ==, 0x28073f);
     qtest_writel(qts, DMA + 0x10c, 1);
     for (unsigned width = 0; width < 4; width++) {
         unsigned ch = width;
@@ -357,6 +357,206 @@ static void test_template_global(void)
     qtest_quit(q);
 }
 
+static void flow_configure(QTestState *q, unsigned ch, unsigned side,
+                           unsigned input, unsigned count)
+{
+    configure(q, ch, SRC, DST, count, 2);
+    qtest_writel(q, CH(ch) + 12, 0x00200202 | (1U << (25 + side)));
+    qtest_writel(q, CH(ch) + (side ? 0x50 : 0x4c), 0x00010a00 | input);
+}
+
+static void flow_request(QTestState *q, unsigned input, bool block, int level)
+{
+    qtest_set_irq_in(q, "/machine/dma350", "trigger-type", input * 2 + 1,
+                     block);
+    qtest_set_irq_in(q, "/machine/dma350", "trigger", input, level);
+    qtest_clock_step(q, 10);
+}
+
+static void test_flow_control(void)
+{
+    for (unsigned side = 0; side < 2; side++) {
+        QTestState *q = qtest_init("-M zena-css-rse -display none -serial null");
+
+        qtest_irq_intercept_out_named(q, "/machine/dma350", "trigger-ack");
+        qtest_memset(q, SRC, 0xa5, 20);
+        flow_configure(q, 0, side, 5, 5);
+        qtest_writel(q, CH(0), 1);
+        qtest_clock_step(q, 10);
+        g_assert_cmphex(qtest_readl(q, DST), ==, 0);
+        g_assert_false(qtest_get_irq(q, 5));
+        flow_request(q, 5, true, 1);
+        g_assert_true(qtest_get_irq(q, 5));
+        g_assert_cmphex(qtest_readl(q, CH(0) + 32), ==, 0x30003);
+        g_assert_cmphex(qtest_readl(q, DST + 4), ==, 0xa5a5a5a5);
+        g_assert_cmphex(qtest_readl(q, DST + 8), ==, 0);
+        /* A held request cannot consume a second block. */
+        qtest_clock_step(q, 100);
+        g_assert_cmphex(qtest_readl(q, CH(0) + 32), ==, 0x30003);
+        flow_request(q, 5, true, 0);
+        g_assert_false(qtest_get_irq(q, 5));
+        flow_request(q, 5, false, 1);
+        g_assert_cmphex(qtest_readl(q, CH(0) + 32), ==, 0x20002);
+        flow_request(q, 5, false, 0);
+        flow_request(q, 5, true, 1);
+        g_assert_cmphex(qtest_readl(q, CH(0) + 32), ==, 0);
+        /* Completion waits for the final four-phase handshake to return idle. */
+        g_assert_cmphex(qtest_readl(q, CH(0)), ==, 1);
+        flow_request(q, 5, true, 0);
+        g_assert_cmphex(qtest_readl(q, CH(0)), ==, 0);
+        g_assert_cmphex(qtest_readl(q, DST + 16), ==, 0xa5a5a5a5);
+        qtest_quit(q);
+    }
+}
+
+static void test_flow_pause_stop_reset(void)
+{
+    QTestState *q = qtest_init("-M zena-css-rse -display none -serial null");
+
+    qtest_irq_intercept_out_named(q, "/machine/dma350", "trigger-ack");
+    flow_configure(q, 0, 1, 5, 5);
+    qtest_writel(q, CH(0), 1);
+    qtest_writel(q, CH(0), 16);
+    flow_request(q, 5, true, 1);
+    g_assert_false(qtest_get_irq(q, 5));
+    g_assert_cmphex(qtest_readl(q, CH(0) + 32), ==, 0x50005);
+    qtest_writel(q, CH(0), 32);
+    qtest_clock_step(q, 10);
+    g_assert_true(qtest_get_irq(q, 5));
+    qtest_writel(q, CH(0), 8);
+    g_assert_cmphex(qtest_readl(q, CH(0)), ==, 0);
+    /* Stopping releases the channel but preserves the outstanding ACK. */
+    g_assert_true(qtest_get_irq(q, 5));
+    flow_configure(q, 1, 0, 5, 1);
+    qtest_writel(q, CH(1), 1);
+    qtest_clock_step(q, 10);
+    g_assert_cmphex(qtest_readl(q, CH(1) + 0x90), ==, 0x2000002);
+    flow_request(q, 5, true, 0);
+    flow_configure(q, 1, 0, 5, 1);
+    qtest_writel(q, CH(1), 1);
+    flow_request(q, 5, true, 1);
+    g_assert_cmphex(qtest_readl(q, CH(1) + 32), ==, 0);
+    g_assert_true(qtest_get_irq(q, 5));
+    qtest_system_reset(q);
+    g_assert_false(qtest_get_irq(q, 5));
+    qtest_clock_step(q, 10);
+    g_assert_cmphex(qtest_readl(q, CH(1)), ==, 0);
+    qtest_quit(q);
+}
+
+static void test_flow_both_sides(void)
+{
+    QTestState *q = qtest_init("-M zena-css-rse -display none -serial null");
+
+    qtest_irq_intercept_out_named(q, "/machine/dma350", "trigger-ack");
+    qtest_memset(q, SRC, 0x35, 12);
+    flow_configure(q, 0, 0, 4, 3);
+    qtest_writel(q, CH(0) + 12, 0x06200202);
+    qtest_writel(q, CH(0) + 0x50, 0x10a05);
+    qtest_writel(q, CH(0), 1);
+    flow_request(q, 4, true, 1);
+    g_assert_cmphex(qtest_readl(q, DST), ==, 0);
+    g_assert_false(qtest_get_irq(q, 4));
+    /* Ownership lasts for the whole command, including request-idle gaps. */
+    flow_configure(q, 1, 0, 4, 1);
+    qtest_writel(q, CH(1), 1);
+    g_assert_cmphex(qtest_readl(q, CH(1) + 0x90), ==, 0x2000002);
+    flow_request(q, 5, false, 1);
+    g_assert_true(qtest_get_irq(q, 5));
+    g_assert_false(qtest_get_irq(q, 4));
+    g_assert_cmphex(qtest_readl(q, DST), ==, 0x35353535);
+    g_assert_cmphex(qtest_readl(q, DST + 4), ==, 0);
+    flow_request(q, 5, false, 0);
+    flow_request(q, 5, true, 1);
+    g_assert_true(qtest_get_irq(q, 4));
+    g_assert_false(qtest_get_irq(q, 5));
+    g_assert_cmphex(qtest_readl(q, DST + 8), ==, 0);
+    flow_request(q, 4, true, 0);
+    flow_configure(q, 1, 0, 4, 1);
+    qtest_writel(q, CH(1), 1);
+    g_assert_cmphex(qtest_readl(q, CH(1) + 0x90), ==, 0x2000002);
+    flow_request(q, 4, true, 1);
+    g_assert_true(qtest_get_irq(q, 4));
+    g_assert_true(qtest_get_irq(q, 5));
+    flow_request(q, 4, true, 0);
+    flow_request(q, 5, true, 0);
+    g_assert_cmphex(qtest_readl(q, CH(0)), ==, 0);
+    g_assert_cmphex(qtest_readl(q, DST + 8), ==, 0x35353535);
+    /* Same-port and peripheral-controlled modes fail before touching RAM. */
+    flow_configure(q, 0, 0, 4, 3);
+    qtest_writel(q, CH(0) + 12, 0x06200202);
+    qtest_writel(q, CH(0) + 0x50, 0xa04);
+    qtest_writel(q, CH(0), 1);
+    g_assert_cmphex(qtest_readl(q, CH(0) + 0x90), ==, 0x2000002);
+    for (unsigned side = 0; side < 2; side++) {
+        flow_configure(q, 0, side, 4, 3);
+        qtest_writel(q, CH(0) + 12, 0x06200202);
+        qtest_writel(q, CH(0) + (side ? 0x4c : 0x50), 0x204);
+        qtest_writel(q, CH(0), 1);
+        g_assert_cmphex(qtest_readl(q, CH(0) + 0x90), ==, 0x2000002);
+    }
+    flow_configure(q, 0, 0, 4, 3);
+    qtest_writel(q, CH(0) + 0x4c, 0xe04);
+    qtest_writel(q, CH(0), 1);
+    g_assert_cmphex(qtest_readl(q, CH(0) + 0x90), ==, 0x2000002);
+    g_assert_cmphex(qtest_readl(q, DST + 8), ==, 0x35353535);
+    qtest_quit(q);
+}
+
+static void test_flow_software(void)
+{
+    QTestState *q = start();
+
+    qtest_memset(q, SRC, 0x55, 12);
+    flow_configure(q, 0, 0, 5, 3);
+    qtest_writel(q, CH(0), 1);
+    qtest_clock_step(q, 10);
+    qtest_writel(q, CH(0), 1U << 16); /* Software SINGLE. */
+    qtest_clock_step(q, 10);
+    g_assert_cmphex(qtest_readl(q, CH(0) + 32), ==, 0x20002);
+    g_assert_cmphex(qtest_readl(q, DST + 4), ==, 0);
+    qtest_writel(q, CH(0), (1U << 16) | (2U << 17)); /* BLOCK. */
+    qtest_clock_step(q, 10);
+    g_assert_cmphex(qtest_readl(q, CH(0)), ==, 0);
+    g_assert_cmphex(qtest_readl(q, DST + 8), ==, 0x55555555);
+    flow_configure(q, 0, 0, 5, 1);
+    qtest_writel(q, CH(0) + 0x4c, 0xa45); /* 69 must not alias port5. */
+    qtest_writel(q, CH(0), 1);
+    g_assert_cmphex(qtest_readl(q, CH(0) + 0x90), ==, 0x2000002);
+    qtest_quit(q);
+}
+
+static void test_flow_security_and_last(void)
+{
+    QTestState *q = qtest_init("-M zena-css-rse -display none -serial null");
+
+    qtest_irq_intercept_out_named(q, "/machine/dma350", "trigger-ack-type");
+    /* Input mapping is bounded, busy-protected and security-lock protected. */
+    qtest_writel(q, DMA + 8, 0xffffffff);
+    g_assert_cmphex(qtest_readl(q, DMA + 8), ==, 0x3f);
+    qtest_writel(q, DMA + 8, 1U << 5);
+    flow_configure(q, 0, 0, 5, 1);
+    qtest_writel(q, CH(0), 1);
+    g_assert_cmphex(qtest_readl(q, CH(0) + 0x90), ==, 0x2000002);
+    qtest_writel(q, DMA, 1); /* Assign channel0 and its trigger to NS. */
+    flow_configure(q, 0, 0, 5, 1);
+    qtest_writel(q, CH(0), 1);
+    qtest_writel(q, DMA + 8, 0);
+    g_assert_cmphex(qtest_readl(q, DMA + 8), ==, 0x20);
+    flow_request(q, 5, true, 1);
+    g_assert_cmphex(qtest_readl(q, CH(0) + 0x90), ==, 0);
+    g_assert_true(qtest_get_irq(q, 11)); /* Short final block: LAST OKAY. */
+    flow_request(q, 5, true, 0);
+    g_assert_false(qtest_get_irq(q, 11));
+    g_assert_cmphex(qtest_readl(q, CH(0)), ==, 0);
+    qtest_writel(q, DMA + 8, 0);
+    g_assert_cmphex(qtest_readl(q, DMA + 8), ==, 0);
+    qtest_writel(q, DMA + 0x40, 0x80000000);
+    qtest_writel(q, DMA + 8, 0x20);
+    g_assert_cmphex(qtest_readl(q, DMA + 8), ==, 0);
+    qtest_quit(q);
+}
+
 static void test_cross_channel_programming(void)
 {
     QTestState *q = start();
@@ -378,6 +578,11 @@ static void test_cross_channel_programming(void)
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
+    qtest_add_func("/arm-dma350/flow-software", test_flow_software);
+    qtest_add_func("/arm-dma350/flow-both-sides", test_flow_both_sides);
+    qtest_add_func("/arm-dma350/flow-control", test_flow_control);
+    qtest_add_func("/arm-dma350/flow-pause-stop-reset", test_flow_pause_stop_reset);
+    qtest_add_func("/arm-dma350/flow-security-last", test_flow_security_and_last);
     qtest_add_func("/arm-dma350/cross-channel", test_cross_channel_programming);
     qtest_add_func("/arm-dma350/copy-irq", test_copy_irq);
     qtest_add_func("/arm-dma350/errors", test_error);

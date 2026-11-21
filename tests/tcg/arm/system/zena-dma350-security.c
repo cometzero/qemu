@@ -66,7 +66,7 @@ static NS_CODE NAKED uint32_t ns_user_access(uint32_t address, uint32_t value)
 __attribute__((noreturn)) void secure_result(unsigned ok)
 {
     if (!ok || REG(DMA) != 2 || REG(DMA + 0x1010) != 0x12345678 ||
-        REG(DMA + 0x1110) != 0x87654321 ||
+        REG(DMA + 0x1110) != 0x87654321 || REG(DMA + 8) != 0x20 ||
         REG(DMA + 0x44) != 0x10001 ||
         !(REG(0xe000e200) & (1 << 26))) {
         finish(3);
@@ -91,6 +91,8 @@ NS_CODE __attribute__((noreturn)) void ns_main(void)
     /* NS must neither see nor modify Secure configuration and channel 0. */
     ok &= REG(NS_DMA) == 0;
     REG(NS_DMA) = 15;
+    ok &= REG(NS_DMA + 8) == 0;
+    REG(NS_DMA + 8) = 0;
     ok &= REG(NS_DMA + 0x1010) == 0;
     REG(NS_DMA + 0x1010) = 0xdeadbeef;
     /* NS channel 1 is accessible to privileged code, denied to user code. */
@@ -118,6 +120,10 @@ void Reset_Handler(void)
     if (secure_user_access(DMA + 0x1010, 0xbad) ||
         REG(DMA + 0x1010) != 0x12345678) {
         finish(1);
+    }
+    REG(DMA + 8) = 0x20;
+    if (secure_user_access(DMA + 8, 0) || REG(DMA + 8) != 0x20) {
+        finish(5);
     }
     REG(DMA) = 2; /* Channel 1 belongs to Non-secure software. */
     REG(DMA + 0x214) = 1;

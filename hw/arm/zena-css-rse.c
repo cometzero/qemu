@@ -749,6 +749,8 @@ static void rse_domain_init(ZenaRSEDomain *s, Object *device_parent,
     rse_alias(s, 8, &s->sysinfo, 0x48020000, "zena-rse.sysinfo-ns");
 
     s->dma = qdev_new(TYPE_ARM_DMA350);
+    qdev_prop_set_uint32(s->dma, "num-trigger-inputs", 6);
+    qdev_prop_set_uint32(s->dma, "gpo-width", 5);
     object_property_add_child(device_parent, "dma350", OBJECT(s->dma));
     object_property_set_link(OBJECT(s->dma), "memory", OBJECT(sysmem),
                              &error_abort);

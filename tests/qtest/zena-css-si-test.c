@@ -442,6 +442,10 @@ static void dma64(void)
     qtest_memset(q, dst, 0, sizeof(data));
     /* One SI channel with address registers above 32 bits. */
     g_assert_cmphex(qtest_readl(q, dma + 0xfb0) & 0x30, ==, 0);
+    /* The SI DMA has no trigger inputs and ignores trigger security writes. */
+    g_assert_cmphex(qtest_readl(q, dma + 0xfb4), ==, 0);
+    qtest_writel(q, dma + 8, UINT32_MAX);
+    g_assert_cmphex(qtest_readl(q, dma + 8), ==, 0);
     g_assert_cmphex(qtest_readl(q, dma + 0x1100 + 0xfc), ==, 0);
     qtest_writel(q, dma + 0x10c, 1);
     qtest_writel(q, ch + 8, 3);
