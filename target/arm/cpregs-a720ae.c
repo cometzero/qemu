@@ -104,6 +104,7 @@ void arm_register_a720ae_cp_regs(ARMCPU *cpu)
           .fieldoffset = offsetof(CPUARMState, a720ae_cpuectlr),
           .resetvalue = UINT64_C(0x242000720620b014) },
         { .name = "IMP_CPUPWRCTLR_EL1", .state = ARM_CP_STATE_AA64,
+          .type = ARM_CP_IO, /* PPU readers on other CPUs hold the BQL. */
           .opc0 = 3, .opc1 = 0, .crn = 15, .crm = 2, .opc2 = 7,
           .access = PL1_RW, .accessfn = control_access,
           .writefn = cpupwrctlr_write,

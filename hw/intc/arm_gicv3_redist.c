@@ -1047,6 +1047,7 @@ static MemTxResult gicr_writel(GICv3CPUState *cs, hwaddr offset,
                 if (value & GICR_WAKER_ProcessorSleep) {
                     cs->gicr_waker |= GICR_WAKER_ChildrenAsleep;
                 }
+                gicv3_redist_update(cs);
             }
             return MEMTX_OK;
         }

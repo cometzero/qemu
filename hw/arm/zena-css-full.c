@@ -164,6 +164,9 @@ static MemTxResult zena_smd_pik_read(void *opaque, hwaddr addr, uint64_t *value,
     case 0x1038: /* ISR: no policy transition or input edge is generated. */
     case 0x1040: /* IESR: input edges remain masked. */
         return MEMTX_OK;
+    case 0x1fb0: /* IDR0: static ON, one operating mode. */
+        *value = BIT(16);
+        return MEMTX_OK;
     case 0xa00:
         *value = s->si_clkforce;
         return MEMTX_OK;
@@ -820,7 +823,7 @@ static void zena_full_init(MachineState *ms)
                            ZENA_FABRIC_SECURE);
         zena_si_set_counter(s->si, counter);
         zena_ap_cub_create(OBJECT(s), get_system_memory(),
-                           s->fabric, nap, s->si);
+                           s->fabric, nap, s->si, zena_ap_gic(s->ap));
         for (unsigned i = 0; i < 6; i++) {
             static const unsigned slots[] = { 0, 1, 2, 3, 4, 6 };
             static const unsigned critical[] = { 3, 18, 33, 48, 68, 167 };

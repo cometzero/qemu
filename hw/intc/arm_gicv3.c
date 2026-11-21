@@ -18,6 +18,7 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "qemu/module.h"
+#include "hw/core/irq.h"
 #include "hw/intc/arm_gicv3.h"
 #include "gicv3_internal.h"
 
@@ -447,6 +448,11 @@ static void arm_gicv3_post_load(GICv3State *s)
     gicv3_full_update_noirqset(s);
     /* Repopulate the cache of GICv3CPUState pointers for target CPUs */
     gicv3_cache_all_target_cpustates(s);
+    if (s->gic720ae) {
+        for (i = 0; i < s->num_cpu; i++) {
+            qemu_set_irq(s->cpu[i].wake_request, s->cpu[i].wake_request_level);
+        }
+    }
 }
 
 static const MemoryRegionOps gic_ops[] = {

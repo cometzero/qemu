@@ -1099,7 +1099,19 @@ void gicv3_cpuif_update(GICv3CPUState *cs)
         cs->hppi.grp = GICV3_G0;
     }
 
-    if (icc_hppi_can_preempt(cs)) {
+    if (cs->gic->gic720ae) {
+        /* WakeRequest is sticky until software reopens the GIC channel. */
+        if (!(cs->gicr_waker & GICR_WAKER_ProcessorSleep)) {
+            cs->wake_request_level = false;
+        } else if (cs->hppi.prio != 0xff) {
+            cs->wake_request_level = true;
+        }
+        qemu_set_irq(cs->wake_request, cs->wake_request_level);
+    }
+
+    if (!(cs->gic->gic720ae &&
+          (cs->gicr_waker & GICR_WAKER_ProcessorSleep)) &&
+        icc_hppi_can_preempt(cs)) {
         /* We have an interrupt: should we signal it as IRQ or FIQ?
          * This is described in the GICv3 spec section 4.6.2.
          */

@@ -709,6 +709,11 @@ qemu_irq zena_ap_irq(ZenaAPDomain *s, unsigned spi)
     return qdev_get_gpio_in(s->gic, spi);
 }
 
+DeviceState *zena_ap_gic(ZenaAPDomain *s)
+{
+    return s->gic;
+}
+
 static void zena_init(MachineState *ms)
 {
     ZenaCSSMachineState *s = ZENA_CSS_MACHINE(ms);

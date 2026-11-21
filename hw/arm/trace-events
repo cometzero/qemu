@@ -107,3 +107,11 @@ bcm2838_pcie_host_write(unsigned int size, uint64_t offset, uint64_t value) "%u 
 zena_scmi_command(unsigned protocol, unsigned command, int status) "protocol=0x%x command=0x%x status=%d"
 zena_scmi_level(unsigned domain, unsigned level) "domain=%u level=%u MHz"
 zena_scmi_temperature(unsigned sensor, int64_t mc) "sensor=%u temperature=%" PRId64 " mC"
+
+# zena-css-ap-cub.c
+zena_ap_ppu_policy(unsigned cluster, unsigned ppu, uint32_t value, uint32_t status, bool programming, bool wake, bool ready, int cpu_state) "cluster=%u ppu=%u value=0x%x status=0x%x programming=%d wake=%d ready=%d cpu_state=%d"
+zena_ap_ppu_cpu(unsigned cluster, unsigned ppu, uint64_t vector, unsigned generation, unsigned current, uint32_t policy, uint32_t status, int cpu_state) "cluster=%u ppu=%u vector=0x%" PRIx64 " generation=%u current=%u policy=0x%x status=0x%x cpu_state=%d"
+zena_ap_ppu_wake(unsigned cluster, unsigned ppu, int level) "cluster=%u ppu=%u level=%d"
+zena_ap_ppu_wfi(unsigned cluster, unsigned ppu, uint64_t cpupwrctlr) "cluster=%u ppu=%u cpupwrctlr=0x%" PRIx64
+
+zena_ap_ppu_retention(unsigned cluster, unsigned ppu, unsigned state, int64_t elapsed) "cluster=%u ppu=%u state=%u elapsed_ns=%" PRId64

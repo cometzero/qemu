@@ -27,5 +27,6 @@ ZenaAPDomain *zena_ap_create(MachineState *ms, Object *parent,
 void zena_ap_load_kernel(ZenaAPDomain *s);
 void zena_ap_destroy(ZenaAPDomain *s);
 qemu_irq zena_ap_irq(ZenaAPDomain *s, unsigned spi);
+DeviceState *zena_ap_gic(ZenaAPDomain *s);
 
 #endif

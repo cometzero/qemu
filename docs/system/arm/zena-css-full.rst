@@ -259,8 +259,35 @@ its PSCI bookkeeping before power removal. Merely setting CORE_PWRDN_EN or
 executing WFE does not acknowledge powerdown. Completion updates PWSR,
 DEVACTIVE and PPU events, then schedules CPU reset/power-off. Readiness is
 valid only while the CPU remains halted in WFI. Full reset cancels pending
-requests. Retention, general idle policies and hardware clock/reset timing
-remain unsupported. The existing
+requests. GIC-720AE has a separate per-core WakeRequest output: an eligible
+targeted interrupt while GICR_WAKER.ProcessorSleep is set latches the request
+independently of ICC enables and priority masking. It remains asserted after
+the interrupt is cleared, until software clears ProcessorSleep or the GIC
+is reset. CPU-only reset does not clear this request.
+
+A dynamic OFF core restarts at RVBAR when its parent cluster is ON and a
+wake request is held. Requests arriving during the sleep handshake are
+evaluated after powerdown completes. Static OFF and LOCKED OFF do not wake
+automatically; UNLK re-evaluates a held request without immediately relocking
+an idle OFF core. A later static OFF also cancels an ON operation that is
+queued but has not run on the CPU yet. DEVACTIVE edge events follow the
+modeled activity input. ``-trace enable=zena_ap_ppu*,file=ppu.trace`` records
+policy writes, WakeRequest, WFI and queued CPU work for ordering diagnostics.
+With dynamic minimum-OFF on the cluster PPU, the parent powers down after
+the last actual CPU OFF completes, provided no eligible core demand or
+captured IMP_CLUSTERPWRDN PWRDN/MEMRET advice inhibits it. An eligible core
+wake powers the dynamic parent ON before starting the core. Parent and core
+static-OFF and LOCK/UNLK controls remain independent. A core ON request may
+be programmed before its parent; the transition waits for parent power.
+Ordinary WFI without CORE_PWRDN_EN cannot power down the core or its cluster.
+PWRDN advice is captured at powerdown and cleared at core restart or full
+reset. MEMRET conservatively keeps the parent ON; retention, slice state,
+CHI drain, 1-of-N wake and hardware timing are unsupported. The reference
+SCP configuration uses explicit static parent power policies, so stock
+firmware boot does not exercise the automatic parent path.
+The host-driven ``tests/qtest/zena-ap-ppu-wake.py`` exercises real TCG WFI
+with a targeted Group0 SPI; it is not a physical power or latency test.
+The existing
 DSU-120AE cluster-control and shared RAS register banks are exposed at CUB
 offsets ``0x01000000`` and ``0x01020000``; their Non-secure views are RAZ/WI.
 The reserved aperture at offsets ``0x01400000..0x01ffffff`` reads zero,

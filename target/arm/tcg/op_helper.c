@@ -408,6 +408,7 @@ void HELPER(wfi)(CPUARMState *env, uint32_t insn_len)
             cpu->wfi_callback(cpu, cpu->wfi_opaque);
         }
     }
+    arm_cpu_notify_idle(cpu, true);
     cpu_loop_exit(cs);
 #endif
 }
@@ -674,6 +675,7 @@ void HELPER(wfe)(CPUARMState *env, uint32_t insn_len)
     qatomic_set(&env->halt_reason, HALT_WFE);
     cs->exception_index = EXCP_HLT;
     cs->halted = 1;
+    arm_cpu_notify_idle(cpu, true);
     cpu_loop_exit(cs);
 #endif
 }

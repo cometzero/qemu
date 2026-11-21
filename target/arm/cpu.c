@@ -898,6 +898,16 @@ void arm_cpu_set_wfi_callback(ARMCPU *cpu,
     qatomic_set(&cpu->wfi_callback, callback);
 }
 
+void arm_cpu_notify_idle(ARMCPU *cpu, bool entering)
+{
+    if (qatomic_read(&cpu->idle_callback)) {
+        BQL_LOCK_GUARD();
+        if (cpu->idle_callback) {
+            cpu->idle_callback(cpu, cpu->idle_opaque, entering);
+        }
+    }
+}
+
 #ifdef CONFIG_TCG
 static void arm_cpu_leaving_halt(CPUState *cs)
 {
@@ -908,6 +918,7 @@ static void arm_cpu_leaving_halt(CPUState *cs)
         timer_del(cpu->wfxt_timer);
     }
     cpu->wfxt_counter_pending = false;
+    arm_cpu_notify_idle(cpu, false);
     /* clear the halt reason */
     qatomic_set(&cpu->env.halt_reason, NOT_HALTED);
 }

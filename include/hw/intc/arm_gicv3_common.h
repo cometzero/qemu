@@ -133,6 +133,8 @@ struct GICv3CPUState {
     qemu_irq parent_vfiq;
     qemu_irq parent_nmi;
     qemu_irq parent_vnmi;
+    qemu_irq wake_request;
+    bool wake_request_level;
 
     /* Redistributor */
     uint32_t level;                  /* Current IRQ level */

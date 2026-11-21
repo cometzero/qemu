@@ -26,6 +26,7 @@
 #include "qemu/module.h"
 #include "qemu/error-report.h"
 #include "hw/core/cpu.h"
+#include "hw/core/irq.h"
 #include "hw/intc/arm_gicv3_common.h"
 #include "hw/core/qdev-properties.h"
 #include "migration/vmstate.h"
@@ -132,6 +133,7 @@ static int vmstate_gicv3_cpu_pre_load(void *opaque)
     */
     cs->icc_sre_el1 = 0x7;
     cs->gicv41_migration_seen = false;
+    cs->wake_request_level = false;
     return 0;
 }
 
@@ -236,6 +238,24 @@ static bool gic720ae_cpu_needed(void *opaque)
     return cs->gic->gic720ae;
 }
 
+static bool gic720ae_wake_needed(void *opaque)
+{
+    GICv3CPUState *cs = opaque;
+
+    return cs->gic->gic720ae && cs->wake_request_level;
+}
+
+static const VMStateDescription vmstate_gic720ae_wake = {
+    .name = "arm_gicv3_cpu/wake_request",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = gic720ae_wake_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(wake_request_level, GICv3CPUState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_gic720ae_cpu = {
     .name = "arm_gicv3_cpu/gic720ae",
     .version_id = 1,
@@ -284,6 +304,7 @@ static const VMStateDescription vmstate_gicv3_cpu = {
         &vmstate_gicv41,
         &vmstate_gicv3_cpu_nmi,
         &vmstate_gic720ae_cpu,
+        &vmstate_gic720ae_wake,
         NULL
     }
 };
@@ -441,6 +462,14 @@ void gicv3_init_irqs_and_mmio(GICv3State *s, qemu_irq_handler handler,
     }
     for (i = 0; i < s->num_cpu; i++) {
         sysbus_init_irq(sbd, &s->cpu[i].parent_vnmi);
+    }
+    if (s->gic720ae) {
+        for (i = 0; i < s->num_cpu; i++) {
+            g_autofree char *name = g_strdup_printf("wake-request[%d]", i);
+
+            qdev_init_gpio_out_named(DEVICE(s), &s->cpu[i].wake_request,
+                                    name, 1);
+        }
     }
 
     memory_region_init_io(&s->iomem_dist, OBJECT(s), ops, s,
@@ -629,6 +658,7 @@ static void arm_gicv3_common_reset_hold(Object *obj, ResetType type)
         GICv3CPUState *cs = &s->cpu[i];
 
         cs->level = 0;
+        cs->wake_request_level = false;
         cs->gicr_ctlr = 0;
         if (s->lpi_enable) {
             /* Our implementation supports clearing GICR_CTLR.EnableLPIs */
@@ -763,6 +793,17 @@ static const Property arm_gicv3_common_properties[] = {
     DEFINE_PROP_UINT32("first-cpu-index", GICv3State, first_cpu_idx, 0),
 };
 
+static void arm_gicv3_common_reset_exit(Object *obj, ResetType type)
+{
+    GICv3State *s = ARM_GICV3_COMMON(obj);
+
+    if (s->gic720ae) {
+        for (int i = 0; i < s->num_cpu; i++) {
+            qemu_set_irq(s->cpu[i].wake_request, 0);
+        }
+    }
+}
+
 static void arm_gicv3_common_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
@@ -770,6 +811,7 @@ static void arm_gicv3_common_class_init(ObjectClass *klass, const void *data)
     ARMLinuxBootIfClass *albifc = ARM_LINUX_BOOT_IF_CLASS(klass);
 
     rc->phases.hold = arm_gicv3_common_reset_hold;
+    rc->phases.exit = arm_gicv3_common_reset_exit;
     dc->realize = arm_gicv3_common_realize;
     device_class_set_props(dc, arm_gicv3_common_properties);
     dc->vmsd = &vmstate_gicv3;
