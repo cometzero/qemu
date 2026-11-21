@@ -118,6 +118,68 @@ static uint32_t si_read(QTestState *q, uint64_t addr)
     return cpu_read(q, 4, addr);
 }
 
+static void ap_fmu_write(QTestState *q, unsigned offset, uint32_t value)
+{
+    const uint64_t base = UINT64_C(0x20000d2500000);
+
+    qtest_writel(q, base + 0xf20, 0xbe);
+    qtest_writel(q, base + offset, value);
+}
+
+/* FMU1 ERR<n>IMPDEF[23:16] counts rising edges on this record input. */
+static unsigned fmu1_event_count(QTestState *q, unsigned record)
+{
+    return (si_read(q, 0x2a528000 + 8 * record) >> 16) & 0xff;
+}
+
+static void test_ap_gic_fmu(void)
+{
+    const uint64_t base = UINT64_C(0x20000d2500000);
+    QTestState *q = qtest_init("-M zena-css-full,boot-mode=rse-rom "
+                              "-smp 10 -nodefaults");
+
+    g_assert_cmphex(qtest_readl(q, base + 0xe10), ==, 0x49a0043b);
+    g_assert_cmphex(qtest_readl(q, base + 0xfc8), ==, 12);
+    for (unsigned n = 0; n < 12; n++) {
+        g_assert_cmphex(qtest_readl(q, base + n * 64), ==,
+                        n & 1 ? 0x22 : 0x800002);
+        g_assert_cmphex(qtest_readl(q, base + n * 64 + 4), ==, 0);
+    }
+    for (unsigned irq = 0; irq < 2; irq++) {
+        unsigned status = irq * 64 + 0x10;
+        unsigned parent = 78 - irq;
+
+        /* Explicit SMCR avoids relying on FVP's different SM24 default. */
+        ap_fmu_write(q, 0xf08, 0x100 | !irq);
+        ap_fmu_write(q, 0xf04, 0x100);
+        g_assert_cmpuint(fmu1_event_count(q, parent), ==, 0);
+        g_assert_cmphex(si_read(q, 0x2a520010 + parent * 64), ==, 0);
+        ap_fmu_write(q, irq * 64 + 8, irq ? 7 : 0x2003);
+        g_assert_cmpuint(fmu1_event_count(q, parent), ==, 1);
+        g_assert_cmpuint(fmu1_event_count(q, 155 - parent), ==, 0);
+        g_assert_cmphex(si_read(q, 0x2a520010 + parent * 64), ==, 0x60001001);
+        g_assert_cmphex(si_read(q, 0x2a520010 + (155 - parent) * 64), ==, 0);
+        g_assert_cmphex(si_read(q, 0x2a510050), ==, 0x60001001);
+        /* Both inputs are NC at FMU1; GICT's independent RAS SPIs stay low. */
+        g_assert_cmphex(si_read(q, 0x30000210) & 3, ==, 2);
+        g_assert_cmphex(si_read(q, 0x30000228) & (3U << 28), ==, 0);
+        ap_fmu_write(q, irq * 64 + 8, 3);
+        g_assert_cmpuint(fmu1_event_count(q, parent), ==, 1);
+        ap_fmu_write(q, status, 0x60000000);
+        g_assert_cmphex(qtest_readl(q, base + status), ==, 1);
+        ap_fmu_write(q, irq * 64 + 8, irq ? 7 : 0x2003);
+        ap_fmu_write(q, 0xf04, 0x100);
+        /* The second rising edge requires the previous level to clear. */
+        g_assert_cmpuint(fmu1_event_count(q, parent), ==, 2);
+        qtest_system_reset(q);
+        g_assert_cmpuint(fmu1_event_count(q, 78), ==, 0);
+        g_assert_cmpuint(fmu1_event_count(q, 77), ==, 0);
+        g_assert_cmphex(si_read(q, 0x2a520010 + parent * 64), ==, 0);
+        g_assert_cmphex(si_read(q, 0x2a510050), ==, 0);
+    }
+    qtest_quit(q);
+}
+
 static void test_rom_mhu(void)
 {
     static const struct {
@@ -441,6 +503,7 @@ int main(int argc, char **argv)
     qtest_add_func("zena-css-full/persistent-flash", test_persistent_flash);
     qtest_add_func("zena-css-full/rom-topology", test_rom_topology);
     qtest_add_func("zena-css-full/rom-watchdog", test_rom_watchdog);
+    qtest_add_func("zena-css-full/ap-gic-fmu", test_ap_gic_fmu);
     qtest_add_func("zena-css-full/rom-mhu", test_rom_mhu);
     qtest_add_func("zena-css-full/rom-rse-mhu", test_rom_rse_mhu);
     qtest_add_data_func("zena-css-full/ap4", GUINT_TO_POINTER(10),

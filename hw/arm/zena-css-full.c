@@ -29,6 +29,7 @@
 #include "hw/misc/zena-smcf.h"
 #include "hw/misc/zena-ni710ae-fmu.h"
 #include "hw/intc/arm-gic720ae-multiview.h"
+#include "hw/intc/arm-gic720ae-fmu.h"
 #include "migration/blocker.h"
 #include "system/address-spaces.h"
 #include "system/qtest.h"
@@ -828,6 +829,24 @@ static void zena_full_init(MachineState *ms)
             sysbus_connect_irq(SYS_BUS_DEVICE(fmu), 2,
                 qdev_get_gpio_in_named(parent_fmu, "record", noncritical[i]));
             /* shortcut: ERI route is unconfirmed; preserve local status/IRQ. */
+        }
+        DeviceState *gic_fmu = qdev_new(TYPE_ARM_GIC720AE_FMU);
+        hwaddr gic_fmu_base = 0x20000d2500000ULL;
+
+        object_property_add_child(OBJECT(s), "ap-gic-fmu", OBJECT(gic_fmu));
+        /* Installed Cfg2 exposes all six types and one FMU-visible GCI. */
+        qdev_prop_set_uint32(gic_fmu, "present-mask", 0x3f);
+        qdev_prop_set_uint32(gic_fmu, "gci-count", 1);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(gic_fmu), &error_fatal);
+        memory_region_add_subregion(get_system_memory(), gic_fmu_base,
+            sysbus_mmio_get_region(SYS_BUS_DEVICE(gic_fmu), 0));
+        zena_fabric_export(s->fabric, "ap-gic-fmu", gic_fmu_base,
+                           get_system_memory(), gic_fmu_base, 0x1000,
+                           ZENA_FABRIC_SECURE);
+        /* FVP fmu_eri_cri_signal events: CRI -> 78, ERI -> 77. */
+        for (unsigned i = 0; i < 2; i++) {
+            sysbus_connect_irq(SYS_BUS_DEVICE(gic_fmu), i,
+                                zena_si_get_fmu_record(s->si, 1, 78 - i));
         }
         qemu_register_reset(zena_full_reset_smd, s);
         zena_full_create_rse_mailboxes(s);

@@ -26,6 +26,9 @@ ZenaSIDomain *zena_si_create(Object *parent, MemoryRegion *root,
 /* Get a shared peripheral input by architectural interrupt ID (32..991). */
 qemu_irq zena_si_get_irq(ZenaSIDomain *s, unsigned intid);
 
+/* Existing system FMU ERR_IN input, indexed by FMU0..4 and record0..383. */
+qemu_irq zena_si_get_fmu_record(ZenaSIDomain *s, unsigned fmu, unsigned record);
+
 /*
  * Attach the ROM system counter to the SI MMIO timer after domain creation.
  * The full board separately connects CPU architectural counter callbacks.

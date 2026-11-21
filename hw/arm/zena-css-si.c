@@ -85,6 +85,7 @@ struct ZenaSIDomain {
     AddressSpace root_as;
     ARMCPU *cpu[SI_CPUS];
     DeviceState *ni[3];
+    DeviceState *fmu[5];
     MemoryRegion ram[4], cpu_mem[2], cpu_alias[2], denied[2];
     MemoryRegion shared_ram_bus[2], shared_ram_alias[2];
     MemoryRegion cl1_mem[4], cl1_alias[4], tcm[4][2];
@@ -821,7 +822,6 @@ static void si_region(ZenaSIDomain *s, SIRegion *r, unsigned index,
 
 static void si_create_fmu(ZenaSIDomain *s)
 {
-    DeviceState *fmu[5];
     DeviceState *ssu = zena_ssu_create(OBJECT(s), s->root);
     DeviceState *gic = qdev_new(TYPE_ARM_GIC720AE_FMU);
     DeviceState *ni = zena_ni710ae_fmu_create(OBJECT(s), "ni-primary-fmu",
@@ -833,17 +833,17 @@ static void si_create_fmu(ZenaSIDomain *s)
     zena_ni710ae_set_fmu(s->ni[0], ni);
     /* shortcut: parent CRI/ERI/FHI routes await the SI integration contract. */
 
-    for (unsigned i = 0; i < ARRAY_SIZE(fmu); i++) {
+    for (unsigned i = 0; i < ARRAY_SIZE(s->fmu); i++) {
         g_autofree char *name = g_strdup_printf("fmu%u", i);
 
-        fmu[i] = qdev_new(TYPE_ARM_ZENA_FMU);
-        qdev_prop_set_uint32(fmu[i], "fmu-number", i);
-        qdev_prop_set_uint32(fmu[i], "critical-index", i == 4 ? 204 : 0);
-        qdev_prop_set_uint32(fmu[i], "noncritical-index", i == 4 ? 203 : 1);
-        object_property_add_child(OBJECT(s), name, OBJECT(fmu[i]));
-        sysbus_realize_and_unref(SYS_BUS_DEVICE(fmu[i]), &error_fatal);
+        s->fmu[i] = qdev_new(TYPE_ARM_ZENA_FMU);
+        qdev_prop_set_uint32(s->fmu[i], "fmu-number", i);
+        qdev_prop_set_uint32(s->fmu[i], "critical-index", i == 4 ? 204 : 0);
+        qdev_prop_set_uint32(s->fmu[i], "noncritical-index", i == 4 ? 203 : 1);
+        object_property_add_child(OBJECT(s), name, OBJECT(s->fmu[i]));
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(s->fmu[i]), &error_fatal);
         memory_region_add_subregion(s->root, 0x2a510000 + i * 0x10000,
-            sysbus_mmio_get_region(SYS_BUS_DEVICE(fmu[i]), 0));
+            sysbus_mmio_get_region(SYS_BUS_DEVICE(s->fmu[i]), 0));
     }
     /* This SI GIC has two GCIs and no ITS. */
     qdev_prop_set_uint32(gic, "present-mask", 0x2f);
@@ -869,15 +869,15 @@ static void si_create_fmu(ZenaSIDomain *s)
             sysbus_mmio_get_region(SYS_BUS_DEVICE(mhu), 0));
         for (unsigned irq = 0; irq < 2; irq++) {
             sysbus_connect_irq(SYS_BUS_DEVICE(mhu), irq,
-                qdev_get_gpio_in_named(fmu[4], "record", 2 * i + irq));
+                qdev_get_gpio_in_named(s->fmu[4], "record", 2 * i + irq));
         }
     }
     for (unsigned i = 0; i < 2; i++) {
         sysbus_connect_irq(SYS_BUS_DEVICE(gic), i,
-                           qdev_get_gpio_in(fmu[4], i));
-        for (unsigned child = 1; child < ARRAY_SIZE(fmu); child++) {
-            sysbus_connect_irq(SYS_BUS_DEVICE(fmu[child]), i,
-                qdev_get_gpio_in_named(fmu[0], "record", 2 * (child - 1) + i));
+                           qdev_get_gpio_in(s->fmu[4], i));
+        for (unsigned child = 1; child < ARRAY_SIZE(s->fmu); child++) {
+            sysbus_connect_irq(SYS_BUS_DEVICE(s->fmu[child]), i,
+                qdev_get_gpio_in_named(s->fmu[0], "record", 2 * (child - 1) + i));
         }
         g_autofree char *name = g_strdup_printf("fmu-root-irq%u", i);
         DeviceState *split = qdev_new(TYPE_SPLIT_IRQ);
@@ -888,7 +888,7 @@ static void si_create_fmu(ZenaSIDomain *s)
         qdev_connect_gpio_out(split, 0,
                               qdev_get_gpio_in(DEVICE(s->gic), 128 - 32 + i));
         qdev_connect_gpio_out(split, 1, qdev_get_gpio_in(ssu, i));
-        sysbus_connect_irq(SYS_BUS_DEVICE(fmu[0]), i,
+        sysbus_connect_irq(SYS_BUS_DEVICE(s->fmu[0]), i,
                             qdev_get_gpio_in(split, 0));
     }
 }
@@ -1286,6 +1286,12 @@ qemu_irq zena_si_get_irq(ZenaSIDomain *s, unsigned intid)
 {
     assert(intid >= 32 && intid < SI_IRQS);
     return qdev_get_gpio_in(DEVICE(s->gic), intid - 32);
+}
+
+qemu_irq zena_si_get_fmu_record(ZenaSIDomain *s, unsigned fmu, unsigned record)
+{
+    assert(fmu < ARRAY_SIZE(s->fmu) && record < 384);
+    return qdev_get_gpio_in_named(s->fmu[fmu], "record", record);
 }
 
 static void si_init(MachineState *ms)
