@@ -11,16 +11,23 @@
 #define WRITE(r, x) do { uint64_t v = (x); \
     asm volatile("msr " #r ", %0; isb" :: "r"(v) : "memory"); \
 } while (0)
+#ifdef ZENA_FULL
+#define D 0x20000000
+#define ITS 0x20840000
+#define R 0x20880000
+#define R1 0x208c0000
+#else
 #define D 0x08000000
 #define ITS 0x08080000
 #define R 0x080c0000
 #define R1 0x08100000
+#endif
 #define V (R + 0x20000)
 #define VALID (1ULL << 63)
 #define PAGE_ALIGNED __attribute__((aligned(65536)))
 static uint8_t prop[65536] PAGE_ALIGNED;
-static uint8_t pend[65536] PAGE_ALIGNED;
-static uint8_t pend1[65536] PAGE_ALIGNED;
+static volatile uint8_t pend[65536] PAGE_ALIGNED;
+static volatile uint8_t pend1[65536] PAGE_ALIGNED;
 static uint8_t vprop[65536] PAGE_ALIGNED;
 static uint8_t vpend[65536] PAGE_ALIGNED;
 static uint8_t vpct[65536] PAGE_ALIGNED;
@@ -135,9 +142,24 @@ int main(void)
     unsigned n;
 
     check("EL3 entry", READ(CurrentEL), 12);
+#ifdef ZENA_FULL
+    /* Management assigns both redistributors before enabling view 1. */
+    M32(D) = 0x30;
+    M32(0x2008002c) = 1;
+    M32(0x200c002c) = 1;
+    M32(0x2010002c) = 2;
+    M32(0x2014002c) = 3;
+    M32(0x20080024) = 0;
+    M32(0x200c0024) = 0;
+    M32(0x20800000) = 0x33;
+#endif
     check("GICR RVPEID", (M64(R + 8) >> 7) & 1, 1);
     check("GICR Dirty capability", (M64(R + 8) >> 2) & 1, 1);
-    check("CPU1 Redistributor affinity", M64(R + 0x40000 + 8) >> 32, 1);
+#ifdef ZENA_FULL
+    check("CPU1 Redistributor affinity", M64(R1 + 8) >> 32, 0x100);
+#else
+    check("CPU1 Redistributor affinity", M64(R1 + 8) >> 32, 1);
+#endif
     check("ITS virtual LPIs", (M64(ITS + 8) >> 1) & 1, 1);
     check("ITS VMAPP", (M64(ITS + 8) >> 40) & 1, 1);
 #ifdef GIC720AE
@@ -176,6 +198,33 @@ int main(void)
         (1ULL << 32) | 8192, VALID, (uintptr_t)vpend | 15);
     cmd(0x23 | (1 << 8) | (1 << 10) | (8 << 20) | (3ULL << 32),
         1ULL << 32, 0, 0);
+#ifdef ZENA_FULL
+    for (n = 2; n <= 3; n++) {
+        uintptr_t denied = D + n * 0x800000 + 0x40000;
+        uintptr_t ownrd = D + n * 0x800000 + 0x80000 + n * 0x40000;
+
+        check("restricted ITS capabilities", M64(denied + 8), 0);
+        M32(denied) = 0;
+        check("restricted ITS disable ignored", M32(ITS) & 1, 1);
+        M64(denied + 0x20020) = (1ULL << 32) | 3;
+        check("restricted vSGI injection ignored", pending_sgis(), 0);
+        check("restricted vSGI has no doorbell", pend[1024] & 1, 0);
+        M64(D + n * 0x800000 + 0xa0070) = 0;
+        check("restricted VPCT write ignored",
+              M64(V + 0x70), M64(R1 + 0x20070));
+        M64(ownrd + 0x20070) = VALID | (uintptr_t)vpct;
+        check("restricted owned VPCT write ignored",
+              M64(ownrd + 0x20070), 0);
+        check("restricted owned RD virtual features hidden",
+              M64(ownrd + 8) & ((1ULL << 26) | 0xcf), 0);
+        check("restricted foreign VLPI page hidden",
+              M64(D + n * 0x800000 + 0xa0070), 0);
+    }
+    /* Management and OS apertures share the same vSGI frame. */
+    M64(D + 0x60020) = (1ULL << 32) | 3;
+    check("management vSGI frame forwarded", pending_sgis(), 8);
+    cmd(0x23 | (1 << 9) | (3ULL << 32), 1ULL << 32, 0, 0);
+#endif
     M64(ITS + 0x20020) = (1ULL << 32) | 3;
     check("unresident vSGI pending query", pending_sgis(), 8);
     check("default doorbell pending", pend[1024] & 1, 1);
@@ -280,6 +329,13 @@ int main(void)
     WRITE(S3_4_C12_C11_0, 1 | (1 << 8));
     probe(4, 8, 3);
     check("vSGIEOICount suppresses SGI DIR", READ(S3_4_C12_C11_0) >> 27, 0);
+    /* Deschedule and invalidate the vPE before attempting stale injections. */
+    resident(0);
+    cmd(0x29 | (1 << 8), 1ULL << 32, 0, 0);
+    check("invalid vPE has no pending SGIs", pending_sgis(), 0);
+    M64(ITS + 0x20020) = (1ULL << 32) | 3;
+    check("SGIR cannot resurrect invalid vPE", pending_sgis(), 0);
+    check("invalid vPE injection has no doorbell", pend[1024] & 1, 0);
     WRITE(scr_el3, scr);
     ml_printf("GICV4.1: checks=%u failures=%u\n", checks, failures);
     return failures != 0;
