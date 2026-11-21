@@ -388,11 +388,12 @@ target is insufficient. It rejects fatal exceptions, PFDI monitor errors and
 SMMU command-queue timeouts, with a default 600-second timeout. Plain
 invocation streams RSE UART continuously. The wrapper attaches the reference
 OS and capsule disks in snapshot mode, plus virtio network and RNG devices.
-It uses single-thread TCG with
-``-icount shift=0,sleep=off`` to give firmware busy loops a reproducible
-instruction-clock scheduling profile; this does not model hardware CPU
-frequency, relative core throughput or boot timing. An intermittent SI PFDI
-timeout was observed in this profile. A separate trace delivered 88 online
+The default accelerator is ``-accel tcg,thread=multi``. Set
+``ZENA_TCG_THREAD=single`` for ``-icount shift=0,sleep=off`` with the
+standard TCG round-robin kick period of 100 ms in virtual time.
+
+An intermittent SI PFDI timeout was observed with the earlier 100 ms
+scheduling profile. A separate trace delivered 88 online
 events per SI core but left as little as 0.240 ms before the firmware's
 60 ms deadline; interrupt loss was not established. A separate repeat also
 hit an SCP exception while restoring its FIQ stack; a later trace through
