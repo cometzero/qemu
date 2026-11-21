@@ -23,6 +23,6 @@ void zena_si_atu_create(Object *parent, MemoryRegion *si_root,
 /* Host configuration is exposed only through the Secure fabric. */
 void zena_host_atu_create(Object *parent, const char *name, MemoryRegion *root,
                           hwaddr base, uint64_t size, ZenaFabric *fabric,
-                          hwaddr config_phys);
+                          hwaddr config_phys, qemu_irq irq);
 
 #endif

@@ -408,16 +408,15 @@ void zena_si_atu_create(Object *parent, MemoryRegion *si_root,
 
 void zena_host_atu_create(Object *parent, const char *name, MemoryRegion *root,
                           hwaddr base, uint64_t size, ZenaFabric *fabric,
-                          hwaddr config_phys)
+                          hwaddr config_phys, qemu_irq irq)
 {
-    ZenaRSEATU *s = atu_create(parent, name, fabric, NULL);
+    ZenaRSEATU *s = atu_create(parent, name, fabric, irq);
 
     memory_region_init_alias(&s->windows[0], OBJECT(s), name,
                              MEMORY_REGION(&s->upstream), base, size);
     memory_region_add_subregion(root, base, &s->windows[0]);
     zena_fabric_export(fabric, name, config_phys, &s->regs, 0, 0x1000,
                        ZENA_FABRIC_SECURE);
-    /* shortcut: status only; connect the ATU error IRQ with platform routing. */
 }
 
 static void atu_class_init(ObjectClass *oc, const void *data)

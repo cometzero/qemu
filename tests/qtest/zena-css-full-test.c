@@ -456,6 +456,35 @@ static void test_rom_topology(void)
     qtest_quit(qts);
 }
 
+static void test_atu_fault_routing(void)
+{
+    QTestState *q = qtest_init("-M zena-css-full,boot-mode=rse-rom "
+                               "-smp 10 -nodefaults");
+    uint64_t mgi = 0x20000d8100000ULL;
+
+    /* Guide 9.2.3: SMD expansion/AP ATU errors reach RSE IRQ145/146. */
+    qtest_irq_intercept_in(q, "/machine/rse/cluster/armv7m");
+    g_assert_false(qtest_get_irq(q, 145));
+    g_assert_false(qtest_get_irq(q, 146));
+    qtest_readl(q, 0x40001234); /* AP access with no matching ATU region. */
+    g_assert_true(qtest_get_irq(q, 146));
+    g_assert_false(qtest_get_irq(q, 145));
+
+    /* SMD MGI DMA uses its own expansion ATU, also reset disabled. */
+    qtest_writel(q, mgi + 0x60, 1);
+    qtest_writel(q, mgi + 0x170, 0x1234);
+    qtest_writel(q, mgi + 0x160, 1);
+    qtest_writel(q, mgi + 0x30, 1);
+    qtest_clock_step(q, 8);
+    g_assert_true(qtest_get_irq(q, 145));
+    g_assert_true(qtest_get_irq(q, 146));
+    g_assert_cmphex(qtest_readl(q, mgi + 0x150), ==, 0x40000020);
+    qtest_system_reset(q);
+    g_assert_false(qtest_get_irq(q, 145));
+    g_assert_false(qtest_get_irq(q, 146));
+    qtest_quit(q);
+}
+
 static void test_persistent_flash(void)
 {
     g_autofree char *dir = g_dir_make_tmp("zena-full-flash-XXXXXX", NULL);
@@ -548,6 +577,7 @@ int main(int argc, char **argv)
                         test_ap_sbist);
     qtest_add_data_func("zena-css-full/sbist-ap16", GUINT_TO_POINTER(22),
                         test_ap_sbist);
+    qtest_add_func("zena-css-full/atu-fault-routing", test_atu_fault_routing);
     qtest_add_func("zena-css-full/persistent-flash", test_persistent_flash);
     qtest_add_func("zena-css-full/rom-topology", test_rom_topology);
     qtest_add_func("zena-css-full/rom-watchdog", test_rom_watchdog);

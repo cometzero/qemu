@@ -754,12 +754,14 @@ static void zena_full_init(MachineState *ms)
         }
         zena_host_atu_create(OBJECT(s), "ap-atu", get_system_memory(),
                               0x40000000, 256 * MiB, s->fabric,
-                              0x20000d0080000ULL);
+                              0x20000d0080000ULL,
+                              zena_rse_get_irq(s->rse, 146));
         address_space_init(&s->ap_dma_as, get_system_memory(), "ap-smcf-dma");
         memory_region_init(&s->smd_dma_root, OBJECT(s), "smd-expansion-dma",
                            1ULL << 32);
         zena_host_atu_create(OBJECT(s), "smd-expansion-atu", &s->smd_dma_root,
-                              0, 1ULL << 32, s->fabric, 0x20000d0070000ULL);
+                              0, 1ULL << 32, s->fabric, 0x20000d0070000ULL,
+                              zena_rse_get_irq(s->rse, 145));
         address_space_init(&s->smd_dma_as, &s->smd_dma_root, "smd-smcf-dma");
         for (unsigned i = 0; i < 5; i++) {
             hwaddr base = i ? 0x140200000ULL + (i - 1) * 0x4000000 :
