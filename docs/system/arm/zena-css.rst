@@ -134,6 +134,12 @@ permits new records even before overflow acknowledgement. A real Event queue
 write abort instead raises ``GERROR.EVENTQ_ABT_ERR`` and suspends delivery
 until software acknowledges it through ``GERRORN``.
 
+``tests/qtest/zena-smmu-test.c`` exercises PCI DMA through stage 1, stage 2
+and nested translations, translation invalidation, bad STE/CD recovery,
+permission faults, Event queue overflow/acknowledgement, the combined interrupt
+and Event queue abort/recovery after a CMN routing denial. These are native
+model transactions, not guest firmware or FVP translation evidence.
+
 The PCI host uses the developer guide's example ECAM0 address
 ``0x10000000000`` (256 MiB), low MMIO at ``0x60000000`` (512 MiB), and high
 MMIO at ``0x10100000000`` (512 MiB). It supports MSI/MSI-X endpoints;

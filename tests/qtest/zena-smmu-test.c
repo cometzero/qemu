@@ -15,6 +15,8 @@
 #define PGTABLE  UINT64_C(0x80020000)
 #define CMDQ     UINT64_C(0x80030000)
 #define EVENTQ   UINT64_C(0x80040000)
+#define CDTABLE  UINT64_C(0x80050000)
+#define S1TABLE  UINT64_C(0x80060000)
 #define IOVA     UINT64_C(0x6000)
 #define TARGET   UINT64_C(0x80006000)
 #define RN344_STATUS UINT64_C(0x10ae01100)
@@ -68,6 +70,7 @@ static void stream(ZenaSMMUTest *s, unsigned config)
 {
     STE ste = {};
 
+    STE_SET_CTXPTR(&ste, CDTABLE);
     STE_SET_VALID(&ste, 1);
     STE_SET_CONFIG(&ste, config);
     STE_SET_S2T0SZ(&ste, 25);
@@ -147,6 +150,70 @@ static void test_bypass_abort_reset(void)
     qtest_system_reset(s.qts);
     g_assert_cmphex(qtest_readl(s.qts, SMMU_BASE + A_CR0ACK), ==, 0);
     g_assert_cmphex(qtest_readl(s.qts, SMMU_BASE + A_EVENTQ_PROD), ==, 0);
+    cleanup(&s);
+}
+
+static void test_stage1_and_nested(gconstpointer opaque)
+{
+    bool nested = GPOINTER_TO_INT(opaque);
+    ZenaSMMUTest s = {};
+    CD cd = {};
+    uint64_t ste_addr;
+
+    setup(&s);
+    CD_SET_VALID(&cd, 1);
+    CD_SET_AARCH64(&cd, 1);
+    CD_SET_A(&cd, 1);
+    CD_SET_R(&cd, 1);
+    CD_SET_IPS(&cd, 4);
+    CD_SET_EPD(&cd, 1, 1);
+    CD_SET_TSZ(&cd, 0, 25);
+    CD_SET_TTB(&cd, 0, S1TABLE);
+    for (unsigned i = 0; i < ARRAY_SIZE(cd.word); i++) {
+        qtest_writel(s.qts, CDTABLE + i * 4, cd.word[i]);
+    }
+    qtest_writeq(s.qts, S1TABLE,
+                  nested ? UINT64_C(0x40000701) : UINT64_C(0x80000701));
+    /* Nested: IOVA -> IPA0x40006000 -> PA0x80006000, tables identity-mapped. */
+    qtest_writeq(s.qts, PGTABLE + 8, UINT64_C(0x800007fd));
+    qtest_writeq(s.qts, PGTABLE + 16, UINT64_C(0x800007fd));
+    stream(&s, nested ? 7 : 5);
+    g_assert_cmphex(dma(&s, IOVA), ==, 0);
+    g_assert_cmphex(qtest_readl(s.qts, TARGET), ==, ITD_DMA_WRITE_VAL);
+
+    /* Invalid context must not modify the target, and recovery refetches it. */
+    qtest_writel(s.qts, CDTABLE, cd.word[0] & ~(1U << 31));
+    stream(&s, nested ? 7 : 5);
+    qtest_writel(s.qts, TARGET, 0xa55a1234);
+    g_assert_cmphex(dma(&s, IOVA), ==, ITD_DMA_ERR_TX_FAIL);
+    g_assert_cmphex(qtest_readl(s.qts, TARGET), ==, 0xa55a1234);
+    g_assert_cmphex(qtest_readq(s.qts, EVENTQ) & 0xff, ==, 0xa);
+    qtest_writel(s.qts, CDTABLE, cd.word[0]);
+    stream(&s, nested ? 7 : 5);
+    g_assert_cmphex(dma(&s, IOVA), ==, 0);
+
+    ste_addr = STRTAB + s.dev->devfn * 64;
+    qtest_writel(s.qts, ste_addr, qtest_readl(s.qts, ste_addr) & ~1U);
+    command(&s, SMMU_CMD_CFGI_STE | ((uint64_t)s.dev->devfn << 32));
+    qtest_writel(s.qts, TARGET, 0xa55a1234);
+    g_assert_cmphex(dma(&s, IOVA), ==, ITD_DMA_ERR_TX_FAIL);
+    g_assert_cmphex(qtest_readl(s.qts, TARGET), ==, 0xa55a1234);
+    g_assert_cmphex(qtest_readq(s.qts, EVENTQ + 32) & 0xff, ==, 4);
+    stream(&s, nested ? 7 : 5);
+    g_assert_cmphex(dma(&s, IOVA), ==, 0);
+
+    /* Both stage-1 and nested cached mappings obey explicit TLBI. */
+    qtest_writeq(s.qts, S1TABLE,
+                  nested ? UINT64_C(0x40000781) : UINT64_C(0x80000781));
+    command(&s, SMMU_CMD_TLBI_NSNH_ALL);
+    qtest_writel(s.qts, TARGET, 0xa55a1234);
+    g_assert_cmphex(dma(&s, IOVA), ==, ITD_DMA_ERR_TX_FAIL);
+    g_assert_cmphex(qtest_readl(s.qts, TARGET), ==, 0xa55a1234);
+    g_assert_cmphex(qtest_readq(s.qts, EVENTQ + 64) & 0xff, ==, 0x13);
+    qtest_writeq(s.qts, S1TABLE,
+                  nested ? UINT64_C(0x40000701) : UINT64_C(0x80000701));
+    command(&s, SMMU_CMD_TLBI_NSNH_ALL);
+    g_assert_cmphex(dma(&s, IOVA), ==, 0);
     cleanup(&s);
 }
 
@@ -331,5 +398,9 @@ int main(int argc, char **argv)
     qtest_add_func("/zena/smmu/eventq-overflow", test_eventq_overflow);
     qtest_add_func("/zena/smmu/eventq-abort-recovery",
                    test_eventq_abort_recovery);
+    qtest_add_data_func("/zena/smmu/pci-stage1-errors",
+                        GINT_TO_POINTER(0), test_stage1_and_nested);
+    qtest_add_data_func("/zena/smmu/pci-nested-errors",
+                        GINT_TO_POINTER(1), test_stage1_and_nested);
     return g_test_run();
 }
