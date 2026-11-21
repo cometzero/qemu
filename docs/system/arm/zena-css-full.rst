@@ -212,10 +212,6 @@ interpretation as host ``0x20000d0000004`` was incorrect. PLL acknowledgement
 is immediate; clock rates are not changed by these programming registers.
 
 SI NI-710AE primary, secondary and MHU discovery records match the captured
-FVP Cfg2 topology. APU region storage, masks, enable and locks are modeled;
-requester-ID traffic filtering and safety/PMU behavior are not implemented.
-The fabric's explicit access allowlists remain the enforced boundary.
-
 The ROM profile connects QEMU's native SBSA generic watchdog refresh frame
 at ``0x1a420000`` and control frame at ``0x1a430000``, with WS0 on AP SPI50
 (INTID82) and ``clock-frequency=125000000``. Its offset timeout uses
@@ -226,6 +222,11 @@ shared-counter or silicon timing equivalence. Refresh, control disable and
 reset clear first-stage interrupt state. The focused test covers refresh
 before and after expiry, first-stage status/IRQ routing, control disable
 and system reset, not second-stage watchdog action.
+FVP Cfg2 topology. ASNI/AMNI APUs enforce Secure and Non-secure read/write
+permissions on SI core, DMA and shared SRAM traffic. Enabled permission faults
+are reported to the primary NI-local FMU. See :doc:`zena-css-si` for the
+modeled endpoints and entity-ID handling.
+
 
 The A720AE CPU implements TRFCR_EL1/EL2 filter programming state, including
 VHE aliases and architectural access traps. IMP_CPUECTLR_EL1 retains its

@@ -16,7 +16,7 @@
 #define TYPE_ZENA_NI_FMU "zena-ni710ae-fmu"
 OBJECT_DECLARE_SIMPLE_TYPE(ZenaNIFMU, ZENA_NI_FMU)
 
-#define RECORDS 24
+#define RECORDS 45
 #define ST_V BIT(30)
 #define ST_UE BIT(29)
 #define ST_OF BIT(27)
@@ -33,6 +33,7 @@ struct ZenaNIFMU {
     const uint32_t *nodes;
     unsigned count;
     uint32_t ctl, status[RECORDS], enable[RECORDS];
+    uint8_t syndrome[RECORDS];
     uint64_t sminfo;
     bool unlocked;
     hwaddr paired_half;
@@ -54,6 +55,16 @@ static const uint32_t smd_nodes[] = {
     0x5, 0x10005, 0x20005, 0x30005, 0x40005, 0x50005, 0x60005,
     0x70009, 0x80009, 0x90009, 0xa0009, 0xb0009, 0x130006,
     0x140006, 0x150006, 0x160006, 0x170006, 0x61,
+};
+
+static const uint32_t si_primary_nodes[] = {
+    0x4, 0x10004, 0x20004, 0x30004, 0x40004, 0x50004, 0x60004,
+    0x70004, 0x80004, 0x5, 0x10005, 0x20005, 0x30005, 0x40005,
+    0x50005, 0x60005, 0x70005, 0x80005, 0x90005, 0xa0005,
+    0xb0005, 0xc0005, 0xd0005, 0xe0005, 0xf0005, 0x100005,
+    0x110009, 0x120009, 0x130009, 0x140009, 0x150009, 0x160009,
+    0x170009, 0x180009, 0x190009, 0x1a0009, 0x1b0009, 0x1c0009,
+    0x1d0009, 0x280006, 0x290006, 0x2a0006, 0x2b0006, 0x2c0006, 0x61,
 };
 
 static int ni_fmu_selected(ZenaNIFMU *s)
@@ -86,27 +97,43 @@ static void ni_fmu_update(ZenaNIFMU *s)
     qemu_set_irq(s->irq[2], fhi);
 }
 
-static void ni_fmu_inject(ZenaNIFMU *s, unsigned mechanism)
+static void ni_fmu_record(ZenaNIFMU *s, int n, unsigned mechanism)
 {
-    int n = ni_fmu_selected(s);
     uint32_t status;
 
     if (n < 0 || mechanism >= 18 || !(s->ctl & 1) ||
         !(s->enable[n] & BIT(mechanism))) {
         return;
     }
-    /* Cfg2 marks every mechanism except correctable legacy ECC critical. */
+    /* SI primary additionally classifies APU faults as noncritical. */
     status = ST_V | (mechanism << 8);
     if (mechanism != 14) {
-        status |= ST_UE | ST_CI;
+        status |= ST_UE;
+        if (s->profile != ZENA_NI_FMU_SI_PRIMARY || mechanism != 10) {
+            status |= ST_CI;
+        }
     }
     if (s->status[n] & ST_V) {
         /* FVP Cfg2 retains its first report until software acknowledges it. */
         s->status[n] |= ST_OF;
     } else {
         s->status[n] = status;
+        s->syndrome[n] = mechanism;
     }
     ni_fmu_update(s);
+}
+
+void zena_ni710ae_fmu_report(DeviceState *dev, uint32_t node,
+                            unsigned mechanism)
+{
+    ZenaNIFMU *s = ZENA_NI_FMU(dev);
+
+    for (unsigned i = 0; i < s->count; i++) {
+        if (s->nodes[i] == node) {
+            ni_fmu_record(s, i, mechanism);
+            return;
+        }
+    }
 }
 
 static MemTxResult ni_fmu_read(void *opaque, hwaddr addr, uint64_t *value,
@@ -139,8 +166,11 @@ static MemTxResult ni_fmu_read(void *opaque, hwaddr addr, uint64_t *value,
     }
     switch (addr) {
     case 0xe000:
+    case 0xe004:
         for (unsigned i = 0; i < s->count; i++) {
-            *value |= (uint32_t)!!(s->status[i] & ST_V) << i;
+            if (i / 32 == (addr - 0xe000) / 4) {
+                *value |= (uint32_t)!!(s->status[i] & ST_V) << (i % 32);
+            }
         }
         break;
     case 0xe100:
@@ -210,8 +240,19 @@ static MemTxResult ni_fmu_write(void *opaque, hwaddr addr, uint64_t value,
     if (addr == 8) {
         s->ctl = value & CT_MASK;
     } else if (n < s->count && (addr & 63) == 0x10) {
-        s->status[n] &= ~(value & ST_W1C);
-        s->status[n] = (s->status[n] & ~0xff00U) | (value & 0xff00);
+        if (s->profile == ZENA_NI_FMU_SI_PRIMARY) {
+            /* FVP SI: W1C mirror; V clear retains the first syndrome. */
+            if (s->status[n] & ST_V) {
+                if (value & ST_V) {
+                    s->status[n] = s->syndrome[n] << 8;
+                } else {
+                    s->status[n] &= ~(value & (ST_W1C | 0xff00));
+                }
+            }
+        } else {
+            s->status[n] &= ~(value & ST_W1C);
+            s->status[n] = (s->status[n] & ~0xff00U) | (value & 0xff00);
+        }
     } else if (addr == 0xe210) {
         s->sminfo = (s->sminfo & 0xffffffff00000000ULL) | (uint32_t)value;
     } else if (addr == 0xe214) {
@@ -223,7 +264,7 @@ static MemTxResult ni_fmu_write(void *opaque, hwaddr addr, uint64_t value,
             s->enable[selected] = value & SM_MASK;
         }
     } else if (addr == 0xe208) {
-        ni_fmu_inject(s, value & 63);
+        ni_fmu_record(s, ni_fmu_selected(s), value & 63);
     }
     ni_fmu_update(s);
     return MEMTX_OK;
@@ -246,6 +287,7 @@ static void ni_fmu_reset(Object *obj, ResetType type)
     s->unlocked = false;
     s->paired_half = UINT64_MAX;
     memset(s->status, 0, sizeof(s->status));
+    memset(s->syndrome, 0, sizeof(s->syndrome));
     memset(s->enable, 0, sizeof(s->enable));
     ni_fmu_update(s);
 }
@@ -266,6 +308,10 @@ static void ni_fmu_realize(DeviceState *dev, Error **errp)
     case ZENA_NI_FMU_SMD:
         s->nodes = smd_nodes;
         s->count = ARRAY_SIZE(smd_nodes);
+        break;
+    case ZENA_NI_FMU_SI_PRIMARY:
+        s->nodes = si_primary_nodes;
+        s->count = ARRAY_SIZE(si_primary_nodes);
         break;
     default:
         error_setg(errp, "Invalid Zena NI FMU profile");

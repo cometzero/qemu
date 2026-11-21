@@ -3,17 +3,32 @@
  *
  * Topology: FVP RD-Aspen Cfg2 reset discovery, including dormant clock domains.
  * Register protocol: Arm NI-710AE TRM 102756_0001_04, sections 16.5-16.10.
- * This is not a traffic filter. Board fabric allowlists remain authoritative;
- * requester IDs, PMU/FMU operations and interconnect timing are not modeled.
+ * Confirmed board requester ports can attach an APU transaction filter.
+ * APU faults can report to a board-connected NI-local FMU.
+ * PMU and interconnect timing are not modeled.
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
 #include "qemu/module.h"
+#include "qemu/bswap.h"
 #include "hw/misc/zena-ni710ae.h"
+#include "hw/misc/zena-ni710ae-fmu.h"
 #include "qapi/error.h"
 #include "migration/vmstate.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(ZenaNI710AE, ZENA_NI710AE)
+#define TYPE_ZENA_NI_APU_FILTER "zena-ni710ae-apu-filter"
+#define NI_ADDRESS_SIZE (1ULL << 40)
+
+typedef struct NIAPUFilter {
+    IOMMUMemoryRegion iommu;
+    ZenaNI710AE *ni;
+    unsigned apu;
+    uint32_t node_id;
+    int apuid; /* Immutable per path; -1 means the identity is unknown. */
+    MemoryRegion blocked;
+    AddressSpace downstream, blocked_as;
+} NIAPUFilter;
 
 typedef struct NINode {
     uint32_t offset;
@@ -379,7 +394,204 @@ struct ZenaNI710AE {
     unsigned num_nodes, num_apus;
     uint32_t region[8][32][6];
     uint32_t control[8];
+    NIAPUFilter filters[8];
+    unsigned num_filters;
+    DeviceState *fmu;
 };
+
+void zena_ni710ae_set_fmu(DeviceState *dev, DeviceState *fmu)
+{
+    ZENA_NI710AE(dev)->fmu = fmu;
+}
+
+static MemTxResult ni_denied(NIAPUFilter *f)
+{
+    uint32_t control = f->ni->control[f->apu];
+
+    if ((control & 2) && f->ni->fmu) {
+        /* NI-710AE SMEN bit 10 is the endpoint APU safety mechanism. */
+        zena_ni710ae_fmu_report(f->ni->fmu, f->node_id, 10);
+    }
+    return control & 4 ? MEMTX_ACCESS_ERROR : MEMTX_OK;
+}
+
+/* All configured regions are 4 KiB aligned in this integration. */
+static IOMMUAccessFlags ni_permissions(NIAPUFilter *f, hwaddr addr, bool secure)
+{
+    ZenaNI710AE *s = f->ni;
+    int match[2] = { -1, -1 };
+    uint32_t *r, permissions;
+    IOMMUAccessFlags result = IOMMU_NONE;
+
+    if (!(s->control[f->apu] & 1)) {
+        return IOMMU_RW;
+    }
+    for (unsigned i = 0; i < s->apus[f->apu].regions; i++) {
+        uint64_t base, limit;
+        unsigned background;
+
+        r = s->region[f->apu][i];
+        base = ((uint64_t)r[1] << 32) | (r[0] & 0xfffff000U);
+        limit = ((uint64_t)r[3] << 32) | r[2] | 0xfff;
+        if (!(r[0] & 1) || addr < base || addr > limit) {
+            continue;
+        }
+        background = (r[0] >> 1) & 1;
+        if (match[background] >= 0) {
+            return IOMMU_NONE; /* Same-type overlaps fault, even under FG. */
+        }
+        match[background] = i;
+    }
+    if (match[0] < 0 && match[1] < 0) {
+        return IOMMU_NONE;
+    }
+    r = s->region[f->apu][match[0] >= 0 ? match[0] : match[1]];
+    if (f->apuid < 0) {
+        /* Unknown integration: only the identity-independent policy is safe. */
+        if (r[2] & 15) {
+            return IOMMU_NONE;
+        }
+        permissions = (r[4] >> 8) & 15;
+    } else {
+        bool matched = false;
+
+        permissions = 0;
+        for (unsigned i = 0; i < 4; i++) {
+            uint32_t entity = r[4 + i / 2] >> (16 * (i % 2));
+
+            if ((r[2] & (1U << i)) && (entity & 0xff) == (unsigned)f->apuid) {
+                matched = true;
+                permissions |= (entity >> 8) & 15;
+            }
+        }
+        /* Entity zero supplies the default only when no valid ID matches. */
+        if (!matched && !(r[2] & 1)) {
+            permissions = (r[4] >> 8) & 15;
+        }
+    }
+    if (permissions & (secure ? 8 : 4)) {
+        result |= IOMMU_RO;
+    }
+    if (permissions & (secure ? 2 : 1)) {
+        result |= IOMMU_WO;
+    }
+    return result;
+}
+
+static void ni_invalidate(ZenaNI710AE *s)
+{
+    IOMMUTLBEvent event = {
+        .type = IOMMU_NOTIFIER_UNMAP,
+        .entry = { .addr_mask = NI_ADDRESS_SIZE - 1, .perm = IOMMU_NONE },
+    };
+
+    for (unsigned f = 0; f < s->num_filters; f++) {
+        for (unsigned index = 0; index < 2; index++) {
+            memory_region_notify_iommu(&s->filters[f].iommu, index, event);
+        }
+    }
+}
+
+static MemTxResult ni_blocked_read(void *opaque, hwaddr addr, uint64_t *value,
+                                   unsigned size, MemTxAttrs attrs)
+{
+    NIAPUFilter *f = opaque;
+
+    *value = 0;
+    if ((addr & 0xfff) + size > 4096) {
+        unsigned first = 4096 - (addr & 0xfff);
+        uint64_t upper;
+        MemTxResult result = ni_blocked_read(opaque, addr, value, first, attrs);
+
+        result |= ni_blocked_read(opaque, addr + first, &upper,
+                                  size - first, attrs);
+        *value |= upper << (first * 8);
+        return result;
+    }
+    if (ni_permissions(f, addr, attrs.unspecified || attrs.secure) & IOMMU_RO) {
+        uint8_t data[8] = { 0 };
+        MemTxResult result = address_space_read(&f->downstream, addr, attrs,
+                                                data, size);
+
+        *value = ldq_le_p(data);
+        return result;
+    }
+    return ni_denied(f);
+}
+
+static MemTxResult ni_blocked_write(void *opaque, hwaddr addr, uint64_t value,
+                                    unsigned size, MemTxAttrs attrs)
+{
+    NIAPUFilter *f = opaque;
+
+    if ((addr & 0xfff) + size > 4096) {
+        unsigned first = 4096 - (addr & 0xfff);
+        MemTxResult result = ni_blocked_write(opaque, addr, value, first,
+                                              attrs);
+
+        return result | ni_blocked_write(opaque, addr + first,
+                                          value >> (first * 8), size - first,
+                                          attrs);
+    }
+    if (ni_permissions(f, addr, attrs.unspecified || attrs.secure) & IOMMU_WO) {
+        uint8_t data[8];
+
+        stq_le_p(data, value);
+        return address_space_write(&f->downstream, addr, attrs, data, size);
+    }
+    return ni_denied(f);
+}
+
+static const MemoryRegionOps ni_blocked_ops = {
+    .read_with_attrs = ni_blocked_read,
+    .write_with_attrs = ni_blocked_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 8,
+               .unaligned = true },
+    .impl = { .min_access_size = 1, .max_access_size = 8,
+              .unaligned = true },
+};
+
+static IOMMUTLBEntry ni_translate(IOMMUMemoryRegion *iommu, hwaddr addr,
+                                  IOMMUAccessFlags flags, int index)
+{
+    NIAPUFilter *f = container_of(iommu, NIAPUFilter, iommu);
+    IOMMUAccessFlags permissions = ni_permissions(f, addr, index == 0);
+    IOMMUTLBEntry entry = {
+        .target_as = &f->downstream,
+        .iova = addr & ~0xfffULL,
+        .translated_addr = addr & ~0xfffULL,
+        .addr_mask = 0xfff,
+        .perm = permissions,
+    };
+
+    /*
+     * CPU IOTLB fills request both access types (IOMMU_NONE). A partial
+     * permission needs per-transaction dispatch for silent read-zero/drop-write
+     * responses. Full RW keeps direct RAM and instruction fetch available.
+     */
+    if (permissions != IOMMU_RW) {
+        entry.target_as = &f->blocked_as;
+        entry.perm = IOMMU_RW;
+    }
+    return entry;
+}
+
+static int ni_attrs_to_index(IOMMUMemoryRegion *iommu, MemTxAttrs attrs)
+{
+    /* APU permissions contain S/NS R/W, with no privilege permission bit. */
+    return attrs.unspecified || attrs.secure ? 0 : 1;
+}
+
+static int ni_num_indexes(IOMMUMemoryRegion *iommu)
+{
+    return 2;
+}
+
+static uint64_t ni_min_page_size(IOMMUMemoryRegion *iommu)
+{
+    return 4096;
+}
 
 static const NINode *ni_node(ZenaNI710AE *s, hwaddr addr)
 {
@@ -459,6 +671,7 @@ static MemTxResult ni_write(void *opaque, hwaddr addr, uint64_t value,
     if (off == 0xff8) {
         /* APU enable is sticky; 4KiB granularity is a read-only strap. */
         s->control[apu] = 8 | (s->control[apu] & 1) | (value & 7);
+        ni_invalidate(s);
         return MEMTX_OK;
     }
     if (off >= s->apus[apu].regions * 32 || (off & 31) >= 24) {
@@ -485,6 +698,7 @@ static MemTxResult ni_write(void *opaque, hwaddr addr, uint64_t value,
         break;
     }
     region[(off & 31) / 4] = value;
+    ni_invalidate(s);
     return MEMTX_OK;
 }
 
@@ -504,6 +718,7 @@ static void ni_reset(Object *obj, ResetType type)
     for (unsigned i = 0; i < ARRAY_SIZE(s->control); i++) {
         s->control[i] = 8;
     }
+    ni_invalidate(s);
 }
 
 static void ni_init(Object *obj)
@@ -530,17 +745,101 @@ static void ni_class_init(ObjectClass *oc, const void *data)
     rc->phases.enter = ni_reset;
 }
 
+MemoryRegion *zena_ni710ae_filter_io(DeviceState *dev, unsigned apu_offset,
+                                    MemoryRegion *downstream)
+{
+    MemoryRegion *mr = zena_ni710ae_filter(dev, apu_offset, downstream);
+    NIAPUFilter *f = container_of(IOMMU_MEMORY_REGION(mr), NIAPUFilter, iommu);
+
+    return &f->blocked;
+}
+
+static void ni_finalize(Object *obj)
+{
+    ZenaNI710AE *s = ZENA_NI710AE(obj);
+
+    for (unsigned i = 0; i < s->num_filters; i++) {
+        address_space_destroy(&s->filters[i].downstream);
+        address_space_destroy(&s->filters[i].blocked_as);
+    }
+}
+
+static void ni_filter_class_init(ObjectClass *oc, const void *data)
+{
+    IOMMUMemoryRegionClass *imrc = IOMMU_MEMORY_REGION_CLASS(oc);
+
+    imrc->translate = ni_translate;
+    imrc->attrs_to_index = ni_attrs_to_index;
+    imrc->num_indexes = ni_num_indexes;
+    imrc->get_min_page_size = ni_min_page_size;
+}
+
+static const TypeInfo ni_filter_type = {
+    .name = TYPE_ZENA_NI_APU_FILTER,
+    .parent = TYPE_IOMMU_MEMORY_REGION,
+    .instance_size = sizeof(IOMMUMemoryRegion),
+    .class_init = ni_filter_class_init,
+};
+
+MemoryRegion *zena_ni710ae_filter(DeviceState *dev, unsigned apu_offset,
+                                 MemoryRegion *downstream)
+{
+    ZenaNI710AE *s = ZENA_NI710AE(dev);
+    int apu = ni_apu(s, apu_offset);
+    NIAPUFilter *f;
+    g_autofree char *name = g_strdup_printf("apu-filter-%x", apu_offset);
+
+    g_assert(apu >= 0 && s->num_filters < ARRAY_SIZE(s->filters));
+    f = &s->filters[s->num_filters++];
+    f->ni = s;
+    f->apu = apu;
+    f->apuid = -1;
+    /*
+     * Installed Cfg2 primary NI: apu_subsystem_id="" assigns APUID zero to
+     * every xSNI. Bind only the confirmed CL0/CL1, DMA and shared-RAM paths.
+     * This is an FVP integration choice, not a silicon requester-ID mapping.
+     * Keeping identity immutable per filter also keeps its IOTLB independent
+     * of MemTxAttrs.requester_id, which does not carry an Arm APUID contract.
+     */
+    if (s->apus == primary_apus &&
+        (apu_offset == 0x5000 || apu_offset == 0x8000 ||
+         apu_offset == 0x20000 || apu_offset == 0x2e000 ||
+         apu_offset == 0x30000)) {
+        f->apuid = 0;
+    }
+    for (unsigned i = 0; i < s->num_nodes; i++) {
+        if (s->nodes[i].words >= 12 &&
+            s->nodes[i].value[11] == apu_offset) {
+            f->node_id = s->nodes[i].value[0];
+            break;
+        }
+    }
+    g_assert(f->node_id);
+    memory_region_init_iommu(&f->iommu, sizeof(f->iommu),
+                             TYPE_ZENA_NI_APU_FILTER, OBJECT(s), name,
+                             NI_ADDRESS_SIZE);
+    address_space_init(&f->downstream, downstream, name);
+    memory_region_init_io(&f->blocked, OBJECT(s), &ni_blocked_ops, f,
+                          "apu-blocked", NI_ADDRESS_SIZE);
+    /* ASNI -> AMNI and NI register accesses must re-enter this device. */
+    f->blocked.disable_reentrancy_guard = true;
+    address_space_init(&f->blocked_as, &f->blocked, "apu-blocked");
+    return MEMORY_REGION(&f->iommu);
+}
+
 static const TypeInfo ni_type = {
     .name = TYPE_ZENA_NI710AE,
     .parent = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(ZenaNI710AE),
     .instance_init = ni_init,
+    .instance_finalize = ni_finalize,
     .class_init = ni_class_init,
 };
 
 static void ni_register_types(void)
 {
     type_register_static(&ni_type);
+    type_register_static(&ni_filter_type);
 }
 
 type_init(ni_register_types)

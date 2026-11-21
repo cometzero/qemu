@@ -115,3 +115,38 @@ The TCM extension is confined to ``zena-css-si-cl1``. It does not change
 the CPU or TCM configuration used by ``zena-css-si`` or ``zena-css-full``.
 System reset is supported; runtime power management, ATU, authenticated
 boot, safety qualification and migration remain unsupported.
+
+NI-710AE access control
+----------------------
+
+CL0 and CL1 memory requests pass through the primary interconnect ASNI APUs at
+configuration offsets ``0x5000`` and ``0x8000``. Local TCM remains local to the
+CPU. The filter implements the active reference SCP default-entity policy:
+Secure/Non-secure read/write permissions, enabled regions, foreground priority,
+same-type overlap rejection, sticky APU enable and region locks. Register
+changes and reset invalidate cached CPU mappings. Denied writes leave RAM
+unchanged; denied reads return zero unless synchronous error reporting is set.
+
+Full read/write permissions preserve direct RAM access. Partial permissions use
+per-transaction dispatch, including instruction fetch through TCG's slow path.
+This is functional access control, not interconnect timing. Privilege attributes
+are preserved; APU permission fields do not encode a separate privilege bit.
+Explicit entity-ID rules fail closed because board APUID values are unconfirmed.
+
+The SI DMA-350 uses primary ASNI7 (APU ``0x20000``), and shared SRAM SH1/SH2
+use primary AMNI14/15 (APUs ``0x2e000``/``0x30000``). These completer filters
+also cover accesses through the full board's fabric exports. They dispatch
+transactions through a bounded leaf to preserve the original SI address and
+attributes without exporting a recursive ATU/IOMMU path.
+
+The primary NI-local FMU at ``0x32000000`` exposes the 45 records observed in
+FVP Cfg2. Actual ASNI/AMNI permission failures report mechanism 10 when both
+``APU_CTLR.fmu_error_en`` and the endpoint's FMU detection gate are enabled.
+Reporting preserves the software injection selector. Masks, overflow, W1C and
+reset apply to both injected and actual faults. The SI profile classifies APU
+faults as noncritical and retains the first syndrome after acknowledging V,
+matching the installed FVP; existing AP/SMD profiles keep their status protocol.
+Its CRI/ERI/FHI outputs are
+not yet connected to System FMU inputs: those integration routes remain
+unconfirmed. Secondary/MHU NI FMUs and RSE requester-side filtering remain
+outside this implementation.

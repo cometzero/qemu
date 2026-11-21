@@ -27,6 +27,7 @@
 #include "hw/char/pl011.h"
 #include "hw/timer/zena-smd-timer.h"
 #include "hw/misc/zena-ni710ae.h"
+#include "hw/misc/zena-ni710ae-fmu.h"
 #include "hw/intc/arm_gicv3.h"
 #include "hw/intc/arm-gic720ae-fmu.h"
 #include "hw/intc/arm-zena-fmu.h"
@@ -83,7 +84,9 @@ struct ZenaSIDomain {
     MemoryRegion *root;
     AddressSpace root_as;
     ARMCPU *cpu[SI_CPUS];
+    DeviceState *ni[3];
     MemoryRegion ram[4], cpu_mem[2], cpu_alias[2], denied[2];
+    MemoryRegion shared_ram_bus[2], shared_ram_alias[2];
     MemoryRegion cl1_mem[4], cl1_alias[4], tcm[4][2];
     MemoryRegion cl0_tcm[2], cl0_tcm_alias[2];
     AddressSpace cpu_as[2];
@@ -821,6 +824,14 @@ static void si_create_fmu(ZenaSIDomain *s)
     DeviceState *fmu[5];
     DeviceState *ssu = zena_ssu_create(OBJECT(s), s->root);
     DeviceState *gic = qdev_new(TYPE_ARM_GIC720AE_FMU);
+    DeviceState *ni = zena_ni710ae_fmu_create(OBJECT(s), "ni-primary-fmu",
+                                             ZENA_NI_FMU_SI_PRIMARY);
+
+    /* FVP salus_ic_elem_pri_mid.yaml: main_interconnect_fmu. */
+    memory_region_add_subregion(s->root, 0x32000000,
+        sysbus_mmio_get_region(SYS_BUS_DEVICE(ni), 0));
+    zena_ni710ae_set_fmu(s->ni[0], ni);
+    /* shortcut: parent CRI/ERI/FHI routes await the SI integration contract. */
 
     for (unsigned i = 0; i < ARRAY_SIZE(fmu); i++) {
         g_autofree char *name = g_strdup_printf("fmu%u", i);
@@ -886,6 +897,8 @@ static void si_create_dma(ZenaSIDomain *s)
 {
     DeviceState *dma = qdev_new(TYPE_ARM_DMA350);
     DeviceState *irqs = qdev_new(TYPE_OR_IRQ);
+    /* Guide IOE_ICP_ACC0 and SCP's Cfg2 IO-extension ASNI7. */
+    MemoryRegion *bus = zena_ni710ae_filter(s->ni[0], 0x20000, s->root);
 
     object_property_add_child(OBJECT(s), "dma350", OBJECT(dma));
     object_property_add_child(OBJECT(s), "dma350-irqs", OBJECT(irqs));
@@ -893,7 +906,7 @@ static void si_create_dma(ZenaSIDomain *s)
     qdev_realize_and_unref(irqs, NULL, &error_fatal);
     qdev_prop_set_uint32(dma, "num-channels", 1);
     qdev_prop_set_uint32(dma, "address-width", 64);
-    object_property_set_link(OBJECT(dma), "memory", OBJECT(s->root),
+    object_property_set_link(OBJECT(dma), "memory", OBJECT(bus),
                              &error_fatal);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dma), &error_fatal);
     memory_region_add_subregion(s->root, 0x08000000,
@@ -1021,14 +1034,45 @@ static ZenaSIDomain *si_create(Object *parent, MemoryRegion *root,
         si_load(s, 0);
     }
     si_load(s, 1);
+    for (unsigned i = 0; i < 3; i++) {
+        static const hwaddr base[] = { 0x2a000000, 0x2a200000, 0x2a300000 };
+        g_autofree char *name = g_strdup_printf("ni710ae-%u", i);
+
+        s->ni[i] = zena_ni710ae_create(OBJECT(s), name, i);
+
+        memory_region_add_subregion(root, base[i],
+            sysbus_mmio_get_region(SYS_BUS_DEVICE(s->ni[i]), 0));
+    }
+    for (unsigned i = 0; i < 2; i++) {
+        g_autofree char *name = g_strdup_printf("shared-ram%u", i);
+        MemoryRegion *bus;
+
+        /* Cfg2 SH1/SH2 are primary AMNI14/15, APU0x2e000/0x30000. */
+        memory_region_del_subregion(root, &s->ram[i + 2]);
+        memory_region_init(&s->shared_ram_bus[i], OBJECT(s), name,
+                           1ULL << 40);
+        memory_region_add_subregion(&s->shared_ram_bus[i], ram_base[i + 2],
+                                    &s->ram[i + 2]);
+        /* The full board exports this bounded leaf through its ATU fabric. */
+        bus = zena_ni710ae_filter_io(s->ni[0], i ? 0x30000 : 0x2e000,
+                                     &s->shared_ram_bus[i]);
+        memory_region_init_alias(&s->shared_ram_alias[i], OBJECT(s), name,
+                                 bus, ram_base[i + 2], 8 * MiB);
+        memory_region_add_subregion(root, ram_base[i + 2],
+                                    &s->shared_ram_alias[i]);
+    }
     for (unsigned c = s->first_slot; c < 2; c++) {
         g_autofree char *name = g_strdup_printf("cluster%u", c);
+        MemoryRegion *bus;
+
         clusters[c] = qdev_new(TYPE_CPU_CLUSTER);
         object_property_add_child(OBJECT(s), name, OBJECT(clusters[c]));
         qdev_prop_set_uint32(clusters[c], "cluster-id", cluster_base + c);
         memory_region_init(&s->cpu_mem[c], OBJECT(s), name, UINT64_MAX);
-        memory_region_init_alias(&s->cpu_alias[c], OBJECT(s), "si-bus", root,
-                                 0, UINT64_MAX);
+        /* Reference SCP IDs: CL0 ASNI0 APU0x5000, CL1 ASNI2 APU0x8000. */
+        bus = zena_ni710ae_filter(s->ni[0], c ? 0x8000 : 0x5000, root);
+        memory_region_init_alias(&s->cpu_alias[c], OBJECT(s), "si-bus", bus,
+                                 0, 1ULL << 40);
         memory_region_add_subregion_overlap(&s->cpu_mem[c], 0,
                                             &s->cpu_alias[c], -1);
         memory_region_init_io(&s->denied[c], OBJECT(s), &si_denied_ops, s,
@@ -1175,15 +1219,6 @@ static ZenaSIDomain *si_create(Object *parent, MemoryRegion *root,
                                      s->uart[i], 0, 0x1000);
             memory_region_add_subregion(root, 0x170400000ULL, &s->aliases[0]);
         }
-    }
-    for (unsigned i = 0; i < 3; i++) {
-        static const hwaddr base[] = { 0x2a000000, 0x2a200000, 0x2a300000 };
-        g_autofree char *name = g_strdup_printf("ni710ae-%u", i);
-        DeviceState *ni = zena_ni710ae_create(OBJECT(s), name, i);
-
-        memory_region_add_subregion(root, base[i],
-                                    sysbus_mmio_get_region(SYS_BUS_DEVICE(ni),
-                                                           0));
     }
     s->timer = zena_smd_timer_create(OBJECT(s), "timer", 1, SI_HZ);
     memory_region_add_subregion(root, 0x2a6f0000,
