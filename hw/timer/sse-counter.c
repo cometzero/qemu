@@ -271,9 +271,11 @@ static void sse_counter_control_write(void *opaque, hwaddr offset,
             uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
             s->ticks_then = sse_counter_for_timestamp(s, now);
             s->ns_then = now;
+            s->cntcr = value;
             sse_counter_notify_users(s);
+        } else {
+            s->cntcr = value;
         }
-        s->cntcr = value;
         break;
     case A_CNTCV_LO:
         sse_write_cntcv(s, value, 0);
