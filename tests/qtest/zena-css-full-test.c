@@ -78,6 +78,11 @@ static void test_topology(gconstpointer opaque)
                      nap);
     g_assert_cmpuint(get_uint(qts, "/machine/si/gic", "num-cpu"), ==, 5);
 
+    /* Direct boot retains the firmware-equivalent GIC and RN344 setup. */
+    g_assert_cmphex(qtest_readl(qts, 0x20000000), ==, 0x37);
+    g_assert_cmphex(qtest_readl(qts, 0x2000f608), ==, 0x55555555);
+    g_assert_cmphex(qtest_readq(qts, 0x10ae01100ULL) & 3, ==, 3);
+
     /* The AP sees its RoS devices, not the overlapping SI GIC or RSE TCM. */
     g_assert_cmphex(qtest_readl(qts, 0x30020000), ==, 0x74726976);
     g_assert_cmphex(qtest_readl(qts, 0x300d0fe0), ==, 0x31);
@@ -424,9 +429,18 @@ static void test_rom_topology(void)
         g_assert_cmpuint(qtest_readl(qts, base + 4), ==, 2);
         g_assert_cmpuint(qtest_readl(qts, base + 8), ==, 0);
     }
+    /* Cold ROM profile leaves ownership and group enables to firmware. */
+    g_assert_cmphex(qtest_readl(qts, 0x20000000), ==, 0x30);
+    g_assert_cmphex(qtest_readl(qts, 0x2000f608), ==, 0);
+    g_assert_cmphex(qtest_readq(qts, 0x10ae01100ULL) & 3, ==, 1);
     /* Reference DT maps each OS-view RD as a separate 256 KiB region. */
     for (unsigned i = 0; i < 4; i++) {
-        uint64_t typer = qtest_readq(qts, 0x20880008 + i * 0x40000);
+        uint64_t typer;
+
+        g_assert_cmphex(qtest_readl(qts, 0x2008002c + i * 0x40000), ==, 0);
+        g_assert_cmphex(qtest_readq(qts, 0x20880008 + i * 0x40000), ==, 0);
+        qtest_writel(qts, 0x2008002c + i * 0x40000, 1);
+        typer = qtest_readq(qts, 0x20880008 + i * 0x40000);
 
         g_assert_cmphex(typer >> 32, ==, i << 8);
         g_assert_cmphex(typer & 0x10, ==, 0x10);
@@ -451,6 +465,8 @@ static void test_rom_topology(void)
     g_assert_cmphex(qtest_readl(qts, 0x1a410024), ==, 0x1234);
     qtest_system_reset(qts);
     g_assert_cmphex(qtest_readl(qts, 0x1a41f024), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, 0x2008002c), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, 0x20000000), ==, 0x30);
     g_assert_cmphex(get_uint(qts, "/machine/rse/bootctrl", "lifecycle-state"),
                     ==, 0xcccc3c3c);
     qtest_quit(qts);

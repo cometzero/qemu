@@ -299,6 +299,10 @@ static void test_multiview(void)
     qts = qtest_initf("-M zena-css -nodefaults -kernel %s", kernel);
 
     g_assert_cmphex(qtest_readq(qts, master + 0xf000) & (1ULL << 53), !=, 0);
+    g_assert_cmphex(qtest_readl(qts, master + 0xc), ==, 0x8d);
+    g_assert_cmphex(qtest_readl(qts, GICD_BASE + 0xc), ==, 0x8d);
+    g_assert_cmphex(qtest_readl(qts, view2 + 0xc), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, view3 + 0xc), ==, 0);
     g_assert_cmphex(qtest_readl(qts, view2 + 4) & (1U << 17), ==, 0);
     g_assert_cmphex(qtest_readl(qts, view3 + 8), ==, 0x0702143b);
     g_assert_cmphex(qtest_readl(qts, master + 0xf600), ==, 0);

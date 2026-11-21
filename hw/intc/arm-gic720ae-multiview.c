@@ -37,6 +37,7 @@ struct GIC720AEMultiview {
     MemoryRegion backend;
     AddressSpace as;
     GIC720AEView view[VIEW_COUNT];
+    bool direct_boot;
     uint32_t ctl[VIEW_COUNT];
     uint8_t irq_view[IRQ_COUNT];
     uint8_t cpu_view[MV_CPU_COUNT];
@@ -205,15 +206,25 @@ static MemTxResult mv_view_read(void *opaque, hwaddr addr, uint64_t *value,
             }
             *value = (*value & ~0x10ULL) | (last ? 0x10 : 0);
             if (view > 1) {
-                *value &= ~3ULL;
+                /* LPI/vPE capabilities are restricted to PE views 0/1. */
+                *value &= ~((1ULL << 26) | 0xcf);
             }
         }
         return ret;
     }
-    if (addr >= ITS_BASE && addr < ITS_BASE + 0x20000) {
+    if (addr >= ITS_BASE &&
+        addr < ITS_BASE + memory_region_size(&s->its->iomem_main)) {
         return view < 2 ? mv_read(s, addr, value, size, attrs) : MEMTX_OK;
     }
     if (addr >= 0x10000) {
+        return MEMTX_OK;
+    }
+    /*
+     * TRM table 5-3: virtual capabilities are visible only in views 0/1;
+     * the Secure Access Control register belongs to management view 0.
+     */
+    if ((addr == GICD_TYPER2 && view > 1) ||
+        (addr == GIC720AE_SAC && view)) {
         return MEMTX_OK;
     }
     if (addr == 0) {
@@ -285,7 +296,8 @@ static MemTxResult mv_view_write(void *opaque, hwaddr addr, uint64_t value,
         }
         return mv_write(s, addr, value, size, attrs);
     }
-    if (addr >= ITS_BASE && addr < ITS_BASE + 0x20000) {
+    if (addr >= ITS_BASE &&
+        addr < ITS_BASE + memory_region_size(&s->its->iomem_main)) {
         /* MSI translation is available in every view, control in 0/1 only. */
         if (view < 2 || addr == ITS_BASE + 0x10040) {
             return mv_write(s, addr, value, size, attrs);
@@ -298,7 +310,7 @@ static MemTxResult mv_view_write(void *opaque, hwaddr addr, uint64_t value,
     if (addr == 0) {
         uint32_t mask = (attrs.secure || attrs.unspecified) ? 7 : 2;
 
-        /* This functional profile retains two security states in every view. */
+        /* DS is a RO reset tie-off; this profile uses two states per view. */
         s->ctl[view] = (s->ctl[view] & ~mask) | (value & mask);
         mv_update(s);
         return MEMTX_OK;
@@ -369,9 +381,10 @@ static void mv_reset_hold(Object *obj, ResetType type)
     GIC720AEMultiview *s = ARM_GIC720AE_MULTIVIEW(obj);
 
     memset(s->ctl, 0, sizeof(s->ctl));
-    s->ctl[0] = 7; /* Firmware-equivalent master enable for direct Linux. */
-    memset(s->cpu_view, 1, sizeof(s->cpu_view));
-    memset(s->irq_view, 1, sizeof(s->irq_view));
+    /* ROM firmware owns initial resource assignment and master enables. */
+    s->ctl[0] = s->direct_boot ? 7 : 0;
+    memset(s->cpu_view, s->direct_boot, sizeof(s->cpu_view));
+    memset(s->irq_view, s->direct_boot, sizeof(s->irq_view));
 }
 
 static void mv_reset_exit(Object *obj, ResetType type)
@@ -425,6 +438,7 @@ static void mv_init(Object *obj)
 }
 
 static const Property mv_properties[] = {
+    DEFINE_PROP_BOOL("direct-boot", GIC720AEMultiview, direct_boot, false),
     DEFINE_PROP_LINK("gic", GIC720AEMultiview, gic, TYPE_ARM_GICV3,
                      GICv3State *),
     DEFINE_PROP_LINK("its", GIC720AEMultiview, its, TYPE_ARM_GICV3_ITS,

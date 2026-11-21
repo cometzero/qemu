@@ -132,7 +132,22 @@ reference SCP handler executed or that a physical protection mechanism fired.
 qtest uses unspecified debugger transaction attributes, so these tests do not
 qualify the Secure/Non-secure transaction checks against guest execution.
 
-Remaining differences include independent per-view GICD_CTLR.DS transitions,
+``GICD_CTLR.DS`` is read-only in GIC-720AE: each view samples its own
+``gicd_ctlr_ds`` reset tie-off (TRM sections 4.5 and 5.2.1). The current
+Zena profile uses DS=0 for every view. Software DS transitions are not a
+missing feature. Mixed single/two-security-state reset configurations remain
+unsupported and need a matching board configuration and CPU-interface model.
+
+The AP frontend restricts ``GICD_TYPER2`` to views 0/1 and ``GICD_SAC`` to
+management view 0, as specified by TRM table 5-3. The focused
+``tests/qtest/zena-gic-multiview.py`` experiment executes real Secure EL3
+and Non-secure EL1 loads/stores, checks these register visibility rules,
+the read-only DS strap, view-banked enables, Non-secure enable aliases and
+preservation of Secure group controls. It uses the existing PPU test harness
+to release a small AP guest; qtest does not perform the GIC accesses under
+test. This is separate from firmware boot and FVP access observations.
+
+Remaining differences include mixed per-view security reset configurations,
 full view-banked implementation-defined GIC registers, per-view error-record
 and diagnostic RAM behavior, 1-of-N routing, NI-710AE/MHU/CMN/MMU fault inputs,
 the SSU/ESM path, corrected-error sources, APB wire parity and physical

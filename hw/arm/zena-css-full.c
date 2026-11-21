@@ -588,7 +588,8 @@ static void zena_full_init(MachineState *ms)
     memory_region_init(&s->si_root, OBJECT(s), "zena-full.si", 1ULL << 40);
     memory_region_init(&s->rse_root, OBJECT(s), "zena-full.rse", 1ULL << 32);
 
-    s->ap = zena_ap_create(ms, s->ap_root, get_system_memory(), nap, 0, true);
+    s->ap = zena_ap_create(ms, s->ap_root, get_system_memory(), nap, 0, true,
+                           !s->rom_boot);
     s->si = zena_si_create(OBJECT(s), &s->si_root, nap, nap / 4, 1,
                            s->scp_firmware, s->zephyr_firmware,
                            false, s->rom_boot);

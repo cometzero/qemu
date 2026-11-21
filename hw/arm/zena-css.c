@@ -309,7 +309,7 @@ static void zena_create_cpus(ZenaAPDomain *s)
     }
 }
 
-static void zena_create_gic(ZenaAPDomain *s)
+static void zena_create_gic(ZenaAPDomain *s, bool direct_boot)
 {
     MachineState *ms = s->ms;
     unsigned ncpu = s->ncpu;
@@ -398,6 +398,7 @@ static void zena_create_gic(ZenaAPDomain *s)
     object_property_set_link(OBJECT(views), "gic", OBJECT(s->gic),
                              &error_fatal);
     object_property_set_link(OBJECT(views), "its", OBJECT(its), &error_fatal);
+    qdev_prop_set_bit(views, "direct-boot", direct_boot);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(views), &error_fatal);
     for (unsigned i = 0; i < 4; i++) {
         memory_region_add_subregion(s->root,
@@ -646,7 +647,8 @@ static void *zena_get_dtb(const struct arm_boot_info *info, int *size)
 
 ZenaAPDomain *zena_ap_create(MachineState *ms, Object *parent,
                             MemoryRegion *root, unsigned ncpu,
-                            unsigned serial_index, bool clusters)
+                            unsigned serial_index, bool clusters,
+                            bool direct_boot)
 {
     ZenaAPDomain *s = g_new0(ZenaAPDomain, 1);
     DeviceState *cmn = qdev_new(TYPE_ARM_CMN_S3);
@@ -661,14 +663,16 @@ ZenaAPDomain *zena_ap_create(MachineState *ms, Object *parent,
     memory_region_add_subregion(root, ZENA_RAM_BASE, ms->ram);
     zena_create_fdt(s);
     zena_create_cpus(s);
-    zena_create_gic(s);
+    zena_create_gic(s, direct_boot);
     zena_create_pcie(s);
     object_property_add_child(parent, "cmn", OBJECT(cmn));
     object_property_set_link(OBJECT(cmn), "downstream", OBJECT(root),
                              &error_fatal);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(cmn), &error_fatal);
     /* shortcut: local PCI-to-RN assignment, update when FVP wiring is known. */
-    arm_cmn_s3_boot_default(ARM_CMN_S3(cmn), 344);
+    if (direct_boot) {
+        arm_cmn_s3_boot_default(ARM_CMN_S3(cmn), 344);
+    }
     zena_create_smmu(s, arm_cmn_s3_requester(ARM_CMN_S3(cmn), 344));
     memory_region_add_subregion(root, 0x100000000ULL,
         sysbus_mmio_get_region(SYS_BUS_DEVICE(cmn), 0));
@@ -737,7 +741,7 @@ static void zena_init(MachineState *ms)
     migrate_add_blocker(&s->migration_blocker, &error_fatal);
 
     s->ap = zena_ap_create(ms, OBJECT(s), get_system_memory(), ms->smp.cpus,
-                            0, false);
+                            0, false, true);
     if (s->power_control) {
         zena_css_power_create(ms, OBJECT(s), get_system_memory(),
                               s->ap->gic, ms->smp.cpus);
