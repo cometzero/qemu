@@ -15,6 +15,12 @@ static SysBusDevice *rom_mhu(Object *parent, const char *name,
 
     object_property_add_child(parent, name, OBJECT(dev));
     qdev_prop_set_uint32(dev, "num-channels", channels);
+    /* Cfg2 SI and RSE: one four-byte FIFO and one 32-bit fast channel. */
+    qdev_prop_set_uint32(dev, "num-fifo-channels", 1);
+    qdev_prop_set_uint32(dev, "fifo-depth", 4);
+    qdev_prop_set_uint32(dev, "num-fast-channels", 1);
+    qdev_prop_set_uint32(dev, "fast-channels-per-group", 1);
+    qdev_prop_set_bit(dev, "fast-group-interrupts", false);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     return SYS_BUS_DEVICE(dev);
 }

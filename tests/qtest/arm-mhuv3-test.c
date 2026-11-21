@@ -284,6 +284,177 @@ static void loader_reset_after_devices(QTestState *q, const char *id)
     qtest_qom_set_bool(q, path, "realized", true);
 }
 
+/* Exercise group boundaries independently of the payload word width. */
+static void fast_topology(gconstpointer opaque)
+{
+    unsigned flags = GPOINTER_TO_UINT(opaque);
+    bool group_irqs = flags & 1;
+    bool named_irqs = flags & 2;
+    g_autofree char *args = g_strdup_printf(
+        "-M zena-css-full -smp 10 -nodefaults "
+        "-global arm-mhuv3.num-fast-channels=5 "
+        "-global arm-mhuv3.fast-channels-per-group=2 "
+        "-global arm-mhuv3.fast-group-interrupts=%s "
+        "-device loader,id=fc1,addr=0x38003004,data=0x11,data-len=4,cpu-num=4 "
+        "-device loader,id=fc2,addr=0x38003008,data=0x22,data-len=4,cpu-num=4 "
+        "-device loader,id=fc4,addr=0x38003010,data=0x44,data-len=4,cpu-num=4",
+        group_irqs ? "on" : "off");
+    QTestState *q = qtest_init(args);
+    static const char *ids[] = { "fc1", "fc2", "fc4" };
+    uint32_t config = (32U << 21) | (1U << 16) | (2U << 11) | 4;
+
+    qtest_irq_intercept_out_named(q, "/machine/si-to-ap",
+                                  named_irqs ? "fast-irq" : "sysbus-irq");
+    for (unsigned i = 0; i < ARRAY_SIZE(ids); i++) {
+        loader_reset_after_devices(q, ids[i]);
+    }
+    qtest_qmp_assert_success(q, "{'execute':'system_reset'}");
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x40), ==,
+                    config | (group_irqs ? 1U << 10 : 0));
+    g_assert_cmphex(si_read(q, SI_TX + 0x40), ==, config);
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x144), ==, group_irqs ? 7 : 0);
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x470), ==, group_irqs ? 7 : 0);
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x480), ==, group_irqs ? 2 : 0);
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x484), ==, group_irqs ? 1 : 0);
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x488), ==, group_irqs ? 1 : 0);
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x48c), ==, 0);
+    if (named_irqs) {
+        for (unsigned i = 0; i < 32; i++) {
+            g_assert_cmpint(qtest_get_irq(q, i), ==, group_irqs && i < 3);
+        }
+    } else {
+        g_assert_cmpint(qtest_get_irq(q, 1), ==, group_irqs);
+        g_assert_false(qtest_get_irq(q, 0));
+    }
+
+    /* Group masks affect the combined output, never the named outputs. */
+    qtest_writel(q, AP_RX + 0x144, 0);
+    g_assert_cmpint(qtest_get_irq(q, 1), ==,
+                    named_irqs && group_irqs);
+    qtest_writel(q, AP_RX + 0x140, 0);
+    g_assert_false(qtest_get_irq(q, 1));
+    qtest_writel(q, AP_RX + 0x144, UINT32_MAX);
+    qtest_writel(q, AP_RX + 0x140, UINT32_MAX);
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x140), ==, 4);
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x144), ==, group_irqs ? 7 : 0);
+    g_assert_cmpint(qtest_get_irq(q, 1), ==, group_irqs);
+
+    /* Status is read-only; only payload reads acknowledge transfers. */
+    qtest_writel(q, AP_RX + 0x480, UINT32_MAX);
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x3004), ==, 0x11);
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x480), ==, 0);
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x470), ==, group_irqs ? 6 : 0);
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x3008), ==, 0x22);
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x3010), ==, 0x44);
+    g_assert_false(qtest_get_irq(q, 1));
+    qtest_writel(q, AP_RX + 0x3014, UINT32_MAX);
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x3014), ==, 0);
+
+    /* Reload pending transfers before checking that reset clears them. */
+    qtest_qmp_assert_success(q, "{'execute':'system_reset'}");
+    g_assert_cmpint(qtest_get_irq(q, 1), ==, group_irqs);
+
+    /* Remove the transfer-on-reset fixture to check reset clears pending. */
+    for (unsigned i = 0; i < ARRAY_SIZE(ids); i++) {
+        g_autofree char *path = g_strdup_printf("/machine/peripheral/%s", ids[i]);
+
+        qtest_qom_set_bool(q, path, "realized", false);
+    }
+    qtest_qmp_assert_success(q, "{'execute':'system_reset'}");
+    g_assert_false(qtest_get_irq(q, 1));
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x3004), ==, 0);
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x470), ==, 0);
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x144), ==, group_irqs ? 7 : 0);
+    qtest_quit(q);
+}
+
+static void fast_single_channel(void)
+{
+    QTestState *q = qtest_init("-M zena-css-full -smp 10 -nodefaults "
+        "-global arm-mhuv3.num-fast-channels=1 "
+        "-global arm-mhuv3.fast-channels-per-group=1 "
+        "-global arm-mhuv3.fast-group-interrupts=off");
+
+    qtest_irq_intercept_out_named(q, "/machine/ap-to-si", "sysbus-irq");
+    g_assert_cmphex(qtest_readl(q, AP_TX + 0x40), ==, 32U << 21);
+    g_assert_cmphex(si_read(q, SI_RX + 0x40), ==, 32U << 21);
+    qtest_writel(q, AP_TX + 0x3004, 0xdeadbeef);
+    g_assert_false(qtest_get_irq(q, 1));
+    g_assert_cmphex(qtest_readl(q, AP_TX + 0x3004), ==, 0);
+    qtest_writel(q, AP_TX + 0x3000, 0x12345678);
+    g_assert_false(qtest_get_irq(q, 1));
+    g_assert_cmphex(si_read(q, SI_RX + 0x144), ==, 0);
+    g_assert_cmphex(si_read(q, SI_RX + 0x470), ==, 0);
+    g_assert_cmphex(si_read(q, SI_RX + 0x480), ==, 0);
+    g_assert_cmphex(si_read(q, SI_RX + 0x3000), ==, 0x12345678);
+    g_assert_false(qtest_get_irq(q, 1));
+    qtest_quit(q);
+}
+
+/* Individual transfer outputs exist independently of optional group IRQs. */
+static void fast_individual_interrupts(gconstpointer opaque)
+{
+    unsigned flags = GPOINTER_TO_UINT(opaque);
+    bool groups = flags & 1;
+    unsigned width = flags & 2 ? 64 : 32;
+    unsigned stride = width / 8;
+    g_autofree char *args = g_strdup_printf(
+        "-M zena-css-full -smp 10 -nodefaults "
+        "-global arm-mhuv3.num-fast-channels=5 "
+        "-global arm-mhuv3.fast-channels-per-group=2 "
+        "-global arm-mhuv3.fast-channel-width=%u "
+        "-global arm-mhuv3.fast-group-interrupts=%s "
+        "-device loader,id=fc,addr=0x%x,data=0x1234,data-len=4,cpu-num=4 "
+        "-device loader,id=fc4,addr=0x%x,data=0x5678,data-len=4,cpu-num=4",
+        width, groups ? "on" : "off", SI_TX + 0x3000 + stride,
+        SI_TX + 0x3000 + 4 * stride);
+    QTestState *q = qtest_init(args);
+
+    qtest_irq_intercept_out_named(q, "/machine/si-to-ap", "fast-channel-irq");
+    loader_reset_after_devices(q, "fc");
+    loader_reset_after_devices(q, "fc4");
+    qtest_qmp_assert_success(q, "{'execute':'system_reset'}");
+    for (unsigned i = 0; i < 5; i++) {
+        g_assert_cmpint(qtest_get_irq(q, i), ==, i == 1 || i == 4);
+    }
+    qtest_writel(q, AP_RX + 0x144, 0);
+    g_assert_true(qtest_get_irq(q, 1));
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x470), ==, 0);
+    qtest_writel(q, AP_RX + 0x140, 0);
+    g_assert_false(qtest_get_irq(q, 1));
+    g_assert_false(qtest_get_irq(q, 4));
+    qtest_writel(q, AP_RX + 0x140, 4);
+    g_assert_true(qtest_get_irq(q, 1));
+    g_assert_true(qtest_get_irq(q, 4));
+    /* A postbox read cannot acknowledge the receiver's transfer. */
+    g_assert_cmphex(si_read(q, SI_TX + 0x3000 + stride), ==, 0x1234);
+    g_assert_true(qtest_get_irq(q, 1));
+    g_assert_cmphex(qtest_readl(q, AP_RX + 0x3000 + stride), ==, 0x1234);
+    g_assert_false(qtest_get_irq(q, 1));
+    g_assert_true(qtest_get_irq(q, 4));
+    qtest_writel(q, AP_RX + 0x3000 + stride, 0xabcd);
+    g_assert_false(qtest_get_irq(q, 1));
+    qtest_qom_set_bool(q, "/machine/peripheral/fc", "realized", false);
+    qtest_qom_set_bool(q, "/machine/peripheral/fc4", "realized", false);
+    qtest_qmp_assert_success(q, "{'execute':'system_reset'}");
+    for (unsigned i = 0; i < 5; i++) {
+        g_assert_false(qtest_get_irq(q, i));
+    }
+    qtest_quit(q);
+}
+
+static void fast_invalid_topology(gconstpointer opaque)
+{
+    const char *properties = opaque;
+    g_autofree char *args = g_strdup_printf(
+        "-M zena-css-full -smp 10 -nodefaults %s", properties);
+    QTestState *q = qtest_init_ext("QTEST_QEMU_BINARY", args, NULL, false);
+
+    qtest_set_expected_status(q, 1);
+    qtest_wait_qemu(q);
+    qtest_quit(q);
+}
+
 static void fifo_transmit(void)
 {
     QTestState *q = qtest_init("-M zena-css-full -smp 10 -nodefaults "
@@ -409,5 +580,33 @@ int main(int argc, char **argv)
     qtest_add_func("/arm-mhuv3/fifo-transmit", fifo_transmit);
     qtest_add_func("/arm-mhuv3/fifo-receive", fifo_receive);
     qtest_add_func("/arm-mhuv3/fast-wide", fast_wide);
+    qtest_add_data_func("/arm-mhuv3/fast-individual/no-group-32",
+                        GUINT_TO_POINTER(0), fast_individual_interrupts);
+    qtest_add_data_func("/arm-mhuv3/fast-individual/group-32",
+                        GUINT_TO_POINTER(1), fast_individual_interrupts);
+    qtest_add_data_func("/arm-mhuv3/fast-individual/no-group-64",
+                        GUINT_TO_POINTER(2), fast_individual_interrupts);
+    qtest_add_data_func("/arm-mhuv3/fast-individual/group-64",
+                        GUINT_TO_POINTER(3), fast_individual_interrupts);
+    qtest_add_func("/arm-mhuv3/fast-topology/single-channel",
+                   fast_single_channel);
+    qtest_add_data_func("/arm-mhuv3/fast-topology/combined-absent",
+                        GUINT_TO_POINTER(0), fast_topology);
+    qtest_add_data_func("/arm-mhuv3/fast-topology/combined-mask",
+                        GUINT_TO_POINTER(1), fast_topology);
+    qtest_add_data_func("/arm-mhuv3/fast-topology/group-absent",
+                        GUINT_TO_POINTER(2), fast_topology);
+    qtest_add_data_func("/arm-mhuv3/fast-topology/group-present",
+                        GUINT_TO_POINTER(3), fast_topology);
+    qtest_add_data_func("/arm-mhuv3/fast-topology/zero-per-group",
+                        "-global arm-mhuv3.fast-channels-per-group=0",
+                        fast_invalid_topology);
+    qtest_add_data_func("/arm-mhuv3/fast-topology/too-many-per-group",
+                        "-global arm-mhuv3.fast-channels-per-group=33",
+                        fast_invalid_topology);
+    qtest_add_data_func("/arm-mhuv3/fast-topology/too-many-groups",
+                        "-global arm-mhuv3.fast-channels-per-group=1 "
+                        "-global arm-mhuv3.num-fast-channels=33",
+                        fast_invalid_topology);
     return g_test_run();
 }

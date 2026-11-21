@@ -47,6 +47,7 @@ struct ARMMHUv3State {
     MHUFrame frame[2];
     qemu_irq irq[2];
     qemu_irq fast_irq[FAST_GROUPS];
+    qemu_irq fast_channel_irq[FAST_CHANNELS];
     uint32_t num_channels;
     uint32_t status[CHANNELS];
     uint32_t mask[CHANNELS];
@@ -63,6 +64,10 @@ struct ARMMHUv3State {
     uint32_t fast_enable;
     bool fast_migrated;
     uint32_t fast_channel_width;
+    uint32_t fast_channels_per_group;
+    bool fast_group_interrupts;
+    bool fast_group_interrupts_expected;
+    bool fast_topology_migrated;
     bool wide_migrated;
     uint32_t num_fifo_channels;
     uint32_t fifo_depth;
@@ -75,7 +80,7 @@ struct ARMMHUv3State {
 
 static unsigned mhu_fast_groups(ARMMHUv3State *s)
 {
-    return DIV_ROUND_UP(s->num_fast_channels, 32);
+    return DIV_ROUND_UP(s->num_fast_channels, s->fast_channels_per_group);
 }
 
 static uint32_t mhu_fast_mask(ARMMHUv3State *s)
@@ -89,7 +94,8 @@ static uint32_t mhu_fast_status(ARMMHUv3State *s)
 {
     uint32_t status = 0;
 
-    if (s->fast_control & 4) {
+    /* Without group interrupts, FCG_INT_EN is RAZ/WI. */
+    if (s->fast_group_interrupts && (s->fast_control & 4)) {
         for (unsigned i = 0; i < mhu_fast_groups(s); i++) {
             if (s->fast_pending[i]) {
                 status |= 1U << i;
@@ -131,8 +137,14 @@ static void mhu_update(ARMMHUv3State *s)
         qemu_set_irq(s->fifo_irq[1][i], pending[1]);
     }
     for (unsigned i = 0; i < FAST_GROUPS; i++) {
-        qemu_set_irq(s->fast_irq[i], (s->fast_control & 4) &&
+        qemu_set_irq(s->fast_irq[i], s->fast_group_interrupts &&
+                     (s->fast_control & 4) &&
                      i < mhu_fast_groups(s) && s->fast_pending[i]);
+    }
+    for (unsigned i = 0; i < s->num_fast_channels; i++) {
+        qemu_set_irq(s->fast_channel_irq[i], (s->fast_control & 4) &&
+                     (s->fast_pending[i / s->fast_channels_per_group] &
+                      (1U << (i % s->fast_channels_per_group))));
     }
     qemu_set_irq(s->irq[0], tx);
     qemu_set_irq(s->irq[1], rx);
@@ -357,7 +369,8 @@ static uint64_t mhu_read(void *opaque, hwaddr addr, unsigned size)
             return 0;
         }
         if (rx) {
-            s->fast_pending[ch / 32] &= ~(1U << (ch % 32));
+            s->fast_pending[ch / s->fast_channels_per_group] &=
+                ~(1U << (ch % s->fast_channels_per_group));
             mhu_update(s);
         }
         return payload[word] |
@@ -376,7 +389,10 @@ static uint64_t mhu_read(void *opaque, hwaddr addr, unsigned size)
         return bits;
     }
     if (rx && addr >= 0x480 && addr < 0x500) {
-        return s->fast_pending[(addr - 0x480) / 4];
+        unsigned group = (addr - 0x480) / 4;
+
+        return s->fast_group_interrupts && group < mhu_fast_groups(s) ?
+               s->fast_pending[group] : 0;
     }
     if (addr >= 0x1000 && addr < 0x2000) {
         unsigned ch = (addr - 0x1000) / 32;
@@ -422,15 +438,17 @@ static uint64_t mhu_read(void *opaque, hwaddr addr, unsigned size)
                (s->num_fifo_channels - 1) : 0;
     case 0x040:
         return s->num_fast_channels ?
-               (s->fast_channel_width << 21) | (31U << 16) |
-               ((mhu_fast_groups(s) - 1) << 11) | (rx ? 1U << 10 : 0) |
+               (s->fast_channel_width << 21) |
+               ((s->fast_channels_per_group - 1) << 16) |
+               ((mhu_fast_groups(s) - 1) << 11) |
+               (rx && s->fast_group_interrupts ? 1U << 10 : 0) |
                (s->num_fast_channels - 1) : 0;
     case 0x100:
         return s->control[rx];
     case 0x140:
         return rx && s->num_fast_channels ? s->fast_control : 0;
     case 0x144:
-        return rx ? s->fast_enable : 0;
+        return rx && s->fast_group_interrupts ? s->fast_enable : 0;
     case 0x470:
         return rx ? mhu_fast_status(s) : 0;
     case 0xfc8:
@@ -466,7 +484,8 @@ static void mhu_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
             if (size == 8) {
                 s->fast_tx[word + 1] = value >> 32;
             }
-            s->fast_pending[ch / 32] |= 1U << (ch % 32);
+            s->fast_pending[ch / s->fast_channels_per_group] |=
+                1U << (ch % s->fast_channels_per_group);
         }
         s->fast_rx[word] = value;
         if (size == 8) {
@@ -474,7 +493,8 @@ static void mhu_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
         }
     } else if (rx && s->num_fast_channels && addr == 0x140) {
         s->fast_control = value & 4;
-    } else if (rx && s->num_fast_channels && addr == 0x144) {
+    } else if (rx && s->num_fast_channels && s->fast_group_interrupts &&
+               addr == 0x144) {
         s->fast_enable = value & mhu_fast_mask(s);
     } else if (addr == 0x100) {
         s->control[rx] = value & 3;
@@ -595,10 +615,21 @@ static void mhu_realize(DeviceState *dev, Error **errp)
                    "or width 64/count <= 512");
         return;
     }
+    if (!s->fast_channels_per_group || s->fast_channels_per_group > 32 ||
+        mhu_fast_groups(s) > FAST_GROUPS) {
+        error_setg(errp, "MHUv3 fast-channels-per-group must be 1..32 "
+                   "with at most 32 groups");
+        return;
+    }
     if (s->num_fifo_channels > FIFO_CHANNELS ||
         s->fifo_depth < 4 || s->fifo_depth > FIFO_BYTES) {
         error_setg(errp, "MHUv3 FIFO count must be 0..64 and "
                    "depth 4..1024 bytes");
+        return;
+    }
+    if (s->num_fast_channels) {
+        qdev_init_gpio_out_named(dev, s->fast_channel_irq, "fast-channel-irq",
+                                 s->num_fast_channels);
     }
 }
 
@@ -608,6 +639,8 @@ static int mhu_pre_load(void *opaque)
 
     s->fast_migrated = s->wide_migrated = s->fifo_migrated = false;
     s->fifo_64bit_expected = s->fifo_64bit;
+    s->fast_topology_migrated = false;
+    s->fast_group_interrupts_expected = s->fast_group_interrupts;
     return 0;
 }
 
@@ -617,7 +650,9 @@ static int mhu_post_load(void *opaque, int version_id)
 
     if (!!s->num_fast_channels != s->fast_migrated ||
         (s->fast_channel_width == 64) != s->wide_migrated ||
-        !!s->num_fifo_channels != s->fifo_migrated) {
+        !!s->num_fifo_channels != s->fifo_migrated ||
+        (s->fast_channels_per_group != 32 || !s->fast_group_interrupts) !=
+        s->fast_topology_migrated) {
         return -EINVAL;
     }
     mhu_update(s);
@@ -650,6 +685,38 @@ static const VMStateDescription vmstate_mhu_fast = {
         VMSTATE_UINT32_ARRAY(fast_pending, ARMMHUv3State, FAST_GROUPS),
         VMSTATE_UINT32(fast_control, ARMMHUv3State),
         VMSTATE_UINT32(fast_enable, ARMMHUv3State),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static bool mhu_fast_topology_needed(void *opaque)
+{
+    ARMMHUv3State *s = opaque;
+
+    return s->fast_channels_per_group != 32 || !s->fast_group_interrupts;
+}
+
+static int mhu_fast_topology_post_load(void *opaque, int version_id)
+{
+    ARMMHUv3State *s = opaque;
+
+    if (s->fast_group_interrupts != s->fast_group_interrupts_expected) {
+        return -EINVAL;
+    }
+    s->fast_topology_migrated = true;
+    return 0;
+}
+
+/* Keep the existing stream unchanged for the default 32-channel groups. */
+static const VMStateDescription vmstate_mhu_fast_topology = {
+    .name = TYPE_ARM_MHUV3 "/fast-channel-topology",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = mhu_fast_topology_needed,
+    .post_load = mhu_fast_topology_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_EQUAL(fast_channels_per_group, ARMMHUv3State),
+        VMSTATE_BOOL(fast_group_interrupts, ARMMHUv3State),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -757,6 +824,7 @@ static const VMStateDescription vmstate_mhu = {
         &vmstate_mhu_fast,
         &vmstate_mhu_wide,
         &vmstate_mhu_fifo,
+        &vmstate_mhu_fast_topology,
         NULL
     },
 };
@@ -767,6 +835,10 @@ static const Property mhu_properties[] = {
                        num_fast_channels, 0),
     DEFINE_PROP_UINT32("fast-channel-width", ARMMHUv3State,
                        fast_channel_width, 32),
+    DEFINE_PROP_UINT32("fast-channels-per-group", ARMMHUv3State,
+                       fast_channels_per_group, 32),
+    DEFINE_PROP_BOOL("fast-group-interrupts", ARMMHUv3State,
+                    fast_group_interrupts, true),
     DEFINE_PROP_UINT32("num-fifo-channels", ARMMHUv3State,
                        num_fifo_channels, 0),
     DEFINE_PROP_UINT32("fifo-depth", ARMMHUv3State, fifo_depth, 32),

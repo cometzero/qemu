@@ -95,6 +95,142 @@ static void test_topology(gconstpointer opaque)
     qtest_quit(qts);
 }
 
+/* HMP selects a CPU address space; these are debug, not security accesses. */
+static uint32_t cpu_read(QTestState *q, unsigned cpu, uint64_t addr)
+{
+    g_autofree char *command = g_strdup_printf("xp /1wx 0x%" PRIx64, addr);
+    QDict *reply = qtest_qmp(q,
+        "{'execute':'human-monitor-command','arguments':{"
+        "'command-line':%s,'cpu-index':%u}}", command, cpu);
+    const char *text = qdict_get_str(reply, "return");
+    const char *value = strchr(text, ':');
+    uint32_t result;
+
+    g_assert_nonnull(value);
+    g_assert_null(strstr(value, "Cannot"));
+    result = g_ascii_strtoull(value + 1, NULL, 0);
+    qobject_unref(reply);
+    return result;
+}
+
+static uint32_t si_read(QTestState *q, uint64_t addr)
+{
+    return cpu_read(q, 4, addr);
+}
+
+static void test_rom_mhu(void)
+{
+    static const struct {
+        uint32_t tx, rx, doorbells;
+    } links[] = {
+        { 0x3b000000, 0x38040000, 32 },
+        { 0x38000000, 0x3b040000, 32 },
+        { 0x3b080000, 0x380c0000, 32 },
+        { 0x38080000, 0x3b0c0000, 32 },
+        { 0x3b380000, 0x383c0000, 32 },
+        { 0x38380000, 0x3b3c0000, 32 },
+        { 0x3b100000, 0x39040000, 32 },
+        { 0x39000000, 0x3b140000, 32 },
+        { 0x38200000, 0x39240000, 8 },
+        { 0x39200000, 0x38240000, 8 },
+    };
+    static const char *loaders[] = { "mhu-ctrl", "mhu-push", "mhu-full" };
+
+    for (unsigned i = 0; i < ARRAY_SIZE(links); i++) {
+        uint32_t tx = links[i].tx, rx = links[i].rx;
+        QTestState *q = qtest_initf(
+            "-M zena-css-full,boot-mode=rse-rom -smp 10 -nodefaults "
+            "-device loader,id=mhu-ctrl,addr=0x%x,data=5,data-len=4,cpu-num=4 "
+            "-device loader,id=mhu-push,addr=0x%x,data=0x12345678,"
+            "data-len=4,cpu-num=4 "
+            "-device loader,id=mhu-full,addr=0x%x,data=0xaabbccdd,"
+            "data-len=4,cpu-num=4", rx + 0x2020, tx + 0x2000, tx + 0x2000);
+
+        for (unsigned side = 0; side < 2; side++) {
+            uint32_t base = side ? rx : tx;
+
+            g_assert_cmphex(si_read(q, base + 0x10), ==, 0x111);
+            g_assert_cmphex(si_read(q, base + 0x20), ==, links[i].doorbells - 1);
+            /* TRM encoding of observed FIFO1/depth4, not FVP's 0x40401. */
+            g_assert_cmphex(si_read(q, base + 0x30), ==, 0x30400);
+            g_assert_cmphex(si_read(q, base + 0x40), ==, 0x04000000);
+            g_assert_cmphex(si_read(q, base + 0x144), ==, 0);
+            g_assert_cmphex(si_read(q, base + 0x2064), ==, 0);
+        }
+        /* Run the SI-AS loader transactions after the device reset callback. */
+        for (unsigned j = 0; j < ARRAY_SIZE(loaders); j++) {
+            g_autofree char *path = g_strdup_printf("/machine/peripheral/%s",
+                                                    loaders[j]);
+
+            qtest_qom_set_bool(q, path, "realized", false);
+            qtest_qom_set_bool(q, path, "realized", true);
+        }
+        qtest_system_reset(q);
+        g_assert_cmphex(si_read(q, tx + 0x2024), ==, 0x10000);
+        g_assert_cmphex(si_read(q, rx + 0x2024), ==, 4);
+        g_assert_cmphex(si_read(q, rx + 0x2000), ==, 0x12345678);
+        g_assert_cmphex(si_read(q, rx + 0x2024), ==, 0);
+        g_assert_cmphex(si_read(q, tx + 0x2024), ==, 0x10004);
+        for (unsigned j = 0; j < ARRAY_SIZE(loaders); j++) {
+            g_autofree char *path = g_strdup_printf("/machine/peripheral/%s",
+                                                    loaders[j]);
+
+            qtest_qom_set_bool(q, path, "realized", false);
+        }
+        qtest_system_reset(q);
+        g_assert_cmphex(si_read(q, tx + 0x2024), ==, 4);
+        g_assert_cmphex(si_read(q, rx + 0x2024), ==, 0);
+        g_assert_cmpuint(get_uint(q, "/machine/rse-to-ap-secure",
+                                  "num-fifo-channels"), ==, 1);
+        g_assert_cmpuint(get_uint(q, "/machine/ap-to-rse-secure",
+                                  "num-fast-channels"), ==, 1);
+        qtest_quit(q);
+    }
+}
+
+/* RSE M55 is CPU9 in this four-AP/five-SI topology. */
+static void test_rom_rse_mhu(void)
+{
+    QTestState *q = qtest_init(
+        "-M zena-css-full,boot-mode=rse-rom -smp 10 -nodefaults "
+        "-device loader,id=rse-push,addr=0x501a2000,data=0x12345678,"
+        "data-len=4,cpu-num=9 "
+        "-device loader,id=rse-full,addr=0x501a2000,data=0xaabbccdd,"
+        "data-len=4,cpu-num=9");
+    static const char *loaders[] = { "rse-push", "rse-full" };
+
+    for (unsigned i = 0; i < 2; i++) {
+        uint32_t base = 0x501a0000 + i * 0x10000;
+
+        g_assert_cmphex(cpu_read(q, 9, base), ==, i);
+        g_assert_cmphex(cpu_read(q, 9, base + 0x10), ==, 0x111);
+        g_assert_cmphex(cpu_read(q, 9, base + 0x20), ==, 3);
+        g_assert_cmphex(cpu_read(q, 9, base + 0x30), ==, 0x30400);
+        g_assert_cmphex(cpu_read(q, 9, base + 0x40), ==, 0x04000000);
+        g_assert_cmphex(cpu_read(q, 9, base + 0x144), ==, 0);
+        g_assert_cmphex(cpu_read(q, 9, base + 0x2064), ==, 0);
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(loaders); i++) {
+        g_autofree char *path = g_strdup_printf("/machine/peripheral/%s",
+                                                loaders[i]);
+
+        qtest_qom_set_bool(q, path, "realized", false);
+        qtest_qom_set_bool(q, path, "realized", true);
+    }
+    qtest_system_reset(q);
+    g_assert_cmphex(cpu_read(q, 9, 0x501a2024), ==, 0x10000);
+    for (unsigned i = 0; i < ARRAY_SIZE(loaders); i++) {
+        g_autofree char *path = g_strdup_printf("/machine/peripheral/%s",
+                                                loaders[i]);
+
+        qtest_qom_set_bool(q, path, "realized", false);
+    }
+    qtest_system_reset(q);
+    g_assert_cmphex(cpu_read(q, 9, 0x501a2024), ==, 4);
+    g_assert_cmphex(cpu_read(q, 9, 0x501b2024), ==, 0);
+    qtest_quit(q);
+}
+
 static void test_rom_watchdog(void)
 {
     QTestState *qts = qtest_init("-M zena-css-full,boot-mode=rse-rom "
@@ -259,6 +395,8 @@ int main(int argc, char **argv)
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("zena-css-full/rom-topology", test_rom_topology);
     qtest_add_func("zena-css-full/rom-watchdog", test_rom_watchdog);
+    qtest_add_func("zena-css-full/rom-mhu", test_rom_mhu);
+    qtest_add_func("zena-css-full/rom-rse-mhu", test_rom_rse_mhu);
     qtest_add_data_func("zena-css-full/ap4", GUINT_TO_POINTER(10),
                         test_topology);
     qtest_add_data_func("zena-css-full/ap16", GUINT_TO_POINTER(22),

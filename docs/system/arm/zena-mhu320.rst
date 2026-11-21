@@ -14,7 +14,15 @@ acknowledgement and per-channel combined interrupt controls.
 
 ``num-fast-channels`` defaults to zero, preserving doorbell-only discovery.
 It supports up to 1024 32-bit or 512 64-bit channels; select the latter with
-``fast-channel-width=64``. There are up to 32 groups of 32 channels.
+``fast-channel-width=64``. There are up to 32 groups;
+``fast-channels-per-group`` selects 1..32 channels per group (default 32).
+``fast-group-interrupts`` defaults to true. When false, group interrupt
+registers are RAZ/WI, named group outputs stay low, and fast transfers do
+not contribute to the combined IRQ, matching the installed Cfg2 model.
+Named ``fast-channel-irq`` outputs expose each channel independently of
+group interrupt support. ``MBX_FCH_CTRL`` gates these level outputs; reading
+the mailbox payload or resetting the device clears the pending transfer.
+Group masks do not mask individual outputs.
 ``FCH_CFG0`` reports actual count, width, group count and group IRQ support.
 For example::
 
@@ -78,11 +86,17 @@ unchanged. Zena CSS machines themselves continue to reject migration.
 Evidence and remaining differences
 ----------------------------------
 
-``tests/qtest/arm-mhuv3-test.c`` has ten tests covering doorbells, fast
+``tests/qtest/arm-mhuv3-test.c`` has eighteen tests covering doorbells, fast
 channels including boundary channels and 64-bit payloads, FIFO
 push/full/peek/pop, flags, acknowledgement, tidemarks, partial delineation,
 flush/reset, receiver byte order and 64-bit reads with auto-buffering.
-These tests exercise actual model data queues and IRQ lines.
+These tests exercise actual model data queues and IRQ lines, including
+compact groups, absent group interrupts and invalid topology rejection.
+``zena-css-full-test.c`` additionally checks all ten ROM SI links through
+SI-address-space loader transactions and debug reads: discovery, FIFO
+payload, full rejection, pop and reset. The RSE ROM test also checks both local frames' discovery and the RSE sender's
+four-byte capacity, overflow and reset through the RSE address space. These
+are not guest CPU transactions.
 
 Live FVP Zena CSS Cfg2 observations distinguish the RSE generic
 ``MessageHandlingUnitV3`` instance from SI's ``MHU320AE``. The SI sender at
@@ -102,13 +116,39 @@ and read behavior. The debugger's receiver PAY64 resource also returned a
 single byte; this is not sufficient evidence about ordinary PAY32 MMIO.
 These differences must remain visible in comparisons.
 
+Fresh Cfg2 probes found FIFO channel 1 and 2 RAZ/WI despite the advertised
+count field. Channel 0 transferred four bytes in both inter-cluster
+directions; the four SI-to-AP sender frames also rejected a second push.
+The ROM profile therefore uses the observed single channel and four-byte
+capacity with TRM discovery encoding ``0x30400``, not FVP ``0x40401``.
+QEMU advertises FE on both frames; FVP mailbox FE is clear despite its
+working FIFO. QEMU retains TRM ``FCH_CTRL`` reset value 4; sampled FVP
+mailboxes reset to 0. The individual output model follows the earlier isolated FVP fast-only
+observation: CTRL4 permits channel0 HIGH/LOW while combined/group outputs
+stay low. Zena CPU pin destinations for those outputs are not documented
+in the consulted guide or firmware, so they remain unconnected. New topology
+migration checks have been reviewed statically; migration runtime was
+not tested, and the Zena full machine rejects migration.
+
+A fresh halted FVP probe of the RSE generic frames at ``0x501a0000`` and
+``0x501b0000`` confirmed four doorbells and the same FIFO/fast discovery.
+RSE sender FIFO0 reported free4, free0 after a push, and overflow after a
+second push. FIFO1/2 status and controls remained zero after writes. The
+RSE receiver's FIFO1/2 also remained zero. This supports extending the two
+AP/RSE ROM links with the same functional profile; reverse-direction FVP
+payload delivery and individual fast IRQ board routing are still unverified.
+The FFCH_CFG0 encoding, mailbox FE advertisement and FCH_CTRL reset
+differences described above also apply to these RSE observations.
+
 Live sampled FEAT_SPT0 did not advertise TrustZone, Realm or RAS extensions.
 Those features remain absent in QEMU too: no MHU security-control frames,
 RAS/FMU records, ECC injection, scrubbing or power-domain handshakes are
 implemented. FIFO/fast GPIO interrupts exist, but a DMA request/acknowledge
-handshake fabric is not connected. Default Zena links remain doorbell-only;
-optional interfaces require explicit properties and platform/consumer
-configuration. Enabling FCE alone does not create an SCMI fast-channel
+handshake fabric is not connected. The ``rse-rom`` profile enables one
+four-byte FIFO and one 32-bit fast channel (one channel per group, no group
+interrupts) on each of its ten SI links and both AP/RSE Secure links.
+``integrated-runtime`` defaults remain doorbell-only. Other interfaces
+require explicit properties and platform/consumer configuration. Enabling FCE alone does not create an SCMI fast-channel
 service. Physical timing, lockstep and safety mechanisms are outside this
 functional software model's claims.
 
