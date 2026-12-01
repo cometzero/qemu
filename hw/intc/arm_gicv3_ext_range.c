@@ -185,7 +185,7 @@ const VMStateDescription vmstate_gicv3_espi = {
     .minimum_version_id = 1,
     .needed = gicv3_espi_needed,
     .fields = (const VMStateField[]) {
-        VMSTATE_UINT32_EQUAL(num_espi, GICv3State, NULL),
+        VMSTATE_UINT32_EQUAL(num_espi, GICv3State),
         VMSTATE_UINT32_ARRAY(espi_group, GICv3State, GICV3_ESPI_BMP_SIZE),
         VMSTATE_UINT32_ARRAY(espi_grpmod, GICv3State, GICV3_ESPI_BMP_SIZE),
         VMSTATE_UINT32_ARRAY(espi_enabled, GICv3State, GICV3_ESPI_BMP_SIZE),
@@ -242,8 +242,8 @@ const VMStateDescription vmstate_gicv3_eppi = {
     .minimum_version_id = 1,
     .needed = gicv3_eppi_needed,
     .fields = (const VMStateField[]) {
-        VMSTATE_UINT32_EQUAL(num_eppi, GICv3State, NULL),
-        VMSTATE_UINT32_EQUAL(num_cpu, GICv3State, NULL),
+        VMSTATE_UINT32_EQUAL(num_eppi, GICv3State),
+        VMSTATE_UINT32_EQUAL(num_cpu, GICv3State),
         VMSTATE_STRUCT_VARRAY_POINTER_UINT32(cpu, GICv3State, num_cpu,
                                              vmstate_gicv3_eppi_cpu,
                                              GICv3CPUState),
