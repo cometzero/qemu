@@ -4,9 +4,13 @@
  */
 
 #include "qemu/osdep.h"
+#include <libfdt.h>
+#include "block/ufs.h"
 #include "libqtest.h"
 #include "qobject/qdict.h"
 #include "qobject/qlist.h"
+#include "scsi/constants.h"
+#include "zena-ufs-test-utils.h"
 
 static uint64_t get_uint(QTestState *qts, const char *path,
                          const char *property)
@@ -165,6 +169,255 @@ static uint32_t cpu_read(QTestState *q, unsigned cpu, uint64_t addr)
 static uint32_t si_read(QTestState *q, uint64_t addr)
 {
     return cpu_read(q, 4, addr);
+}
+
+static void test_ap_ufs_topology(gconstpointer opaque)
+{
+    bool enabled = GPOINTER_TO_UINT(opaque);
+    const char *options = enabled ? ",ap-ufs=on" : "";
+    const char *lun = enabled ? "-device ufs-lu,id=lu0,bus=ufs0,drive=data,"
+                                "lun=0" : "";
+    QTestState *q = qtest_initf("-M zena-css-full%s -smp 10 -nodefaults "
+                                "-blockdev driver=null-co,node-name=data,"
+                                "size=16777216 %s", options, lun);
+    g_autofree char *path = NULL;
+    g_autofree char *dt = NULL;
+    int fd = g_file_open_tmp("zena-ap-ufs-XXXXXX", &path, NULL);
+    gsize size;
+    int node;
+
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    qtest_qmp_assert_success(q, "{'execute':'dumpdtb','arguments':{"
+                             "'filename':%s}}", path);
+    g_assert_true(g_file_get_contents(path, &dt, &size, NULL));
+    unlink(path);
+    g_assert_cmpint(fdt_check_full(dt, size), ==, 0);
+    node = fdt_node_offset_by_compatible(dt, -1, "qemu,ufs-hci");
+    g_assert_cmpint(qtest_qom_get_bool(q, "/machine", "ap-ufs"), ==, enabled);
+    if (enabled) {
+        const fdt32_t *reg, *irq, *lanes;
+        int len;
+
+        g_assert_cmpint(node, >=, 0);
+        g_assert_cmpint(node, ==, fdt_path_offset(dt, "/ufs@9000000"));
+        g_assert_cmpint(fdt_node_offset_by_compatible(dt, node, "qemu,ufs-hci"),
+                        ==, -FDT_ERR_NOTFOUND);
+        reg = fdt_getprop(dt, node, "reg", &len);
+        g_assert_cmpint(len, ==, 4 * sizeof(*reg));
+        g_assert_cmphex(fdt32_to_cpu(reg[0]) | fdt32_to_cpu(reg[2]), ==, 0);
+        g_assert_cmphex(fdt32_to_cpu(reg[1]), ==, TEST_UFS_HC);
+        g_assert_cmphex(fdt32_to_cpu(reg[3]), ==, 0x2000);
+        irq = fdt_getprop(dt, node, "interrupts", &len);
+        g_assert_cmpint(len, ==, 3 * sizeof(*irq));
+        g_assert_cmpuint(fdt32_to_cpu(irq[0]), ==, 0);
+        g_assert_cmpuint(fdt32_to_cpu(irq[1]), ==, 284);
+        g_assert_cmpuint(fdt32_to_cpu(irq[2]), ==, 4);
+        lanes = fdt_getprop(dt, node, "lanes-per-direction", &len);
+        g_assert_cmpint(len, ==, sizeof(*lanes));
+        g_assert_cmpuint(fdt32_to_cpu(*lanes), ==, 1);
+        g_assert_nonnull(fdt_getprop(dt, node, "dma-coherent", NULL));
+        g_assert_null(fdt_getprop(dt, node, "iommus", NULL));
+        g_assert_true(qtest_qom_get_bool(q, "/machine/ap/ufs0", "model-link"));
+        g_assert_false(qtest_qom_get_bool(q, "/machine/ap/ufs0", "mcq"));
+        g_assert_cmphex(qtest_readl(q, TEST_UFS_HC + A_VER), ==, 0x0410);
+    } else {
+        QDict *err = qtest_qmp_assert_failure_ref(q,
+            "{'execute':'device_add','arguments':{'driver':'ufs-lu',"
+            "'bus':'ufs0','drive':'data','lun':0}}");
+
+        g_assert_nonnull(strstr(qdict_get_str(err, "desc"), "ufs0"));
+        qobject_unref(err);
+        g_assert_cmpint(node, ==, -FDT_ERR_NOTFOUND);
+        err = qtest_qmp_assert_failure_ref(q,
+            "{'execute':'qom-set','arguments':{'path':'/machine',"
+            "'property':'ap-ufs','value':true}}");
+        g_assert_nonnull(strstr(qdict_get_str(err, "desc"), "initialization"));
+        qobject_unref(err);
+        g_assert_cmphex(qtest_readl(q, TEST_UFS_HC + A_VER), ==, 0);
+    }
+    qtest_quit(q);
+}
+
+static void test_ap_ufs_irq(gconstpointer opaque)
+{
+    bool rom = GPOINTER_TO_UINT(opaque);
+    const uint64_t pend = 0x20800224; /* View 1 ISPENDR9, INTID316. */
+    const uint32_t bit = 1U << 28;
+    const uint64_t owner = 0x2000f64c; /* Management IVIEWR19[25:24]. */
+    QTestState *q = qtest_initf("-M zena-css-full,ap-ufs=on%s "
+                                "-smp 10 -nodefaults",
+                                rom ? ",boot-mode=rse-rom" : "");
+
+    g_assert_cmphex((qtest_readl(q, owner) >> 24) & 3, ==, rom ? 0 : 1);
+    /* Group 1 nonsecure makes the pending bit observable from the OS view. */
+    qtest_writel(q, 0x200000a4, qtest_readl(q, 0x200000a4) | bit);
+    qtest_writel(q, TEST_UFS_HC + A_HCE, 1);
+    qtest_clock_step(q, 1000);
+    qtest_writel(q, TEST_UFS_HC + A_UICCMD, UFS_UIC_CMD_DME_LINK_STARTUP);
+    g_assert_cmphex(qtest_readl(q, TEST_UFS_HC + A_UCMDARG2), ==, 0);
+    g_assert_cmphex(qtest_readl(q, TEST_UFS_HC + A_IS) & R_IS_UCCS_MASK,
+                    ==, R_IS_UCCS_MASK);
+    g_assert_cmphex(qtest_readl(q, pend) & bit, ==, 0);
+    qtest_writel(q, TEST_UFS_HC + A_IE, R_IE_UCCE_MASK);
+    if (rom) {
+        g_assert_cmphex(qtest_readl(q, 0x20000224) & bit, ==, bit);
+        g_assert_cmphex(qtest_readl(q, pend) & bit, ==, 0);
+        qtest_writel(q, owner, qtest_readl(q, owner) | (1U << 24));
+    }
+    g_assert_cmphex(qtest_readl(q, pend) & bit, ==, bit);
+    qtest_writel(q, TEST_UFS_HC + A_IS, R_IS_UCCS_MASK);
+    g_assert_cmphex(qtest_readl(q, TEST_UFS_HC + A_IS) & R_IS_UCCS_MASK, ==, 0);
+    g_assert_cmphex(qtest_readl(q, pend) & bit, ==, 0);
+    qtest_writel(q, TEST_UFS_HC + A_UICCMD, UFS_UIC_CMD_DME_LINK_STARTUP);
+    g_assert_cmphex(qtest_readl(q, pend) & bit, ==, bit);
+    qtest_writel(q, TEST_UFS_HC + A_HCE, 0);
+    g_assert_cmphex(qtest_readl(q, TEST_UFS_HC + A_HCE), ==, 0);
+    g_assert_cmphex(qtest_readl(q, pend) & bit, ==, 0);
+    qtest_quit(q);
+}
+
+/* Bootstrap one secure 8 KiB ATU mapping with stores from SI CL0. */
+static void add_atu_page(GString *args, unsigned index, uint64_t regs,
+                         uint32_t local, uint64_t physical)
+{
+    uint64_t delta = (physical - local) >> 13;
+    const struct {
+        unsigned offset;
+        uint32_t value;
+    } setup[] = {
+        { 0x20, local >> 13 }, { 0xa0, local >> 13 },
+        { 0x120, delta }, { 0x1a0, delta >> 32 },
+        { 0x220, 0x8000 }, { 4, 1 },
+    };
+
+    for (unsigned i = 0; i < ARRAY_SIZE(setup); i++) {
+        g_string_append_printf(args,
+            " -device loader,id=atu%u-%u,cpu-num=4,addr=0x%" PRIx64
+            ",data=%u,data-len=4", index, i, regs + setup[i].offset,
+            setup[i].value);
+    }
+}
+
+static void rse_watchdog_local_reset(QTestState *q, unsigned watchdog)
+{
+    int64_t deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+    unsigned syndrome = 1U << (watchdog + 1);
+
+    qtest_set_irq_in(q, "/machine/rse/bootctrl", "watchdog-reset", watchdog, 1);
+    while (cpu_read(q, 9, 0x58021100) != syndrome &&
+           g_get_monotonic_time() < deadline) {
+        g_usleep(1000);
+    }
+    g_assert_cmphex(cpu_read(q, 9, 0x58021100), ==, syndrome);
+    qtest_set_irq_in(q, "/machine/rse/bootctrl", "watchdog-reset", watchdog, 0);
+}
+
+static void test_ap_ufs_reset(void)
+{
+    g_autoptr(GString) args = g_string_new(
+        "-M zena-css-full,ap-ufs=on,boot-mode=rse-rom -smp 10 -nodefaults");
+    g_autofree char *media = NULL;
+    g_autofree char *quoted = NULL;
+    const uint32_t reset = 0x40001f00;
+    const uint32_t new_table = TEST_UFS_TABLE + 0x10000;
+    const uint32_t old_dst = TEST_UFS_DST + 0x10000;
+    uint8_t seed[TEST_UFS_BLOCK], sentinel[TEST_UFS_BLOCK];
+    uint8_t received[TEST_UFS_BLOCK];
+    UtpTransferReqDesc pending, retired;
+    UtpUpiuRsp old_rsp, new_rsp;
+    int fd = g_file_open_tmp("zena-ap-ufs-reset-XXXXXX", &media, NULL);
+    QTestState *q;
+
+    g_assert_cmpint(fd, >=, 0);
+    g_assert_cmpint(ftruncate(fd, 1 << 20), ==, 0);
+    close(fd);
+    quoted = g_shell_quote(media);
+    g_string_append_printf(args,
+        " -drive if=none,id=data,format=raw,file=%s"
+        " -device ufs-lu,bus=ufs0,drive=data,lun=0", quoted);
+    /*
+     * QTest writes in the AP address space. SI configures its own ATU to
+     * access the AP ATU control page and maps a test view of the secure SMD
+     * register through that AP ATU. Restore the SI window to the SCP's
+     * normal address, where its last loader writes the reset register.
+     */
+    add_atu_page(args, 0, 0x31000000, 0xd0000000, 0x20000d0080000ULL);
+    add_atu_page(args, 1, 0xd0000000, 0x40000000, 0x20000d801e000ULL);
+    add_atu_page(args, 2, 0x31000000, 0xd001e000, 0x20000d801e000ULL);
+    g_string_append(args, " -device loader,id=scp-assert,cpu-num=4,"
+                    "addr=0xd001ff00,data=1,data-len=4");
+    q = qtest_init(args->str);
+    /* Generic loader transactions must follow both ATUs' reset callbacks. */
+    for (unsigned atu = 0; atu < 3; atu++) {
+        for (unsigned reg = 0; reg < 6; reg++) {
+            g_autofree char *path = g_strdup_printf(
+                "/machine/peripheral/atu%u-%u", atu, reg);
+
+            qtest_qom_set_bool(q, path, "realized", false);
+            qtest_qom_set_bool(q, path, "realized", true);
+        }
+    }
+    qtest_qom_set_bool(q, "/machine/peripheral/scp-assert", "realized", false);
+    qtest_qom_set_bool(q, "/machine/peripheral/scp-assert", "realized", true);
+    qtest_system_reset(q);
+    g_assert_cmphex(si_read(q, 0xd001ff00), ==, 1);
+    g_assert_cmphex(qtest_readl(q, reset), ==, 1);
+    qtest_qom_set_bool(q, "/machine/peripheral/scp-assert", "realized", false);
+    qtest_writel(q, reset, 0);
+    g_assert_cmphex(si_read(q, 0xd001ff00), ==, 0);
+    zena_ufs_park_read(q);
+
+    /* Power up AP1 through the real CUB (its CPU reset is local). */
+    qtest_writel(q, 0x141050060, 0xba);
+    qtest_writel(q, 0x141030000, 0x70008);
+    qtest_writel(q, 0x141050060, 0xba);
+    qtest_writel(q, 0x141180000, 8);
+    g_assert_cmphex(qtest_readl(q, 0x141180008) & 0xf, ==, 8);
+    rse_watchdog_local_reset(q, 1);
+    zena_ufs_finish_read(q);
+
+    /* The same live tag is discarded when the AP domain itself is reset. */
+    qtest_memread(q, TEST_UFS_DST, seed, sizeof(seed));
+    memset(sentinel, 0x5a, sizeof(sentinel));
+    qtest_memwrite(q, old_dst, sentinel, sizeof(sentinel));
+    g_assert_cmpuint(zena_ufs_uic(q, UFS_UIC_CMD_DME_HIBER_ENTER, 0, 0), ==, 0);
+    zena_ufs_submit(q, TEST_UFS_TABLE, READ_10, old_dst);
+    g_assert_cmphex(qtest_readl(q, TEST_UFS_HC + A_UTRLDBR), ==, 1);
+    qtest_memread(q, TEST_UFS_TABLE, &pending, sizeof(pending));
+    qtest_memread(q, TEST_UFS_RSP(TEST_UFS_TABLE), &old_rsp, sizeof(old_rsp));
+    qtest_writel(q, reset, 1);
+    g_assert_cmphex(si_read(q, 0xd001ff00), ==, 1);
+    g_assert_cmphex(qtest_readl(q, TEST_UFS_HC + A_HCE), ==, 0);
+    g_assert_cmphex(qtest_readl(q, TEST_UFS_HC + A_UTRLDBR), ==, 0);
+    g_assert_cmphex(qtest_readl(q, TEST_UFS_HC + A_IS), ==, 0);
+    rse_watchdog_local_reset(q, 2);
+    qtest_writel(q, TEST_UFS_HC + A_HCE, 1);
+    g_assert_cmphex(qtest_readl(q, reset), ==, 1);
+    g_assert_cmphex(qtest_readl(q, TEST_UFS_HC + A_HCE), ==, 0);
+    qtest_writel(q, reset, 0);
+    g_assert_cmphex(qtest_readl(q, reset), ==, 0);
+    zena_ufs_enable(q, new_table);
+    zena_ufs_ready(q, new_table);
+    qtest_memset(q, TEST_UFS_DST, 0xac, sizeof(received));
+    zena_ufs_submit(q, new_table, READ_10, TEST_UFS_DST);
+    g_assert_cmpuint(zena_ufs_complete(q, new_table), ==, GOOD);
+    qtest_memread(q, TEST_UFS_DST, received, sizeof(received));
+    g_assert_cmpmem(received, sizeof(received), seed, sizeof(seed));
+    qtest_memread(q, old_dst, received, sizeof(received));
+    g_assert_cmpmem(received, sizeof(received), sentinel, sizeof(sentinel));
+    qtest_memread(q, TEST_UFS_TABLE, &retired, sizeof(retired));
+    g_assert_cmpmem(&retired, sizeof(retired), &pending, sizeof(pending));
+    qtest_memread(q, TEST_UFS_RSP(TEST_UFS_TABLE), &new_rsp, sizeof(new_rsp));
+    g_assert_cmpmem(&new_rsp, sizeof(new_rsp), &old_rsp, sizeof(old_rsp));
+
+    qtest_writel(q, reset, 1);
+    qtest_system_reset(q);
+    g_assert_cmphex(qtest_readl(q, reset), ==, 0);
+    qtest_writel(q, TEST_UFS_HC + A_HCE, 1);
+    g_assert_cmphex(qtest_readl(q, TEST_UFS_HC + A_HCE), ==, 1);
+    qtest_quit(q);
+    unlink(media);
 }
 
 static void ap_fmu_write(QTestState *q, unsigned offset, uint32_t value)
@@ -575,9 +828,15 @@ typedef struct InvalidArgs {
     const char *option;
     const char *value;
     const char *message;
+    const char *machine;
 } InvalidArgs;
 
 static const InvalidArgs invalid_args[] = {
+    { "standalone-ap-ufs", "-M", "zena-css,ap-ufs=on",
+      "Property 'zena-css-machine.ap-ufs' not found" },
+    { "ufs-mcq", "-global", "sysbus-ufs.mcq=on",
+      "model-link requires the legacy transfer request list",
+      "zena-css-full,ap-ufs=on" },
     { "otp-same-file", "-M",
       "zena-css-full,boot-mode=rse-rom,rse-otp=/tmp/zena-same-otp,"
       "rse-otp-output=/tmp/zena-same-otp",
@@ -605,7 +864,8 @@ static void test_invalid(gconstpointer opaque)
 {
     const InvalidArgs *args = opaque;
     const char *argv[] = {
-        qtest_qemu_binary(NULL), "-M", "zena-css-full", "-accel", "qtest",
+        qtest_qemu_binary(NULL), "-M", args->machine ?: "zena-css-full",
+        "-accel", "qtest",
         "-display", "none", "-nodefaults", "-monitor", "none",
         args->option, args->value, NULL,
     };
@@ -625,6 +885,15 @@ static void test_invalid(gconstpointer opaque)
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
+    qtest_add_data_func("zena-css-full/ufs/default-off", GUINT_TO_POINTER(0),
+                        test_ap_ufs_topology);
+    qtest_add_data_func("zena-css-full/ufs/enabled", GUINT_TO_POINTER(1),
+                        test_ap_ufs_topology);
+    qtest_add_data_func("zena-css-full/ufs/irq-direct", GUINT_TO_POINTER(0),
+                        test_ap_ufs_irq);
+    qtest_add_data_func("zena-css-full/ufs/irq-rom", GUINT_TO_POINTER(1),
+                        test_ap_ufs_irq);
+    qtest_add_func("zena-css-full/ufs/reset", test_ap_ufs_reset);
     qtest_add_data_func("zena-css-full/sbist-ap4", GUINT_TO_POINTER(10),
                         test_ap_sbist);
     qtest_add_data_func("zena-css-full/sbist-ap16", GUINT_TO_POINTER(22),

@@ -28,6 +28,7 @@
 #include "hw/misc/arm-dsu120ae.h"
 #include "hw/misc/arm-cmn-s3.h"
 #include "hw/pci-host/gpex.h"
+#include "hw/ufs/ufs-sysbus.h"
 #include "hw/virtio/virtio-mmio.h"
 #include "migration/blocker.h"
 #include "qobject/qlist.h"
@@ -61,6 +62,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(ZenaCSSMachineState, ZENA_CSS_MACHINE)
 #define ZENA_NUM_SPI        960
 #define ZENA_UART_SPI       52
 #define ZENA_RTC_SPI        268
+#define ZENA_UFS_BASE       0x09000000
+#define ZENA_UFS_SPI        284
 #define ZENA_PMU_INTID      23
 #define ZENA_CORES_PER_CLUSTER 4
 #define ZENA_MAX_CLUSTERS      4
@@ -537,6 +540,29 @@ static void zena_create_virtio(ZenaAPDomain *s)
                                 "virtio,mmio");
         qemu_fdt_setprop(s->ms->fdt, node, "dma-coherent", NULL, 0);
     }
+}
+
+qemu_irq zena_ap_create_ufs(ZenaAPDomain *s)
+{
+    const char *node = "/ufs@9000000";
+    DeviceState *dev = qdev_new(TYPE_SYSBUS_UFS);
+    SysBusDevice *bus = SYS_BUS_DEVICE(dev);
+    MemoryRegion *mmio;
+
+    /* The UFS bus takes the controller ID as its name. */
+    dev->id = g_strdup("ufs0");
+    object_property_add_child(s->parent, dev->id, OBJECT(dev));
+    qdev_prop_set_bit(dev, "model-link", true);
+    sysbus_realize_and_unref(bus, &error_fatal);
+    mmio = sysbus_mmio_get_region(bus, 0);
+    memory_region_add_subregion(s->root, ZENA_UFS_BASE, mmio);
+    sysbus_connect_irq(bus, 0, zena_ap_irq(s, ZENA_UFS_SPI));
+    zena_add_peripheral_dt(s, node, ZENA_UFS_BASE, memory_region_size(mmio),
+                           ZENA_UFS_SPI);
+    qemu_fdt_setprop_string(s->ms->fdt, node, "compatible", "qemu,ufs-hci");
+    qemu_fdt_setprop_cell(s->ms->fdt, node, "lanes-per-direction", 1);
+    qemu_fdt_setprop(s->ms->fdt, node, "dma-coherent", NULL, 0);
+    return qdev_get_gpio_in_named(dev, "ap-reset", 0);
 }
 
 static void zena_create_pcie(ZenaAPDomain *s)

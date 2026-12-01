@@ -44,6 +44,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(ZenaFullState, ZENA_FULL_MACHINE)
 
 #define ZENA_FULL_AUX_CPUS 6
 #define ZENA_FULL_RAM_SIZE (2 * GiB)
+/* Model-specific SCP reset control in the existing secure SMD expansion. */
+#define ZENA_SMD_AP_UFS_RESET 0x1ff00
 
 struct ZenaFullState {
     MachineState parent_obj;
@@ -77,6 +79,9 @@ struct ZenaFullState {
     Notifier counter_notifier;
     SBSA_GWDTState *ap_watchdog[2];
     bool rom_boot;
+    bool ap_ufs;
+    bool ap_ufs_reset_held;
+    qemu_irq ap_ufs_reset;
     char *rse_flash;
     char *ap_flash;
     char *rse_otp;
@@ -127,6 +132,14 @@ static void zena_full_reset_ap(void *opaque)
     cpu_reset(CPU(opaque));
 }
 
+static void zena_full_set_ufs_reset(ZenaFullState *s, bool asserted)
+{
+    if (s->ap_ufs_reset_held != asserted) {
+        qemu_set_irq(s->ap_ufs_reset, asserted);
+        s->ap_ufs_reset_held = asserted;
+    }
+}
+
 static void zena_full_reset_smd(void *opaque)
 {
     ZenaFullState *s = opaque;
@@ -140,6 +153,7 @@ static void zena_full_reset_smd(void *opaque)
     s->systop_ppu_imr = 0x3a;
     memcpy(s->pll_period, reset_period, sizeof(s->pll_period));
     memset(s->ros_clock, 0, sizeof(s->ros_clock));
+    zena_full_set_ufs_reset(s, false);
 }
 
 static MemTxResult zena_smd_pik_read(void *opaque, hwaddr addr, uint64_t *value,
@@ -236,7 +250,7 @@ static const MemoryRegionOps zena_smd_pik_ops = {
     .valid.max_access_size = 4,
 };
 
-/* FVP period/lock interface used by SCP, not a silicon PLL register bank. */
+/* SCP's SMD expansion contains the FVP clock model and optional AP reset. */
 static MemTxResult zena_smd_pll_read(void *opaque, hwaddr addr, uint64_t *value,
                                     unsigned size, MemTxAttrs attrs)
 {
@@ -245,6 +259,10 @@ static MemTxResult zena_smd_pll_read(void *opaque, hwaddr addr, uint64_t *value,
     *value = 0;
     if (!attrs.unspecified && !attrs.secure) {
         return MEMTX_ERROR;
+    }
+    if (addr == ZENA_SMD_AP_UFS_RESET && s->ap_ufs) {
+        *value = s->ap_ufs_reset_held;
+        return MEMTX_OK;
     }
     if (addr >= 0x10004 && addr <= 0x1002c) {
         *value = s->ros_clock[(addr - 0x10004) / 4];
@@ -268,6 +286,13 @@ static MemTxResult zena_smd_pll_write(void *opaque, hwaddr addr, uint64_t value,
 
     if (!attrs.unspecified && !attrs.secure) {
         return MEMTX_ERROR;
+    }
+    if (addr == ZENA_SMD_AP_UFS_RESET && s->ap_ufs) {
+        if (value > 1) {
+            return MEMTX_ERROR;
+        }
+        zena_full_set_ufs_reset(s, value);
+        return MEMTX_OK;
     }
     if (addr >= 0x10004 && addr <= 0x1002c) {
         s->ros_clock[(addr - 0x10004) / 4] = value & 0xffff3;
@@ -603,6 +628,9 @@ static void zena_full_init(MachineState *ms)
 
     s->ap = zena_ap_create(ms, s->ap_root, get_system_memory(), nap, 0, true,
                            !s->rom_boot);
+    if (s->ap_ufs) {
+        s->ap_ufs_reset = zena_ap_create_ufs(s->ap);
+    }
     s->si = zena_si_create(OBJECT(s), &s->si_root, nap, nap / 4, 1,
                            s->scp_firmware, s->zephyr_firmware,
                            false, s->rom_boot);
@@ -941,6 +969,22 @@ static char *zena_full_get_mode(Object *obj, Error **errp)
                     "rse-rom" : "integrated-runtime");
 }
 
+static bool zena_full_get_ap_ufs(Object *obj, Error **errp)
+{
+    return ZENA_FULL_MACHINE(obj)->ap_ufs;
+}
+
+static void zena_full_set_ap_ufs(Object *obj, bool value, Error **errp)
+{
+    ZenaFullState *s = ZENA_FULL_MACHINE(obj);
+
+    if (s->ap) {
+        error_setg(errp, "ap-ufs must be set before machine initialization");
+        return;
+    }
+    s->ap_ufs = value;
+}
+
 static void zena_full_set_mode(Object *obj, const char *value, Error **errp)
 {
     if (strcmp(value, "integrated-runtime") && strcmp(value, "rse-rom")) {
@@ -1038,6 +1082,10 @@ static void zena_full_class_init(ObjectClass *oc, const void *data)
     mc->cpu_index_to_instance_props = zena_full_cpu_props;
     object_class_property_add_str(oc, "boot-mode", zena_full_get_mode,
                                    zena_full_set_mode);
+    object_class_property_add_bool(oc, "ap-ufs", zena_full_get_ap_ufs,
+                                   zena_full_set_ap_ufs);
+    object_class_property_set_description(oc, "ap-ufs",
+        "Enable the application processor's UFS data controller");
     object_class_property_add_str(oc, "rse-flash", zena_full_get_flash,
                                    zena_full_set_flash);
     object_class_property_add_str(oc, "ap-flash", zena_full_get_ap_flash,

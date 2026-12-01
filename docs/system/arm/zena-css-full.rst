@@ -47,6 +47,35 @@ not by itself complete the reference boot chain. The ROM profile adds
 RSE/SCP links, firmware-controlled SI/AP release, RSE flash and host-UART
 exports as described below.
 
+Optional AP UFS data controller
+-------------------------------
+
+Both boot profiles accept ``-M zena-css-full,ap-ufs=on``. The default is
+``off``. Attach a writable raw data image as LU0 with the following options::
+
+  -drive if=none,id=ufsdata,format=raw,file=ufs-data.raw \
+  -device ufs-lu,bus=ufs0,lun=0,drive=ufsdata
+
+The AP decodes an 8 KiB UFSHCI aperture at ``0x09000000`` and receives
+level-high SPI 284 (INTID 316). These are development model assignments.
+The controller uses legacy transfer lists, a single modeled lane and coherent
+DMA to AP system memory. The device reports UFS 4.1, UniPro 1.8 and M-PHY
+4.1. UIC commands operate on local and peer attributes, power modes and
+Hibern8. This is a functional model for driver development.
+
+Direct boot advertises ``qemu,ufs-hci`` in the AP device tree. ROM deployments
+need a matching authenticated ``HW_CONFIG`` and an SCP image assigning INTID
+316 to AP GIC View 1.
+
+In the UFS-enabled ROM profile SCP drives the host's active-high reset
+through a model-specific 32-bit word in its secure SMD expansion window.
+SCP accesses ``0xd001ff00`` (fabric ``0x20000d801ff00``). Writing 1
+stops host DMA and holds the controller in reset. A read returns 1 when
+that action has completed. SCP holds the line from the last AP core's
+power-off acknowledgement through the RSE image reload and writes 0 before
+releasing the primary AP. Individual core power transitions and local RSE
+resets preserve the line. System reset releases it.
+
 Development communication
 -------------------------
 

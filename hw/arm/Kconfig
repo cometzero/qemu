@@ -210,6 +210,7 @@ config ZENA_CSS_FULL
     select ARM_MHUV3
     select ZENA_RSE_ATU
     select CPU_CLUSTER
+    select UFS_SYSBUS
     select WDT_SBSA
 
 config SBSA_REF

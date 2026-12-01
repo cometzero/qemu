@@ -24,6 +24,7 @@ ZenaAPDomain *zena_ap_create(MachineState *ms, Object *parent,
                             MemoryRegion *root, unsigned ncpu,
                             unsigned serial_index, bool clusters,
                             bool direct_boot);
+qemu_irq zena_ap_create_ufs(ZenaAPDomain *s);
 void zena_ap_load_kernel(ZenaAPDomain *s);
 void zena_ap_destroy(ZenaAPDomain *s);
 qemu_irq zena_ap_irq(ZenaAPDomain *s, unsigned spi);
