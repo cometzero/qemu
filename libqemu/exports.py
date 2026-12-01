@@ -253,9 +253,11 @@ ExportedFct('qdev_prop_set_string', 'void', [ 'DeviceState *', 'const char *', '
 PrivateInclude('hw/core/clock.h')
 ExportedType('QemuClock', 'Clock')
 
-ExportedFct('clock_new', 'Clock *', [ 'Object *', 'const char *' ])
+ExportedFct('clock_new', 'Clock *', [ 'Object *', 'const char *' ],
+        priv = 'libqemu_clock_new', iothread_locked = True)
 ExportedFct('clock_set_hz', 'bool', [ 'Clock *', 'unsigned' ])
-ExportedFct('qdev_connect_clock_in', 'void', [ 'DeviceState *', 'const char *', 'Clock *' ])
+ExportedFct('qdev_connect_clock_in', 'void', [ 'DeviceState *', 'const char *', 'Clock *' ],
+        priv = 'libqemu_qdev_connect_clock_in', iothread_locked = True)
 
 PrivateInclude('libqemu/wrappers/qdev.h')
 ExportedFct('qdev_prop_set_uint_array', 'void', [ 'DeviceState *', 'const char *', 'unsigned int *', 'int'],
@@ -430,14 +432,8 @@ ExportedFct('timer_mod_ns', 'void', [ 'QemuTimer *', 'int64_t' ])
 ExportedFct('timer_del', 'void', [ 'QemuTimer *' ])
 
 PrivateInclude('libqemu/wrappers/clock.h')
-ExportedType('QemuClock', 'Clock')
-ExportedFct('clock_new', 'Clock *', ['Object *', 'const char *'],
-        priv = 'libqemu_clock_new', on_iothread = True)
 ExportedFct('clock_update_hz', 'bool', ['Clock *', 'uint64_t'],
         priv = 'libqemu_clock_update_hz', on_iothread = True)
-ExportedFct('qdev_connect_clock_in', 'void',
-        ['DeviceState *', 'const char *', 'Clock *'],
-        priv = 'libqemu_qdev_connect_clock_in', on_iothread = True)
 ExportedFct('device_cold_reset', 'void', ['DeviceState *'],
         priv = 'libqemu_device_cold_reset', iothread_locked = True)
 
