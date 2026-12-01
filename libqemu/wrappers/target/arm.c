@@ -154,7 +154,7 @@ void libqemu_cpu_arm_set_power_state(Object *obj, bool powered_on)
     CPUState *cs = CPU(obj);
     ARMCPU *cpu = ARM_CPU(obj);
 
-    cpu->power_state = powered_on ? PSCI_ON : PSCI_OFF;
+    arm_set_cpu_power_state(cpu, powered_on ? PSCI_ON : PSCI_OFF);
     cs->halted = powered_on ? 0 : 1;
 }
 
