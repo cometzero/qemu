@@ -414,12 +414,10 @@ static uint32_t ufs_uic_dme_get_value(uint16_t attr_id)
     }
 }
 
-static void ufs_process_uiccmd(UfsHc *u, uint32_t val)
+static void ufs_uic_without_link(UfsHc *u, uint32_t val)
 {
     uint16_t attr_id;
 
-    trace_ufs_process_uiccmd(val, u->reg.ucmdarg1, u->reg.ucmdarg2,
-                             u->reg.ucmdarg3);
     /*
      * Only the essential uic commands for running drivers on Linux and Windows
      * are implemented.
@@ -466,9 +464,24 @@ static void ufs_process_uiccmd(UfsHc *u, uint32_t val)
     default:
         u->reg.ucmdarg2 = UFS_UIC_CMD_RESULT_FAILURE;
     }
+}
+
+static void ufs_process_uiccmd(UfsHc *u, uint32_t val)
+{
+    trace_ufs_process_uiccmd(val, u->reg.ucmdarg1, u->reg.ucmdarg2,
+                             u->reg.ucmdarg3);
+    if (u->params.model_link) {
+        if (!FIELD_EX32(u->reg.hce, HCE, HCE)) {
+            return;
+        }
+        u->reg.ucmdarg2 = ufs_link_uic(u, val);
+        trace_ufs_link_uic_result(val, u->reg.ucmdarg2, u->link_state,
+                                  FIELD_EX32(u->reg.hcs, HCS, UPMCRS));
+    } else {
+        ufs_uic_without_link(u, val);
+    }
 
     u->reg.is = FIELD_DP32(u->reg.is, IS, UCCS, 1);
-
     ufs_irq_check(u);
 }
 
@@ -1006,10 +1019,20 @@ static void ufs_hce_reset(UfsHc *u)
 
     ufs_fault_inject_hce_reset(u);
 
+    if (u->params.model_link) {
+        ufs_link_reset(u);
+    }
     u->resetting = false;
 
     /* 5. De-assert IRQ */
     ufs_irq_check(u);
+}
+
+void ufs_reset_host(UfsHc *u)
+{
+    ufs_hce_reset(u);
+    /* CAP and VER are read-only. The media and LU descriptors are retained. */
+    u->reg = (UfsReg) { .cap = u->reg.cap, .ver = u->reg.ver };
 }
 
 static UfsRequest *ufs_find_req_by_tag(UfsHc *u, uint8_t lun, uint32_t task_tag)
@@ -1151,6 +1174,11 @@ static void ufs_write_reg(UfsHc *u, hwaddr offset, uint32_t data, unsigned size)
         break;
     case A_HCE:
         if (!FIELD_EX32(u->reg.hce, HCE, HCE) && FIELD_EX32(data, HCE, HCE)) {
+            if (u->params.model_link) {
+                /* Give software an observable PHY reset-to-ready interval. */
+                u->phy_ready_ns =
+                    qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_US;
+            }
             u->reg.hcs = FIELD_DP32(u->reg.hcs, HCS, UCRDY, 1);
             u->reg.hce = FIELD_DP32(u->reg.hce, HCE, HCE, 1);
         } else if (FIELD_EX32(u->reg.hce, HCE, HCE) &&
@@ -1167,6 +1195,10 @@ static void ufs_write_reg(UfsHc *u, hwaddr offset, uint32_t data, unsigned size)
         u->reg.utrlbau = data;
         break;
     case A_UTRLDBR:
+        if (u->params.model_link &&
+            (!u->reg.utrlrsr || u->link_state == UFS_LINK_DOWN)) {
+            break;
+        }
         ufs_process_db(u, data);
         u->reg.utrldbr |= data;
         break;
@@ -1202,7 +1234,8 @@ static void ufs_write_reg(UfsHc *u, hwaddr offset, uint32_t data, unsigned size)
         break;
     case A_UTMRLDBR:
         if (!FIELD_EX32(u->reg.hce, HCE, HCE) ||
-            !FIELD_EX32(u->reg.utmrlrsr, UTMRLRSR, UTMRLRSR)) {
+            !FIELD_EX32(u->reg.utmrlrsr, UTMRLRSR, UTMRLRSR) ||
+            (u->params.model_link && u->link_state != UFS_LINK_ACTIVE)) {
             break;
         }
         ufs_process_tmr(u, data);
@@ -1496,6 +1529,9 @@ static void ufs_mmio_write(void *opaque, hwaddr addr, uint64_t data,
 
     trace_ufs_mmio_write(addr, data, size);
 
+    if (u->ap_reset) {
+        return;
+    }
     if (addr + size <= sizeof(u->reg)) {
         ufs_write_reg(u, addr, data, size);
     } else if (ufs_is_mcq_reg(u, addr, size)) {
@@ -2637,7 +2673,8 @@ static void ufs_process_req(void *opaque)
     UfsRequest *req;
     int slot;
 
-    if (u->resetting) {
+    if (u->resetting ||
+        (u->params.model_link && u->link_state != UFS_LINK_ACTIVE)) {
         return;
     }
 
@@ -2953,7 +2990,10 @@ static void ufs_hid_process(UfsHc *u)
 
 static void ufs_process_idle(UfsHc *u)
 {
-    ufs_wb_process_flush(u);
+    if (!u->params.model_link || u->link_state != UFS_LINK_HIBERN8 ||
+        u->flags.wb_buffer_flush_during_hibernate) {
+        ufs_wb_process_flush(u);
+    }
     ufs_wb_process_resize(u);
     ufs_wb_sync_buffer_size(u);
     ufs_hid_process(u);
@@ -3020,6 +3060,11 @@ static void ufs_idle_timer_cb(void *opaque)
 
 static bool ufs_check_constraints(UfsHc *u, Error **errp)
 {
+    if (u->params.model_link && u->params.mcq) {
+        error_setg(errp,
+                   "model-link requires the legacy transfer request list");
+        return false;
+    }
     if (u->params.nutrs > UFS_MAX_NUTRS) {
         error_setg(errp, "nutrs must be less than or equal to %d",
                    UFS_MAX_NUTRS);
@@ -3323,6 +3368,9 @@ bool ufs_realize(UfsHc *u, DeviceState *dev, AddressSpace *dma_as, Error **errp)
 
     ufs_init_state(u);
     ufs_init_hc(u);
+    if (u->params.model_link) {
+        ufs_link_reset(u);
+    }
     memory_region_init_io(&u->iomem, OBJECT(dev), &ufs_mmio_ops, u, "ufs",
                           u->reg_size);
 

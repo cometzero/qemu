@@ -6,9 +6,16 @@
 
 #include "qemu/osdep.h"
 #include "hw/core/qdev-properties.h"
+#include "ufs.h"
 #include "ufs-sysbus.h"
 #include "migration/vmstate.h"
 #include "system/address-spaces.h"
+#include "trace.h"
+
+struct SysbusUfsState {
+    SysBusDevice parent_obj;
+    UfsHc ufs;
+};
 
 static void ufs_sysbus_realize(DeviceState *dev, Error **errp)
 {
@@ -28,11 +35,34 @@ static void ufs_sysbus_unrealize(DeviceState *dev)
     ufs_unrealize(&s->ufs);
 }
 
+static void ufs_sysbus_ap_reset(void *opaque, int n, int level)
+{
+    UfsHc *u = &SYSBUS_UFS(opaque)->ufs;
+
+    if (u->params.model_link && u->ap_reset != !!level) {
+        u->ap_reset = level;
+        if (level) {
+            ufs_reset_host(u);
+        }
+        trace_ufs_ap_reset(u->ap_reset);
+    }
+}
+
+static void ufs_sysbus_reset_hold(Object *obj, ResetType type)
+{
+    UfsHc *u = &SYSBUS_UFS(obj)->ufs;
+
+    if (u->params.model_link) {
+        ufs_reset_host(u);
+    }
+}
+
 static void ufs_sysbus_init(Object *obj)
 {
     SysbusUfsState *s = SYSBUS_UFS(obj);
 
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->ufs.irq);
+    qdev_init_gpio_in_named(DEVICE(obj), ufs_sysbus_ap_reset, "ap-reset", 1);
 }
 
 static const Property ufs_sysbus_props[] = {
@@ -40,6 +70,8 @@ static const Property ufs_sysbus_props[] = {
     DEFINE_PROP_UINT8("nutrs", SysbusUfsState, ufs.params.nutrs, 32),
     DEFINE_PROP_UINT8("nutmrs", SysbusUfsState, ufs.params.nutmrs, 8),
     DEFINE_PROP_BOOL("mcq", SysbusUfsState, ufs.params.mcq, false),
+    DEFINE_PROP_BOOL("model-link", SysbusUfsState,
+                     ufs.params.model_link, false),
     DEFINE_PROP_UINT8("mcq-maxq", SysbusUfsState, ufs.params.mcq_maxq, 2),
     DEFINE_PROP_UINT32("wb-max-size", SysbusUfsState, ufs.params.wb_max_size,
                        0x400),
@@ -62,7 +94,9 @@ static const VMStateDescription ufs_sysbus_vmstate = {
 static void ufs_sysbus_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
+    ResettableClass *rc = RESETTABLE_CLASS(oc);
 
+    rc->phases.hold = ufs_sysbus_reset_hold;
     dc->realize = ufs_sysbus_realize;
     dc->unrealize = ufs_sysbus_unrealize;
     dc->vmsd = &ufs_sysbus_vmstate;

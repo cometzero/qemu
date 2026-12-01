@@ -76,10 +76,12 @@ Logical Unit Properties
 Limitations
 ===========
 
-* UniPro and M-PHY are not modelled. Only the UIC commands needed for
-  link startup, DME attribute access and hibernation are handled; DME
-  reads return fixed values, and DME writes, power mode changes and
-  hibernation do not change any link state.
+* By default the controller returns fixed UniPro attributes and completes
+  UIC link startup, power-mode and hibernation commands immediately.
+  A board can enable the functional link on a legacy-queue
+  ``sysbus-ufs`` controller with ``model-link=on``. This models local
+  and peer DME attributes, PHY readiness, Hibern8 and transfer gating.
+  Electrical signalling and physical link throughput are outside its scope.
 * Only the ``QUERY TASK`` and ``ABORT TASK`` UTP task management
   requests are supported; other task management functions such as
   ``LOGICAL UNIT RESET`` return ``TASK MANAGEMENT FUNCTION NOT

@@ -116,6 +116,7 @@ typedef struct UfsParams {
     uint8_t nutrs; /* Number of UTP Transfer Request Slots */
     uint8_t nutmrs; /* Number of UTP Task Management Request Slots */
     bool mcq; /* Multiple Command Queue support */
+    bool model_link;
     uint8_t mcq_qcfgptr; /* MCQ Queue Configuration Pointer in MCQCAP */
     uint8_t mcq_maxq; /* MCQ Maximum number of Queues */
     uint32_t wb_max_size; /* WB Maximum allocation units */
@@ -169,6 +170,22 @@ typedef struct UfsWb {
     uint64_t pinned_total_written_bytes;
 } UfsWb;
 
+typedef struct UfsPaDirection {
+    uint16_t lanes, gear, termination;
+} UfsPaDirection;
+
+typedef struct UfsPaEndpoint {
+    UfsPaDirection tx, rx;
+    uint16_t hs_series, power_mode;
+    uint16_t power_userdata[6], local_timeout[3];
+} UfsPaEndpoint;
+
+typedef enum UfsLinkState {
+    UFS_LINK_DOWN,
+    UFS_LINK_ACTIVE,
+    UFS_LINK_HIBERN8,
+} UfsLinkState;
+
 typedef struct UfsHc {
     DeviceState *dev;
     AddressSpace *dma_as;
@@ -200,6 +217,10 @@ typedef struct UfsHc {
     UfsCq *cq[UFS_MAX_MCQ_QNUM];
 
     bool resetting;
+    bool ap_reset;
+    UfsLinkState link_state;
+    int64_t phy_ready_ns;
+    UfsPaEndpoint local, peer;
 
     /* Extended features */
     UfsWb wb;
@@ -339,6 +360,9 @@ void ufs_init_wlu(UfsLu *wlu, uint8_t wlun);
 bool ufs_realize(UfsHc *u, DeviceState *dev, AddressSpace *dma_as,
                  Error **errp);
 void ufs_unrealize(UfsHc *u);
+void ufs_reset_host(UfsHc *u);
+void ufs_link_reset(UfsHc *u);
+uint32_t ufs_link_uic(UfsHc *u, uint32_t cmd);
 
 extern const PropertyInfo ufs_prop_fault_inject_tag;
 extern const PropertyInfo ufs_prop_fault_inject_mode;
