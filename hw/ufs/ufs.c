@@ -42,6 +42,7 @@ static void ufs_exec_req(UfsRequest *req);
 static void ufs_fault_inject_execute_held_req(UfsRequest *hreq);
 static void ufs_clear_req(UfsRequest *req);
 static void ufs_mcq_process_cq(void *opaque);
+static void ufs_irq_check(UfsHc *u);
 
 static inline uint64_t ufs_mcq_reg_addr(UfsHc *u, int qid)
 {
@@ -87,34 +88,37 @@ static inline bool ufs_is_mcq_op_reg(UfsHc *u, uint64_t addr, unsigned size)
             addr + size <= mcq_op_reg_addr + sizeof(u->mcq_op_reg));
 }
 
-static MemTxResult ufs_addr_read(UfsHc *u, hwaddr addr, void *buf, int size)
+static MemTxResult ufs_addr_rw(UfsHc *u, hwaddr addr, void *buf, int size,
+                               DMADirection dir)
 {
     hwaddr hi = addr + size - 1;
+    MemTxResult ret;
 
-    if (hi < addr) {
-        return MEMTX_DECODE_ERROR;
+    if (!size) {
+        return MEMTX_OK;
     }
-
-    if (!FIELD_EX32(u->reg.cap, CAP, 64AS) && (hi >> 32)) {
-        return MEMTX_DECODE_ERROR;
+    if (hi < addr || (!FIELD_EX32(u->reg.cap, CAP, 64AS) && (hi >> 32))) {
+        ret = MEMTX_DECODE_ERROR;
+    } else {
+        ret = dma_memory_rw(u->dma_as, addr, buf, size, dir,
+                            MEMTXATTRS_UNSPECIFIED);
     }
+    if (ret != MEMTX_OK) {
+        u->reg.is |= R_IS_SBFES_MASK;
+        ufs_irq_check(u);
+    }
+    return ret;
+}
 
-    return dma_memory_read(u->dma_as, addr, buf, size, MEMTXATTRS_UNSPECIFIED);
+static MemTxResult ufs_addr_read(UfsHc *u, hwaddr addr, void *buf, int size)
+{
+    return ufs_addr_rw(u, addr, buf, size, DMA_DIRECTION_TO_DEVICE);
 }
 
 static MemTxResult ufs_addr_write(UfsHc *u, hwaddr addr, const void *buf,
                                   int size)
 {
-    hwaddr hi = addr + size - 1;
-    if (hi < addr) {
-        return MEMTX_DECODE_ERROR;
-    }
-
-    if (!FIELD_EX32(u->reg.cap, CAP, 64AS) && (hi >> 32)) {
-        return MEMTX_DECODE_ERROR;
-    }
-
-    return dma_memory_write(u->dma_as, addr, buf, size, MEMTXATTRS_UNSPECIFIED);
+    return ufs_addr_rw(u, addr, (void *)buf, size, DMA_DIRECTION_FROM_DEVICE);
 }
 
 static inline hwaddr ufs_get_utrd_addr(UfsHc *u, uint32_t slot)
@@ -529,7 +533,10 @@ static void ufs_mcq_process_sq(void *opaque)
         memcpy(&req->utrd, &sqe, sizeof(req->utrd));
 
         if ((le32_to_cpu(sqe.header.dword_0) >> 28) == UFS_UTP_CMD_TYPE_NULL) {
-            ufs_dma_read_req_upiu(req);
+            if (ufs_dma_read_req_upiu(req)) {
+                req->state = UFS_REQUEST_ERROR;
+                return;
+            }
             req->utrd.header.dword_2 = cpu_to_le32(
                 (le32_to_cpu(req->utrd.header.dword_2) & ~UFS_MASK_OCS) |
                 UFS_OCS_ABORTED);
@@ -551,6 +558,7 @@ static void ufs_mcq_process_cq(void *opaque)
     UfsRequest *req, *next;
     MemTxResult ret;
     uint32_t tail = ufs_mcq_cq_tail(u, cq->cqid);
+    bool pushed = false;
 
     QTAILQ_FOREACH_SAFE(req, &cq->req_list, entry, next)
     {
@@ -559,8 +567,8 @@ static void ufs_mcq_process_cq(void *opaque)
         }
 
         if ((le32_to_cpu(req->utrd.header.dword_0) >> 28) !=
-            UFS_UTP_CMD_TYPE_NULL) {
-            ufs_dma_write_rsp_upiu(req);
+            UFS_UTP_CMD_TYPE_NULL && ufs_dma_write_rsp_upiu(req)) {
+            break;
         }
 
         /* UTRD/CQE are LE; round-trip through host to keep BE correct. */
@@ -592,11 +600,13 @@ static void ufs_mcq_process_cq(void *opaque)
         ret = ufs_addr_write(u, cq->addr + tail, &req->cqe, sizeof(req->cqe));
         if (ret) {
             trace_ufs_err_dma_write_cq(cq->cqid, cq->addr + tail);
+            break;
         }
         QTAILQ_REMOVE(&cq->req_list, req, entry);
 
         tail = (tail + sizeof(req->cqe)) % (cq->size * sizeof(req->cqe));
         ufs_mcq_update_cq_tail(u, cq->cqid, tail);
+        pushed = true;
 
         if (!u->resetting && QTAILQ_EMPTY(&req->sq->req_list) &&
             !ufs_mcq_sq_empty(u, req->sq->sqid)) {
@@ -609,7 +619,7 @@ static void ufs_mcq_process_cq(void *opaque)
         QTAILQ_INSERT_TAIL(&req->sq->req_list, req, entry);
     }
 
-    if (!ufs_mcq_cq_empty(u, cq->cqid)) {
+    if (pushed) {
         u->mcq_op_reg[cq->cqid].cq_int.is =
             FIELD_DP32(u->mcq_op_reg[cq->cqid].cq_int.is, CQIS, TEPS, 1);
 
@@ -2738,6 +2748,7 @@ static void ufs_exec_req(UfsRequest *req)
     UfsReqResult req_result;
 
     if (ufs_dma_read_upiu(req)) {
+        req->state = UFS_REQUEST_ERROR;
         return;
     }
 

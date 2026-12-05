@@ -154,6 +154,30 @@ static void test_utrlclr(void)
     qtest_quit(q);
 }
 
+static void test_system_bus_error(void)
+{
+    QTestState *q = start("-blockdev driver=null-co,node-name=test-lu");
+
+    qtest_irq_intercept_out_named(q, TEST_UFS_HOST, "sysbus-irq");
+    zena_ufs_enable(q, TEST_UFS_TABLE);
+    /* The request list is temporarily outside the AP's populated memory. */
+    qtest_writel(q, TEST_UFS_HC + A_UTRLBAU, 0x1000);
+    qtest_writel(q, TEST_UFS_HC + A_UTRLDBR, 1);
+    qtest_clock_step(q, 1000);
+    g_assert_cmphex(qtest_readl(q, TEST_UFS_HC + A_IS), ==, R_IS_SBFES_MASK);
+    g_assert_cmphex(qtest_readl(q, TEST_UFS_HC + A_UTRLCNR), ==, 0);
+    g_assert_cmphex(qtest_readl(q, TEST_UFS_HC + A_UTRLDBR), ==, 1);
+    g_assert_false(qtest_get_irq(q, 0));
+    qtest_writel(q, TEST_UFS_HC + A_IE, R_IE_SBFEE_MASK);
+    g_assert_true(qtest_get_irq(q, 0));
+    qtest_writel(q, TEST_UFS_HC + A_IS, R_IS_SBFES_MASK);
+    g_assert_false(qtest_get_irq(q, 0));
+    qtest_writel(q, TEST_UFS_HC + A_UTRLCLR, ~1u);
+    qtest_writel(q, TEST_UFS_HC + A_UTRLBAU, 0);
+    zena_ufs_ready(q, TEST_UFS_TABLE);
+    qtest_quit(q);
+}
+
 static uint64_t writes(QTestState *q)
 {
     QDict *reply = qtest_qmp(q, "{'execute':'query-blockstats'}");
@@ -331,6 +355,7 @@ int main(int argc, char **argv)
     qtest_add_func("/zena-ufs/dme-power-mode", test_dme);
     qtest_add_func("/zena-ufs/hibern8-data-reset", test_data);
     qtest_add_func("/zena-ufs/utrlclr", test_utrlclr);
+    qtest_add_func("/zena-ufs/system-bus-error", test_system_bus_error);
     qtest_add_data_func("/zena-ufs/hce-reset-backend-inflight",
                         GINT_TO_POINTER(false), test_reset_inflight);
     qtest_add_data_func("/zena-ufs/ap-reset-backend-inflight",
