@@ -51,6 +51,7 @@
 #include "qemu/guest-random.h"
 #include "qemu/module.h"
 #include "sdmmc-internal.h"
+#include "block/rpmb.h"
 #include "trace.h"
 #include "crypto/hmac.h"
 
@@ -118,27 +119,6 @@ typedef struct SDProto {
         sd_cmd_handler handler;
     } cmd[SDMMC_CMD_MAX], acmd[SDMMC_CMD_MAX];
 } SDProto;
-
-#define RPMB_STUFF_LEN      196
-#define RPMB_KEY_MAC_LEN    32
-#define RPMB_DATA_LEN       256     /* one RPMB block is half a sector */
-#define RPMB_NONCE_LEN      16
-#define RPMB_HASH_LEN       284
-
-typedef struct QEMU_PACKED {
-    uint8_t stuff_bytes[RPMB_STUFF_LEN];
-    uint8_t key_mac[RPMB_KEY_MAC_LEN];
-    uint8_t data[RPMB_DATA_LEN];
-    uint8_t nonce[RPMB_NONCE_LEN];
-    uint32_t write_counter;
-    uint16_t address;
-    uint16_t block_count;
-    uint16_t result;
-    uint16_t req_resp;
-} RPMBDataFrame;
-
-QEMU_BUILD_BUG_MSG(sizeof(RPMBDataFrame) != 512,
-                   "invalid RPMBDataFrame size");
 
 struct SDState {
     DeviceState parent_obj;
@@ -1203,7 +1183,7 @@ static void emmc_rpmb_blk_read(SDState *sd, uint64_t addr, uint32_t len)
     uint16_t result = lduw_be_p(&sd->rpmb.result.result);
     unsigned int curr_block = 0;
 
-    if ((result & ~RPMB_RESULT_COUTER_EXPIRED) == RPMB_RESULT_OK &&
+    if ((result & ~RPMB_RESULT_COUNTER_EXPIRED) == RPMB_RESULT_OK &&
         resp == RPMB_RESP(RPMB_REQ_AUTH_DATA_READ)) {
         curr_block = lduw_be_p(&sd->rpmb.result.address);
         if (sd->rpmb.result.block_count == 0) {
@@ -1219,7 +1199,7 @@ static void emmc_rpmb_blk_read(SDState *sd, uint64_t addr, uint32_t len)
             memset(sd->rpmb.result.data, 0, sizeof(sd->rpmb.result.data));
             stw_be_p(&sd->rpmb.result.result,
                      RPMB_RESULT_READ_FAILURE
-                     | (result & RPMB_RESULT_COUTER_EXPIRED));
+                     | (result & RPMB_RESULT_COUNTER_EXPIRED));
         }
         if (sd->multi_blk_cnt == 1 &&
             !rpmb_calc_hmac(sd, &sd->rpmb.result,
@@ -1311,7 +1291,8 @@ static void emmc_rpmb_blk_write(SDState *sd, uint64_t addr, uint32_t len)
 exit:
     if (sd->rpmb.write_counter == 0xffffffff) {
         stw_be_p(&sd->rpmb.result.result,
-                 lduw_be_p(&sd->rpmb.result.result) | RPMB_RESULT_COUTER_EXPIRED);
+                 lduw_be_p(&sd->rpmb.result.result) |
+                 RPMB_RESULT_COUNTER_EXPIRED);
     }
     trace_sdcard_rpmb_write_block(req, lduw_be_p(&sd->rpmb.result.result));
 }
