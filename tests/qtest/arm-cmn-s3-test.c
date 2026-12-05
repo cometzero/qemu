@@ -232,11 +232,42 @@ static void ras(void)
     qtest_quit(q);
 }
 
+static void cfg2_dtc_cycles(void)
+{
+    uint64_t base = CMN_BASE + 0x3d0000;
+    uint64_t wrap = 1ULL << 40;
+    QTestState *q = qtest_init("-M zena-css-full,boot-mode=rse-rom,"
+                               "cfg2-v2-3=on -smp 10 -nodefaults");
+
+    qtest_irq_intercept_in(q, "/machine/ap/gic");
+    qtest_writel(q, base + 0xa00, 0x401);
+    qtest_clock_step(q, 10);
+    g_assert_cmphex(qtest_readq(q, base + 0xd940), ==, 0);
+    qtest_writel(q, base + 0xda00, 0x41);
+    qtest_writeq(q, base + 0xd940, wrap - 3);
+    qtest_clock_step(q, 2);
+    g_assert_cmphex(qtest_readq(q, base + 0xd940), ==, wrap - 1);
+    g_assert_false(qtest_get_irq(q, 17));
+    qtest_clock_step(q, 1);
+    g_assert_true(qtest_get_irq(q, 17));
+    g_assert_cmphex(qtest_readl(q, base + 0xda18), ==, 1 << 8);
+    qtest_writel(q, base + 0xda20, 1 << 8);
+    g_assert_false(qtest_get_irq(q, 17));
+    qtest_clock_step(q, 128);
+    qtest_writel(q, base + 0xa00, 1);
+    qtest_clock_step(q, 10);
+    g_assert_cmphex(qtest_readq(q, base + 0xd940), ==, 128);
+    qtest_system_reset(q);
+    g_assert_cmphex(qtest_readq(q, base + 0xd940), ==, 0);
+    qtest_quit(q);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("/arm-cmn-s3/cfg2-ras", ras);
     qtest_add_func("/arm-cmn-s3/discovery", discovery);
+    qtest_add_func("/arm-cmn-s3/cfg2-dtc-cycles", cfg2_dtc_cycles);
     qtest_add_func("/arm-cmn-s3/configuration", configuration);
     qtest_add_func("/arm-cmn-s3/hashed-dma", hashed_dma);
     return g_test_run();

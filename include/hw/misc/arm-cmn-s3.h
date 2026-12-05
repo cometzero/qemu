@@ -15,4 +15,6 @@ void arm_cmn_s3_enable_ras(ARMCMNS3State *s, qemu_irq irq[4]);
 /* Board direct-boot policy: use HN-D 4 and release this requester on reset. */
 void arm_cmn_s3_boot_default(ARMCMNS3State *s, unsigned nodeid);
 
+void arm_cmn_s3_enable_dtc(ARMCMNS3State *s, qemu_irq irq);
+
 #endif

@@ -810,6 +810,7 @@ static void zena_full_init(MachineState *ms)
                 cmn_irq[i] = zena_si_get_fmu_record(s->si, 1, 60 + i);
             }
             arm_cmn_s3_enable_ras(cmn, cmn_irq);
+            arm_cmn_s3_enable_dtc(cmn, zena_ap_irq(s->ap, 17));
             zena_ap_enable_cfg2_gict(s->ap, zena_si_get_irq(s->si, 348),
                                      zena_si_get_irq(s->si, 349));
             object_register_sugar_prop(TYPE_ZENA_RSE_BOOTCTRL, "dma-boot",

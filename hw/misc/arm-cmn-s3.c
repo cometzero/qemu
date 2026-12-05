@@ -8,6 +8,7 @@
 #include "qemu/bitops.h"
 #include "qemu/bswap.h"
 #include "qemu/module.h"
+#include "qemu/timer.h"
 #include "qemu/units.h"
 #include "qapi/error.h"
 #include "hw/arm/arm-security.h"
@@ -484,6 +485,24 @@ typedef struct CMNRAS {
     qemu_irq irq[4]; /* ERRS, FAULTS, ERRNS, FAULTNS to System FMU1 */
 } CMNRAS;
 
+/* The Cfg2 DTC clock uses the same functional 1 GHz timebase as the DSU. */
+typedef struct CMNDTC {
+    uint64_t cycles;
+    int64_t last_ns;
+    uint32_t ctl;
+    uint32_t pmcr;
+    bool overflow;
+    QEMUTimer *timer;
+    qemu_irq irq;
+} CMNDTC;
+
+#define CMN_DTC_CTL         0x0a00
+#define CMN_DTC_PMCCNTR     0xd940
+#define CMN_DTC_PMCR        0xda00
+#define CMN_DTC_PMOVSR      0xda18
+#define CMN_DTC_PMOVSR_CLR  0xda20
+#define CMN_DTC_WRAP        (1ULL << 40)
+
 struct ARMCMNS3State {
 
     SysBusDevice parent_obj;
@@ -491,6 +510,7 @@ struct ARMCMNS3State {
     MemoryRegion *downstream;
     AddressSpace downstream_as;
     CMNRAS *ras;
+    CMNDTC *dtc;
     CMNSAM sam[CMN_RNSAMS];
     CMNRequester requester[CMN_RNSAMS];
 };
@@ -735,6 +755,100 @@ void arm_cmn_s3_enable_ras(ARMCMNS3State *s, qemu_irq irq[4])
     memcpy(s->ras->irq, irq, sizeof(s->ras->irq));
 }
 
+static bool cmn_dtc_counting(CMNDTC *d)
+{
+    /* With clock gating enabled the idle mesh has no free-running clock. */
+    return (d->ctl & 0x401) == 0x401 && (d->pmcr & 1);
+}
+
+static void cmn_dtc_sync(CMNDTC *d)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (cmn_dtc_counting(d)) {
+        d->cycles += now - d->last_ns;
+        d->overflow |= d->cycles >= CMN_DTC_WRAP;
+        d->cycles &= CMN_DTC_WRAP - 1;
+    }
+    d->last_ns = now;
+}
+
+static void cmn_dtc_schedule(CMNDTC *d)
+{
+    uint64_t left = CMN_DTC_WRAP - d->cycles;
+
+    qemu_set_irq(d->irq, d->overflow && (d->pmcr & BIT(6)));
+    if (cmn_dtc_counting(d) && !d->overflow && (d->pmcr & BIT(6)) &&
+        left <= INT64_MAX - d->last_ns) {
+        timer_mod_ns(d->timer, d->last_ns + left);
+    } else {
+        timer_del(d->timer);
+    }
+}
+
+static void cmn_dtc_tick(void *opaque)
+{
+    CMNDTC *d = opaque;
+
+    cmn_dtc_sync(d);
+    cmn_dtc_schedule(d);
+}
+
+void arm_cmn_s3_enable_dtc(ARMCMNS3State *s, qemu_irq irq)
+{
+    CMNDTC *d = s->dtc = g_new0(CMNDTC, 1);
+
+    d->irq = irq;
+    d->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cmn_dtc_tick, d);
+}
+
+static uint64_t cmn_dtc_read(CMNDTC *d, unsigned reg)
+{
+    switch (reg) {
+    case CMN_DTC_CTL:
+        return d->ctl;
+    case CMN_DTC_PMCR:
+        return d->pmcr;
+    case CMN_DTC_PMCCNTR:
+    case CMN_DTC_PMOVSR:
+        cmn_dtc_sync(d);
+        return reg == CMN_DTC_PMCCNTR ? d->cycles : d->overflow << 8;
+    default:
+        return 0;
+    }
+}
+
+static void cmn_dtc_write(CMNDTC *d, unsigned offset, uint64_t val,
+                          unsigned size)
+{
+    cmn_dtc_sync(d);
+    switch (offset & ~7) {
+    case CMN_DTC_PMCCNTR:
+        d->cycles = deposit64(d->cycles, (offset & 4) * 8, size * 8, val) &
+                    (CMN_DTC_WRAP - 1);
+        break;
+    case CMN_DTC_CTL:
+        if (!(offset & 4)) {
+            d->ctl = val & 0x401;
+        }
+        break;
+    case CMN_DTC_PMCR:
+        if (!(offset & 4)) {
+            d->pmcr = val & 0x41;
+            if (val & BIT(5)) {
+                d->cycles = 0;
+            }
+        }
+        break;
+    case CMN_DTC_PMOVSR_CLR:
+        if (!(offset & 4) && (val & BIT(8))) {
+            d->overflow = false;
+        }
+        break;
+    }
+    cmn_dtc_schedule(d);
+}
+
 static uint64_t cmn_read_register(ARMCMNS3State *s, hwaddr addr,
                                   MemTxAttrs attrs)
 {
@@ -750,6 +864,11 @@ static uint64_t cmn_read_register(ARMCMNS3State *s, hwaddr addr,
     if (s->ras && ((!node->offset && reg >= 0x7000 && reg < 0xb000) ||
                    (reg >= 0xe000 && reg <= 0xee00))) {
         return cmn_ras_access(s, node, reg, attrs, false, 0);
+    }
+    if (s->dtc && (node->info & 0xffff) == 3 &&
+        (reg == CMN_DTC_CTL || (reg >= CMN_DTC_PMCCNTR &&
+                                reg <= CMN_DTC_PMOVSR_CLR))) {
+        return cmn_dtc_read(s->dtc, reg);
     }
     if (reg == 0) {
         return node->info;
@@ -805,6 +924,10 @@ static MemTxResult cmn_write(void *opaque, hwaddr addr, uint64_t value,
     const CMNNode *node = cmn_node(addr & ~0xffffULL, &index);
     unsigned offset = addr & 0xffff;
 
+    if (s->dtc && node && (node->info & 0xffff) == 3) {
+        cmn_dtc_write(s->dtc, offset, value, size);
+        return MEMTX_OK;
+    }
     if (s->ras && node && ((!node->offset && offset >= 0x7000 &&
                             offset < 0xb000) ||
                            (offset >= 0xe000 && offset <= 0xee00))) {
@@ -1033,6 +1156,14 @@ static void cmn_reset(DeviceState *dev)
 {
     ARMCMNS3State *s = ARM_CMN_S3(dev);
 
+    if (s->dtc) {
+        s->dtc->ctl = 0;
+        s->dtc->pmcr = 0;
+        s->dtc->cycles = 0;
+        s->dtc->overflow = false;
+        cmn_dtc_schedule(s->dtc);
+    }
+
     if (s->ras) {
         memset(s->ras->bank, 0, sizeof(s->ras->bank));
         memset(s->ras->sra, 0, sizeof(s->ras->sra));
@@ -1163,6 +1294,10 @@ static void cmn_finalize(Object *obj)
 {
     ARMCMNS3State *s = ARM_CMN_S3(obj);
 
+    if (s->dtc) {
+        timer_free(s->dtc->timer);
+        g_free(s->dtc);
+    }
     g_free(s->ras);
 
     if (s->downstream_as.root) {
