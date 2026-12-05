@@ -109,8 +109,8 @@ enum {
      */
     ARM_CP_FPU                   = 1 << 13,
     /*
-     * Flag: Access check for this sysreg is identical to accessing SVE state
-     * from an instruction: use translation sve_access_check().
+     * Flag: Direct ZCR accesses check SVE trap controls independently
+     * of the FP and streaming mode controls used by SVE instructions.
      */
     ARM_CP_SVE                   = 1 << 14,
     /* Flag: Do not expose in gdb sysreg xml. */

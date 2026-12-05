@@ -109,6 +109,11 @@ tests += {
 el3_machine = 'virt,virtualization=on,secure=on,gic-version=3'
 el3_args = ['-semihosting-config', 'enable=on,arg=3',
             '-icount', 'shift=0', qemu_base_args]
+tests += {'zcr-el3.S': {
+  'cc_feat': 'sve',
+  'cflags': cflags,
+  'qemu_args': ['-M', el3_machine, '-cpu', 'max', el3_args],
+}}
 tests += {'pmuv3p7.c': {
   'cflags': cflags,
   'qemu_args': ['-M', el3_machine, '-cpu', 'max', el3_args],

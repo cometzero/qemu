@@ -1548,7 +1548,8 @@ bool sve_access_check(DisasContext *s)
     }
 
  continue_sve:
-    if (s->sve_excp_el) {
+    if (s->sve_excp_el &&
+        (!s->fp_excp_el || s->sve_excp_el <= s->fp_excp_el)) {
         /* Assert that we only raise one exception per instruction. */
         assert(!s->sve_access_checked);
         gen_exception_insn_el(s, 0, EXCP_UDEF,
@@ -1579,11 +1580,6 @@ static bool sme_access_check(DisasContext *s)
 /* This function corresponds to CheckSMEEnabled. */
 bool sme_enabled_check(DisasContext *s)
 {
-    /*
-     * Note that unlike sve_excp_el, we have not constrained sme_excp_el
-     * to be zero when fp_excp_el has priority.  This is because we need
-     * sme_excp_el by itself for cpregs access checks.
-     */
     if (s->sme_excp_el
         && (!s->fp_excp_el || s->sme_excp_el <= s->fp_excp_el)) {
         bool ret = sme_access_check(s);
@@ -3039,7 +3035,9 @@ static void handle_sys(DisasContext *s, bool isread,
         }
         if ((ri->type & ARM_CP_FPU) && !fp_access_check_only(s)) {
             return;
-        } else if ((ri->type & ARM_CP_SVE) && !sve_access_check(s)) {
+        } else if ((ri->type & ARM_CP_SVE) && s->sve_excp_el) {
+            gen_exception_insn_el(s, 0, EXCP_UDEF, syn_sve_access_trap(),
+                                  s->sve_excp_el);
             return;
         } else if ((ri->type & ARM_CP_SME) && !sme_access_check(s)) {
             return;
