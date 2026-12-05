@@ -30,6 +30,7 @@
 #include "hw/misc/zena-smcf.h"
 #include "hw/misc/zena-ap-sbist.h"
 #include "hw/misc/zena-ni710ae.h"
+#include "hw/misc/arm-cmn-s3.h"
 #include "hw/misc/zena-ni710ae-fmu.h"
 #include "hw/misc/zena-rse-bootctrl.h"
 #include "hw/intc/arm-zena-fmu.h"
@@ -800,7 +801,15 @@ static void zena_full_init(MachineState *ms)
         uint64_t high_size = s->cfg2_v2_3 ? 22 * GiB : 2 * GiB;
 
         if (s->cfg2_v2_3) {
+            ARMCMNS3State *cmn = ARM_CMN_S3(object_resolve_path_component(
+                s->ap_root, "cmn"));
+            qemu_irq cmn_irq[4];
+
             zena_full_create_host_ni(s);
+            for (unsigned i = 0; i < ARRAY_SIZE(cmn_irq); i++) {
+                cmn_irq[i] = zena_si_get_fmu_record(s->si, 1, 60 + i);
+            }
+            arm_cmn_s3_enable_ras(cmn, cmn_irq);
             zena_ap_enable_cfg2_gict(s->ap, zena_si_get_irq(s->si, 348),
                                      zena_si_get_irq(s->si, 349));
             object_register_sugar_prop(TYPE_ZENA_RSE_BOOTCTRL, "dma-boot",

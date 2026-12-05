@@ -12,6 +12,7 @@
 #include "qapi/error.h"
 #include "hw/arm/arm-security.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/core/irq.h"
 #include "hw/misc/arm-cmn-s3.h"
 #include "migration/vmstate.h"
 
@@ -468,11 +469,28 @@ typedef struct CMNRequester {
     bool boot_default;
 } CMNRequester;
 
+/* Secure and Non-secure HN-S/HN-I banks on the Cfg2 mesh. */
+typedef struct CMNRASBank {
+    uint32_t ctrl;
+    uint32_t status;
+    uint32_t pfgctl;
+    uint32_t countdown;
+    uint32_t count;
+} CMNRASBank;
+
+typedef struct CMNRAS {
+    CMNRASBank bank[2][8][2]; /* HN-S/HN-I, LDID, Secure/Non-secure */
+    uint32_t sra[2][8];
+    qemu_irq irq[4]; /* ERRS, FAULTS, ERRNS, FAULTNS to System FMU1 */
+} CMNRAS;
+
 struct ARMCMNS3State {
+
     SysBusDevice parent_obj;
     MemoryRegion iomem;
     MemoryRegion *downstream;
     AddressSpace downstream_as;
+    CMNRAS *ras;
     CMNSAM sam[CMN_RNSAMS];
     CMNRequester requester[CMN_RNSAMS];
 };
@@ -576,6 +594,147 @@ static uint64_t *cmn_register(CMNSAM *s, unsigned reg,
     }
 }
 
+static int cmn_ras_type(const CMNNode *node)
+{
+    switch (node->info & 0xffff) {
+    case 0x200: return 0; /* HN-S */
+    case 4: return 1;     /* HN-I */
+    default: return -1;
+    }
+}
+
+static void cmn_ras_update_irq(CMNRAS *ras)
+{
+    bool level[4] = {};
+
+    for (unsigned type = 0; type < 2; type++) {
+        for (unsigned id = 0; id < 8; id++) {
+            for (unsigned ns = 0; ns < 2; ns++) {
+                CMNRASBank *b = &ras->bank[type][id][ns];
+
+                if (!(b->status & BIT(30))) {
+                    continue;
+                }
+                level[ns * 2] |= (b->status & BIT(29)) && (b->ctrl & BIT(2));
+                level[ns * 2 + 1] |= !!(b->ctrl & BIT(3));
+            }
+        }
+    }
+    for (unsigned i = 0; i < 4; i++) {
+        qemu_set_irq(ras->irq[i], level[i]);
+    }
+}
+
+static uint64_t cmn_ras_sra(CMNRAS *ras, unsigned reg, uint32_t clear)
+{
+    unsigned group = reg >> 12;
+    unsigned type = group == 10;
+    unsigned id = (reg & 0xfff) / 64;
+
+    /* This Cfg2 mesh has eight HN-S and five HN-I, all LDIDs below 8. */
+    if (group != 7 && group != 10) {
+        return 0;
+    }
+    if ((reg & 0xfff) == 0xe00) {
+        unsigned bits = 0;
+
+        for (id = 0; id < 8; id++) {
+            if (ras->sra[type][id] & BIT(30)) {
+                bits |= BIT(id);
+            }
+        }
+        return bits;
+    }
+    if (id < 8 && (reg & 63) == 0x10) {
+        ras->sra[type][id] &= ~clear;
+        return ras->sra[type][id];
+    }
+    return 0;
+}
+
+static uint64_t cmn_ras_access(ARMCMNS3State *s, const CMNNode *node,
+                               unsigned reg, MemTxAttrs attrs, bool write,
+                               uint64_t value)
+{
+    CMNRAS *ras = s->ras;
+    unsigned id = extract64(node->info, 32, 16);
+    int type = cmn_ras_type(node);
+    unsigned ns = !!(reg & 0x40);
+    CMNRASBank *b;
+    uint32_t pfg = type == 0 ? 0x30001e65 : 0x30001e25;
+
+    if (!node->offset) {
+        return cmn_privileged(attrs) ? cmn_ras_sra(ras, reg, value) : 0;
+    }
+    if (type < 0 || id >= 8 || (!ns && !cmn_privileged(attrs))) {
+        return 0;
+    }
+    b = &ras->bank[type][id][ns];
+    switch (reg & ~0x40) {
+    case 0xe000:
+        return type == 0 ? 0x5200008012c9a2ULL : 0x120000801201a2ULL;
+    case 0xe008:
+        if (write) {
+            b->ctrl = value & 0x50d;
+            cmn_ras_update_irq(ras);
+        }
+        return b->ctrl;
+    case 0xe010:
+        if (write) {
+            b->status &= ~(uint32_t)value;
+            cmn_ras_update_irq(ras);
+        }
+        return b->status;
+    case 0xe020:
+        return (uint64_t)b->count << 32;
+    case 0xe800:
+        return pfg;
+    case 0xe808:
+        if (write) {
+            uint32_t status = 0;
+
+            b->pfgctl = value & (BIT(31) | pfg);
+            if (!(value & BIT(31)) || !(b->ctrl & 1)) {
+                return 0;
+            }
+            /* The Cfg2 FVP generates immediately on the PFGCTL write. */
+            if (value & BIT(2)) {
+                status = BIT(30) | BIT(29) | BIT(20);
+            } else if (value & BIT(5)) {
+                status = BIT(30) | BIT(23);
+            } else if ((value & BIT(6)) && type == 0) {
+                status = BIT(30) | BIT(24);
+                b->count++;
+            }
+            if (value & BIT(9)) {
+                status |= BIT(28);
+            }
+            if (b->status & BIT(30)) {
+                status |= BIT(27);
+            }
+            b->status |= status;
+            if (status & BIT(30)) {
+                ras->sra[type][id] |= BIT(30) | ((status & BIT(29)) &&
+                    (b->ctrl & BIT(2)) ? BIT(29) : BIT(24));
+                cmn_ras_update_irq(ras);
+            }
+        }
+        return b->pfgctl;
+    case 0xe810:
+        if (write) {
+            b->countdown = value;
+        }
+        return b->countdown;
+    }
+    return 0;
+}
+
+void arm_cmn_s3_enable_ras(ARMCMNS3State *s, qemu_irq irq[4])
+{
+    s->ras = g_new0(CMNRAS, 1);
+    memcpy(s->ras->irq, irq, sizeof(s->ras->irq));
+}
+
 static uint64_t cmn_read_register(ARMCMNS3State *s, hwaddr addr,
                                   MemTxAttrs attrs)
 {
@@ -587,6 +746,10 @@ static uint64_t cmn_read_register(ARMCMNS3State *s, hwaddr addr,
 
     if (!node) {
         return 0;
+    }
+    if (s->ras && ((!node->offset && reg >= 0x7000 && reg < 0xb000) ||
+                   (reg >= 0xe000 && reg <= 0xee00))) {
+        return cmn_ras_access(s, node, reg, attrs, false, 0);
     }
     if (reg == 0) {
         return node->info;
@@ -639,7 +802,17 @@ static MemTxResult cmn_write(void *opaque, hwaddr addr, uint64_t value,
     int index;
     CMNSAM *sam;
 
-    cmn_node(addr & ~0xffffULL, &index);
+    const CMNNode *node = cmn_node(addr & ~0xffffULL, &index);
+    unsigned offset = addr & 0xffff;
+
+    if (s->ras && node && ((!node->offset && offset >= 0x7000 &&
+                            offset < 0xb000) ||
+                           (offset >= 0xe000 && offset <= 0xee00))) {
+        if (!(offset & 7)) {
+            cmn_ras_access(s, node, offset, attrs, true, value);
+        }
+        return MEMTX_OK;
+    }
     if (index < 0) {
         return MEMTX_OK;
     }
@@ -860,6 +1033,11 @@ static void cmn_reset(DeviceState *dev)
 {
     ARMCMNS3State *s = ARM_CMN_S3(dev);
 
+    if (s->ras) {
+        memset(s->ras->bank, 0, sizeof(s->ras->bank));
+        memset(s->ras->sra, 0, sizeof(s->ras->sra));
+        cmn_ras_update_irq(s->ras);
+    }
     memset(s->sam, 0, sizeof(s->sam));
     for (unsigned n = 0; n < CMN_RNSAMS; n++) {
         for (unsigned i = 0; i < CMN_REGIONS; i++) {
@@ -984,6 +1162,8 @@ static void cmn_init(Object *obj)
 static void cmn_finalize(Object *obj)
 {
     ARMCMNS3State *s = ARM_CMN_S3(obj);
+
+    g_free(s->ras);
 
     if (s->downstream_as.root) {
         address_space_destroy(&s->downstream_as);
