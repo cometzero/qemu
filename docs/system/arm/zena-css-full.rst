@@ -129,8 +129,8 @@ Experimental ROM entry
 as its flash image, optional ``rse-otp`` as initial OTP, and optional
 ``rse-provisioning`` as the provisioning message loaded at ``0x31060000``.
 ROM and provisioning loads use the private RSE address space. The RSE UART
-is serial index 3. The reference SCP requires AP16 (22 total CPUs).
-The deployed HW_CONFIG describes only the four AP CPUs in cluster 0; the
+is serial index 3. The legacy reference SCP requires AP16 (22 total CPUs).
+Its deployed HW_CONFIG describes only the four AP CPUs in cluster 0; the
 captured FVP Linux boot likewise activates four AP CPUs. Modeled CPU count
 and firmware-enabled CPU count must therefore be reported separately. Each AP
 redistributor is a separate 256 KiB discovery region in OS views, matching
@@ -143,6 +143,61 @@ For example::
   qemu-system-aarch64 -M zena-css-full,boot-mode=rse-rom,ap-flash=ap-flash-image.img,rse-flash=rse-flash-image.img,rse-provisioning=combined_provisioning_message.bin \
     -smp 22 -bios rse-rom-image.img -display none -monitor none \
     -serial null -serial null -serial null -serial stdio
+
+For Arm Automotive Solutions v2.3 cfg2, enable the machine property
+``cfg2-v2-3=on`` with ``boot-mode=rse-rom``. Use ``-smp 10`` for the
+four-AP image and ``-smp 22`` for the sixteen-AP image. The board enables
+RSE DMA-350 ROM boot, the FVP Secure unprivileged boot-control accesses and
+four SAM event counters. It maps a 2 GiB low DRAM bank at ``0x80000000``
+and a 22 GiB high bank at ``0x880000000``. The machine's ``-m 2G`` setting
+sizes the low bank.
+
+The signed device tree describes one SMMU TCU performance monitor counter
+group and five TBU groups. QEMU maps all six register pairs, implements the
+32 writable 32-bit counter registers per group, and combines their overflow
+signals on SPI 64. The TCU counts translations, TLB and configuration-cache
+misses, configuration structure accesses and translation table accesses.
+PCI traffic also feeds the TBU0 transaction and TLB miss counters. The other
+four TBUs have no connected requester. The CMN DTC cycle counter advances
+at 1 GHz of virtual time while enabled and signals overflow on SPI 17.
+These counters describe emulator activity. PMCG counter capture and MSI
+delivery and CMN interconnect/cache event counting are unimplemented.
+
+Cfg2 exposes physical MPAM PARTIDs 0--63 and PMGs 0--1 on each AP, including
+EL3 and EL2 access traps. One MSC per DSU accepts 8-bit cache portion masks.
+The eight CMN SLC MSCs accept 16-bit portion masks and 7-bit capacity settings.
+The SMMU TCU and five TBU MSCs accept 8-bit capacity settings for PARTIDs
+0--511. Programming state is independent per MSC and PARTID. SLC and SMMU
+occupancy monitors keep their filter and enable state and return zero usage,
+as in the reference FVP demo. The model does not enforce cache allocation,
+tag memory traffic or implement optional guest virtual PARTID remapping.
+
+In a Cfg2 Xen control domain, ``xl psr-hwinfo --cmt`` lists the supported
+monitors. Use ``xl psr-cat-show -t N`` to read domain settings for the SLC
+(``0``), DSU L3 (``1``), SMMU TCU (``2``) or SMMU TBUs (``3``).
+
+The v2.3 SCP firmware can inject GIC-720AE SGI, SPI, target SPI and RD0
+PPI RAM errors in both domains, plus AP ITS cache errors. AP GICT reports
+to SI INTIDs 348/349. SI GICT reports through System FMU4. CMN HN-S and
+HN-I expose Secure and Non-secure error records and signal FMU1. The R82AE
+external core and cluster records signal FMU3. Acknowledging a System FMU
+input clears its summary while preserving its syndrome for SCP. SCP can
+publish GIC and Non-secure CMN reports to Linux and write R82AE processor
+records to shared SRAM. These are software-injected faults. Simultaneous
+SI GIC fault and error interrupts can produce a second SCP notification
+after the first handler clears the record.
+
+From the contribution workspace, point the launcher at the Yocto image
+deployment. It reads ``PC_CPUS_COUNT`` from the ``aas-image`` or BSP
+``core-image-minimal`` test data. It attaches the OS disk and, when listed,
+the capsule disk from the matching FVP configuration in snapshot mode.
+The launcher uses single-thread TCG with fixed icount for the stock
+images. Their RSE BL2 waits for SCMI using instruction-counted polling loops.
+With multi-thread TCG the first request can precede SCP mailbox setup.
+Start a stock image with the following command::
+
+  ZENA_DEPLOY_DIR=/path/to/build/tmp/deploy/images/fvp-rd-aspen \
+    ./scripts/zena/run_zena_full.sh
 
 The ROM profile exports the SI SYSTOP PPU at host address
 ``0x400002a600000``, SCR at ``0x400002a6b0000``, and the CL0/CL1 cluster
@@ -249,6 +304,15 @@ permissions on SI core, DMA and shared SRAM traffic. Enabled permission faults
 are reported to the primary NI-local FMU. See :doc:`zena-css-si` for the
 modeled endpoints and entity-ID handling.
 
+With ``cfg2-v2-3=on``, the RSE also discovers the SMD, system-control,
+peripheral and DSU NIs. The system-control GIC and peripheral ASNI windows
+check the direct AP requester. Transactions from the RSE, SI PCMA, AP and
+SMD expansion ATUs carry fixed requester IDs (62, 32, 0 and 16) and the
+programmed output security attribute. Their mapped SMD AP expansion, SRAM
+and SMB expansion windows enforce the SMD policy before downstream checks.
+DSU NIs provide discovery. The exported windows and requester IDs define
+the modeled topology.
+
 The ROM profile connects SBSA generic watchdogs with Non-secure control at
 ``0x1a420000`` and refresh at ``0x1a430000``, and Secure control at
 ``0x1a460000`` and refresh at ``0x1a470000``. Non-secure accesses to the
@@ -285,8 +349,11 @@ functional counter semantics, not CPU throughput or cycle-accurate timing.
 The adjacent synchronization frame provides disabled, single-chip state and
 FVP identification; cross-chip synchronization is unsupported.
 Five SMCF MGIs support manual/periodic sampling, DMA through the AP/SMD ATUs,
-interrupts and W1C. Monitor values are invalid until explicitly supplied;
-physical sensors and CPU AMU sampling are not synthesized.
+interrupts and W1C. Cfg2 v2.3 supplies twelve 8-bit test values per sample.
+The reference SCP firmware computes the telemetry maximum and average and
+publishes them to Linux. Explicit valid monitor inputs override the test
+source. Other profiles require explicit inputs. Physical sensor response and
+CPU AMU sampling are outside the model.
 
 AP Cluster Utility Bus controls provide keyed PPU ON/OFF, reset-vector
 programming, firmware-owned CPU release and SI interrupts 260..279. Dynamic
@@ -371,7 +438,7 @@ RSE-local reset clears these local endpoint models.
 
 ``ap-flash`` loads the reference AP image into 128 MiB CFI flash at
 ``0x38000000`` without writing back to the source file. ROM mode also provides
-2 MiB AP SRAM and 1 MiB SMD SRAM, plus the reference high DRAM bank of 2 GiB
+2 MiB AP SRAM and 1 MiB SMD SRAM, plus the legacy high DRAM bank of 2 GiB
 at ``0x20000000000`` in addition to the existing low 2 GiB. The AP secure
 UART is serial index 4 at ``0x1a410000``. Both AP UARTs and the RoS RTC
 repeat their native 4 KiB register banks across the reference 64 KiB windows,
@@ -401,7 +468,10 @@ RSE 64 MiB), with erased padding set to 0xff where needed. For example::
 CFI program/erase operations update these backends using the native flash
 model. Block-layer read-only and snapshot options retain their usual meaning;
 do not attach reference deploy files writable. The ordinary image properties
-continue to load memory-only copies and never write the source images.
+initialize the AP and RSE flash arrays once at machine creation. In this
+mode an update survives a system reset, and a new process starts from the
+supplied factory images. Cfg2 v2.3 dispatches AP flash reads through the
+CFI device to avoid rebuilding the NI address maps on each command.
 
 ``rse-otp-output`` exports the OTP state on orderly process exit. It must
 refer to a different path/inode from ``rse-otp``. Feed this exported file back
@@ -420,7 +490,7 @@ target is insufficient. It rejects fatal exceptions, PFDI monitor errors and
 SMMU command-queue timeouts, with a default 600-second timeout. Plain
 invocation streams RSE UART continuously. The wrapper attaches the reference
 OS and capsule disks in snapshot mode, plus virtio network and RNG devices.
-The default accelerator is ``-accel tcg,thread=multi``. Set
+For native bundles the default accelerator is ``-accel tcg,thread=multi``. Set
 ``ZENA_TCG_THREAD=single`` for ``-icount shift=0,sleep=off`` with the
 standard TCG round-robin kick period of 100 ms in virtual time.
 
