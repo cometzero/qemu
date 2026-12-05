@@ -331,6 +331,7 @@ static inline bool ufs_mcq_cq_full(UfsHc *u, uint32_t qid)
 }
 
 bool ufs_config_load(UfsHc *u, Error **errp);
+bool ufs_mcq_check_idle(UfsHc *u);
 void ufs_config_apply(UfsHc *u);
 void ufs_wb_init(UfsHc *u);
 void ufs_init_temperature(UfsHc *u, Object *obj);

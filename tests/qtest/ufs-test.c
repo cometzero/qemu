@@ -516,6 +516,8 @@ static void ufs_init(QUfs *ufs, QGuestAllocator *alloc)
             ufs->cqlba[qid] =
                 guest_alloc(alloc, QUEUE_SIZE * sizeof(UtpTransferReqDesc));
             mcq_reg_offset = qcfgptr * 0x200 + qid * 0x40;
+            ufs_wreg(ufs, ufs_rreg(ufs, mcq_reg_offset + A_CQISAO) +
+                     offsetof(UfsMcqCqIntReg, ie), R_CQIS_TEPS_MASK);
 
             ufs_wreg(ufs, mcq_reg_offset + A_SQLBA,
                      ufs->sqlba[qid] & 0xffffffff);

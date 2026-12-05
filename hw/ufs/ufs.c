@@ -30,6 +30,7 @@
 #define UFS_MAX_NUTRS 32
 #define UFS_MAX_NUTMRS 8
 #define UFS_MCQ_QCFGPTR 2
+#define UFS_MCQ_DEFAULT_MAC 31
 
 /* Each value represents the temperature in celsius as (value - 80) */
 #define UFS_TEMPERATURE 120
@@ -512,7 +513,8 @@ static void ufs_mcq_process_sq(void *opaque)
     uint16_t head = ufs_mcq_sq_head(u, sq->sqid);
     int err;
 
-    if (u->resetting || FIELD_EX32(opr->sq.rts, SQRTS, STS)) {
+    if (u->resetting || FIELD_EX32(opr->sq.rts, SQRTS, STS) ||
+        (u->params.model_link && u->link_state != UFS_LINK_ACTIVE)) {
         return;
     }
 
@@ -550,6 +552,22 @@ static void ufs_mcq_process_sq(void *opaque)
         req->state = UFS_REQUEST_RUNNING;
         ufs_exec_req(req);
     }
+}
+
+static void ufs_mcq_update_irq(UfsHc *u)
+{
+    bool pending = false;
+
+    for (int i = 0; i < u->params.mcq_maxq; i++) {
+        UfsMcqCqIntReg *irq = &u->mcq_op_reg[i].cq_int;
+
+        if (irq->is & irq->ie & R_CQIS_TEPS_MASK) {
+            pending = true;
+            break;
+        }
+    }
+    u->reg.is = FIELD_DP32(u->reg.is, IS, CQES, pending);
+    ufs_irq_check(u);
 }
 
 static void ufs_mcq_process_cq(void *opaque)
@@ -624,8 +642,7 @@ static void ufs_mcq_process_cq(void *opaque)
         u->mcq_op_reg[cq->cqid].cq_int.is =
             FIELD_DP32(u->mcq_op_reg[cq->cqid].cq_int.is, CQIS, TEPS, 1);
 
-        u->reg.is = FIELD_DP32(u->reg.is, IS, CQES, 1);
-        ufs_irq_check(u);
+        ufs_mcq_update_irq(u);
     }
 }
 
@@ -1045,8 +1062,14 @@ static void ufs_hce_reset(UfsHc *u)
 void ufs_reset_host_and_device(UfsHc *u)
 {
     ufs_hce_reset(u);
-    /* CAP and VER are read-only. The media and LU descriptors are retained. */
-    u->reg = (UfsReg) { .cap = u->reg.cap, .ver = u->reg.ver };
+    /* Restore the host register defaults, preserving capability discovery. */
+    u->reg = (UfsReg) {
+        .cap = u->reg.cap,
+        .ver = u->reg.ver,
+        .mcqcap = u->reg.mcqcap,
+        .mcqconfig = u->params.mcq ?
+            FIELD_DP32(0, MCQCONFIG, MAC, UFS_MCQ_DEFAULT_MAC) : 0,
+    };
     /*
      * The platform reset is wired to both the host and the UFS device.
      * Device reset restores bInitPowerMode after an orderly PowerDown.
@@ -1430,7 +1453,10 @@ static void ufs_mcq_process_db(UfsHc *u, uint8_t qid, uint32_t db)
         return;
     }
 
-    if (sq->size * sizeof(UfsSqEntry) <= db) {
+    if (u->params.model_link && u->link_state == UFS_LINK_DOWN) {
+        return;
+    }
+    if (sq->size * sizeof(UfsSqEntry) <= db || db % sizeof(UfsSqEntry)) {
         trace_ufs_err_mcq_db_wr_invalid_db(qid, db);
         return;
     }
@@ -1507,7 +1533,6 @@ static void ufs_write_mcq_op_reg(UfsHc *u, hwaddr offset, uint32_t data,
         if (opr->sq.tp != data) {
             ufs_mcq_process_db(u, qid, data);
         }
-        opr->sq.tp = data;
         break;
     case offsetof(UfsMcqOpReg, sq.rtc): {
         bool prev_stop = FIELD_EX32(opr->sq.rtc, SQRTC, STOP);
@@ -1546,7 +1571,8 @@ static void ufs_write_mcq_op_reg(UfsHc *u, hwaddr offset, uint32_t data,
     case offsetof(UfsMcqOpReg, cq.hp): {
         UfsCq *cq = u->cq[qid];
 
-        if (!cq) {
+        if (!cq || data >= cq->size * sizeof(UfsCqEntry) ||
+            data % sizeof(UfsCqEntry)) {
             break;
         }
 
@@ -1559,24 +1585,13 @@ static void ufs_write_mcq_op_reg(UfsHc *u, hwaddr offset, uint32_t data,
         ufs_mcq_update_cq_head(u, qid, data);
         break;
     }
-    case offsetof(UfsMcqOpReg, cq_int.is): {
-        bool pending = false;
-
+    case offsetof(UfsMcqOpReg, cq_int.is):
         opr->cq_int.is &= ~data;
-        for (int i = 0; i < ARRAY_SIZE(u->mcq_op_reg); i++) {
-            if (u->mcq_op_reg[i].cq_int.is) {
-                pending = true;
-                break;
-            }
-        }
-        if (!pending) {
-            u->reg.is = FIELD_DP32(u->reg.is, IS, CQES, 0);
-        }
-        ufs_irq_check(u);
+        ufs_mcq_update_irq(u);
         break;
-    }
     case offsetof(UfsMcqOpReg, cq_int.ie):
-        opr->cq_int.ie = data;
+        opr->cq_int.ie = data & R_CQIS_TEPS_MASK;
+        ufs_mcq_update_irq(u);
         break;
     case offsetof(UfsMcqOpReg, cq_int.iacr):
         opr->cq_int.iacr = data;
@@ -3121,7 +3136,7 @@ static inline bool ufs_check_idle(UfsHc *u)
     return !u->reg.utrldbr;
 }
 
-static inline bool ufs_mcq_check_idle(UfsHc *u)
+bool ufs_mcq_check_idle(UfsHc *u)
 {
     if (!u->params.mcq) {
         return true;
@@ -3199,12 +3214,6 @@ static bool ufs_init_serial_desc(UfsHc *u, Error **errp)
 
 static bool ufs_check_constraints(UfsHc *u, Error **errp)
 {
-    if (u->params.model_link && u->params.mcq) {
-        error_setg(errp,
-                   "model-link requires the legacy transfer request list");
-        return false;
-    }
-
     if (u->params.model_link && u->params.unipro_version != UFS_UNIPRO_1_8 &&
         u->params.unipro_version != UFS_UNIPRO_2_0) {
         error_setg(errp, "unipro-version must be 0x180 or 0x200");
@@ -3222,8 +3231,10 @@ static bool ufs_check_constraints(UfsHc *u, Error **errp)
         return false;
     }
 
-    if (u->params.mcq_maxq >= UFS_MAX_MCQ_QNUM) {
-        error_setg(errp, "mcq-maxq must be less than %d", UFS_MAX_MCQ_QNUM);
+    if (u->params.mcq && (!u->params.mcq_maxq ||
+                          u->params.mcq_maxq > UFS_MAX_MCQ_QNUM)) {
+        error_setg(errp, "mcq-maxq must be between 1 and %d",
+                   UFS_MAX_MCQ_QNUM);
         return false;
     }
 
@@ -3345,7 +3356,7 @@ static void ufs_init_hc(UfsHc *u)
     u->reg.cap = cap;
 
     if (u->params.mcq) {
-        mcqconfig = FIELD_DP32(mcqconfig, MCQCONFIG, MAC, 0x1f);
+        mcqconfig = FIELD_DP32(mcqconfig, MCQCONFIG, MAC, UFS_MCQ_DEFAULT_MAC);
         u->reg.mcqconfig = mcqconfig;
 
         mcqcap = FIELD_DP32(mcqcap, MCQCAP, MAXQ, u->params.mcq_maxq - 1);

@@ -834,9 +834,6 @@ typedef struct InvalidArgs {
 static const InvalidArgs invalid_args[] = {
     { "standalone-ap-ufs", "-M", "zena-css,ap-ufs=on",
       "Property 'zena-css-machine.ap-ufs' not found" },
-    { "ufs-mcq", "-global", "sysbus-ufs.mcq=on",
-      "model-link requires the legacy transfer request list",
-      "zena-css-full,ap-ufs=on" },
     { "ufs-unipro-version", "-global", "sysbus-ufs.unipro-version=0x300",
       "unipro-version must be 0x180 or 0x200",
       "zena-css-full,ap-ufs=on" },

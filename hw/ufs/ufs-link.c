@@ -136,7 +136,8 @@ static uint32_t pa_attribute(UfsHc *u, uint32_t cmd)
     case UFS_ATTR_PA_PWRMODE:
         value = endpoint->power_mode;
         if (write && !peer) {
-            if (u->link_state != UFS_LINK_ACTIVE || u->reg.utrldbr) {
+            if (u->link_state != UFS_LINK_ACTIVE || u->reg.utrldbr ||
+                !ufs_mcq_check_idle(u)) {
                 return UFS_UIC_CMD_RESULT_BUSY;
             }
             return pa_change_power(u, u->reg.ucmdarg3);
@@ -195,7 +196,8 @@ uint32_t ufs_link_uic(UfsHc *u, uint32_t cmd)
         event = R_IS_UHES_MASK;
         if (u->link_state != UFS_LINK_ACTIVE) {
             result = UFS_UIC_CMD_RESULT_DME_FAILURE;
-        } else if (u->reg.utrldbr || u->reg.utmrldbr) {
+        } else if (u->reg.utrldbr || u->reg.utmrldbr ||
+                   !ufs_mcq_check_idle(u)) {
             result = UFS_UIC_CMD_RESULT_BUSY;
         } else {
             u->link_state = UFS_LINK_HIBERN8;
@@ -209,6 +211,11 @@ uint32_t ufs_link_uic(UfsHc *u, uint32_t cmd)
             u->link_state = UFS_LINK_ACTIVE;
             if (u->reg.utrldbr) {
                 qemu_bh_schedule(u->doorbell_bh);
+            }
+            for (int i = 0; i < ARRAY_SIZE(u->sq); i++) {
+                if (u->sq[i] && !ufs_mcq_sq_empty(u, i)) {
+                    qemu_bh_schedule(u->sq[i]->bh);
+                }
             }
         }
         break;
