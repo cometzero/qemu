@@ -84,6 +84,7 @@ typedef struct UfsLu {
     DeviceState qdev;
     uint8_t lun;
     UnitDescriptor unit_desc;
+    uint64_t raw_sectors;
     SCSIBus bus;
     SCSIDevice *scsi_dev;
     BlockConf conf;

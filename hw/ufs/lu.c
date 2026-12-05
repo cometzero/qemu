@@ -557,41 +557,15 @@ static const Property ufs_lu_props[] = {
     DEFINE_PROP_UINT8("lun", UfsLu, lun, 0),
 };
 
-static bool ufs_add_lu(UfsHc *u, UfsLu *lu, Error **errp)
-{
-    BlockBackend *blk = lu->conf.blk;
-    int64_t brdv_len = blk_getlength(blk);
-    uint64_t raw_dev_cap =
-        be64_to_cpu(u->geometry_desc.total_raw_device_capacity);
-
-    if (u->device_desc.number_lu >= UFS_MAX_LUS) {
-        error_setg(errp, "ufs host controller has too many logical units.");
-        return false;
-    }
-
-    if (u->lus[lu->lun] != NULL) {
-        error_setg(errp, "ufs logical unit %d already exists.", lu->lun);
-        return false;
-    }
-
-    u->lus[lu->lun] = lu;
-    u->device_desc.number_lu++;
-    raw_dev_cap += (brdv_len >> UFS_GEOMETRY_CAPACITY_SHIFT);
-    u->geometry_desc.total_raw_device_capacity = cpu_to_be64(raw_dev_cap);
-    return true;
-}
-
 void ufs_init_wlu(UfsLu *wlu, uint8_t wlun)
 {
     wlu->lun = wlun;
     wlu->scsi_op = &ufs_emulate_scsi_cmd;
 }
 
-static void ufs_init_lu(UfsLu *lu)
+static void ufs_init_lu(UfsLu *lu, int64_t size)
 {
-    BlockBackend *blk = lu->conf.blk;
-    int64_t brdv_len = blk_getlength(blk);
-
+    lu->raw_sectors = size >> UFS_GEOMETRY_CAPACITY_SHIFT;
     memset(&lu->unit_desc, 0, sizeof(lu->unit_desc));
     lu->unit_desc.length = sizeof(UnitDescriptor);
     lu->unit_desc.descriptor_idn = UFS_QUERY_DESC_IDN_UNIT;
@@ -599,12 +573,12 @@ static void ufs_init_lu(UfsLu *lu)
     lu->unit_desc.logical_block_size = UFS_BLOCK_SIZE_SHIFT;
     lu->unit_desc.unit_index = lu->lun;
     lu->unit_desc.logical_block_count =
-        cpu_to_be64(brdv_len / (1 << lu->unit_desc.logical_block_size));
+        cpu_to_be64(size >> lu->unit_desc.logical_block_size);
 
     lu->scsi_op = &ufs_process_scsi_cmd;
 }
 
-static bool ufs_lu_check_constraints(UfsLu *lu, Error **errp)
+static bool ufs_lu_check_constraints(UfsHc *u, UfsLu *lu, Error **errp)
 {
     if (!lu->conf.blk) {
         error_setg(errp, "drive property not set");
@@ -616,10 +590,14 @@ static bool ufs_lu_check_constraints(UfsLu *lu, Error **errp)
         return false;
     }
 
+    if (u->lus[lu->lun]) {
+        error_setg(errp, "ufs logical unit %u already exists", lu->lun);
+        return false;
+    }
     return true;
 }
 
-static void ufs_init_scsi_device(UfsLu *lu, BlockBackend *blk, Error **errp)
+static bool ufs_init_scsi_device(UfsLu *lu, BlockBackend *blk, Error **errp)
 {
     DeviceState *scsi_dev;
 
@@ -642,16 +620,19 @@ static void ufs_init_scsi_device(UfsLu *lu, BlockBackend *blk, Error **errp)
     qdev_prop_set_uint32(scsi_dev, "lun", lu->lun);
     if (!qdev_prop_set_drive_err(scsi_dev, "drive", blk, errp)) {
         object_unparent(OBJECT(scsi_dev));
-        return;
+        object_unref(OBJECT(scsi_dev));
+        blk_unref(blk);
+        return false;
     }
+    blk_unref(blk);
 
     if (!qdev_realize_and_unref(scsi_dev, &lu->bus.qbus, errp)) {
         object_unparent(OBJECT(scsi_dev));
-        return;
+        return false;
     }
 
-    blk_unref(blk);
     lu->scsi_dev = SCSI_DEVICE(scsi_dev);
+    return true;
 }
 
 static void ufs_lu_realize(DeviceState *dev, Error **errp)
@@ -660,13 +641,15 @@ static void ufs_lu_realize(DeviceState *dev, Error **errp)
     BusState *s = qdev_get_parent_bus(dev);
     UfsHc *u = UFS_BUS(s)->hc;
     BlockBackend *blk = lu->conf.blk;
+    uint64_t sectors;
+    int64_t size;
 
-    if (!ufs_lu_check_constraints(lu, errp)) {
+    if (!ufs_lu_check_constraints(u, lu, errp)) {
         return;
     }
-
-    if (!blk) {
-        error_setg(errp, "drive property not set");
+    size = blk_getlength(blk);
+    if (size < 0) {
+        error_setg_errno(errp, -size, "cannot read UFS LUN %u size", lu->lun);
         return;
     }
 
@@ -679,18 +662,29 @@ static void ufs_lu_realize(DeviceState *dev, Error **errp)
         return;
     }
 
-    ufs_init_lu(lu);
-    if (!ufs_add_lu(u, lu, errp)) {
+    ufs_init_lu(lu, size);
+    if (!ufs_init_scsi_device(lu, blk, errp)) {
         return;
     }
 
-    ufs_init_scsi_device(lu, blk, errp);
+    /* Publish this LUN only after the backing SCSI device is usable. */
+    u->lus[lu->lun] = lu;
+    u->device_desc.number_lu++;
+    sectors = be64_to_cpu(u->geometry_desc.total_raw_device_capacity);
+    u->geometry_desc.total_raw_device_capacity =
+        cpu_to_be64(sectors + lu->raw_sectors);
 }
 
 static void ufs_lu_unrealize(DeviceState *dev)
 {
     UfsLu *lu = DO_UPCAST(UfsLu, qdev, dev);
+    UfsHc *u = UFS_BUS(qdev_get_parent_bus(dev))->hc;
+    uint64_t sectors = be64_to_cpu(u->geometry_desc.total_raw_device_capacity);
 
+    u->lus[lu->lun] = NULL;
+    u->device_desc.number_lu--;
+    u->geometry_desc.total_raw_device_capacity =
+        cpu_to_be64(sectors - lu->raw_sectors);
     lu->scsi_dev = NULL;
 }
 
