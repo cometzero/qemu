@@ -222,6 +222,9 @@ typedef struct UfsHc {
     bool config_busy;
     Notifier config_ready;
     UfsLu rpmb_wlu;
+    BlockBackend *rpmb_blk;
+    struct UfsRpmb *rpmb;
+    StringDescriptor serial_desc;
     DeviceDescriptor device_desc;
     GeometryDescriptor geometry_desc;
     Attributes attributes;

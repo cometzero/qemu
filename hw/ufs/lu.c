@@ -19,6 +19,7 @@
 #include "qemu/lockable.h"
 #include "trace.h"
 #include "ufs.h"
+#include "ufs-rpmb.h"
 
 #define SCSI_COMMAND_FAIL (-1)
 
@@ -438,6 +439,12 @@ static UfsReqResult ufs_emulate_scsi_cmd(UfsLu *lu, UfsRequest *req)
     uint8_t sense_buf[UFS_SENSE_SIZE];
     uint8_t scsi_status;
     int len = 0;
+
+    if (lun == UFS_UPIU_RPMB_WLUN && req->hc->rpmb &&
+        (req->req_upiu.sc.cdb[0] == SECURITY_PROTOCOL_OUT ||
+         req->req_upiu.sc.cdb[0] == SECURITY_PROTOCOL_IN)) {
+        return ufs_rpmb_scsi(req);
+    }
 
     switch (req->req_upiu.sc.cdb[0]) {
     case READ_6:

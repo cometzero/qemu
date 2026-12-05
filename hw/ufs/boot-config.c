@@ -189,6 +189,7 @@ static void config_descriptor(UfsHc *u, unsigned index,
         desc->secure_removal_type = d->secure_removal_type;
         desc->init_active_icc_level = d->init_active_icc_level;
         desc->periodic_rtc_update = d->periodic_rtc_update;
+        desc->rpmb_region_enable = !!u->rpmb;
         desc->wb_preserve_user_space =
             d->write_booster_buffer_preserve_user_space_en;
         desc->wb_buffer_type = d->write_booster_buffer_type;

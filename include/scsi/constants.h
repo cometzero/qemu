@@ -127,6 +127,7 @@
 #define WRITE_LONG_16         0x9f
 #define REPORT_LUNS           0xa0
 #define ATA_PASSTHROUGH_12    0xa1
+#define SECURITY_PROTOCOL_IN  0xa2
 #define MAINTENANCE_IN        0xa3
 #define MAINTENANCE_OUT       0xa4
 #define MOVE_MEDIUM           0xa5
@@ -143,6 +144,7 @@
 #define SEARCH_EQUAL_12       0xb1
 #define SEARCH_LOW_12         0xb2
 #define READ_ELEMENT_STATUS   0xb8
+#define SECURITY_PROTOCOL_OUT 0xb5
 #define SEND_VOLUME_TAG       0xb6
 #define READ_DEFECT_DATA_12   0xb7
 #define SET_CD_SPEED          0xbb

@@ -2810,6 +2810,7 @@ ufs
 M: Jeuk Kim <jeuk20.kim@samsung.com>
 S: Supported
 F: hw/ufs/*
+F: include/block/rpmb.h
 F: include/block/ufs.h
 F: tests/qtest/ufs-test.c
 F: tests/qtest/zena-ufs-*

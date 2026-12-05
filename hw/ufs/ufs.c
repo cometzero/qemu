@@ -23,6 +23,7 @@
 #include "hw/core/qdev-prop-internal.h"
 #include "trace.h"
 #include "ufs.h"
+#include "ufs-rpmb.h"
 
 /* The QEMU-UFS device follows spec version 4.1 */
 #define UFS_SPEC_VER 0x0410
@@ -957,6 +958,7 @@ static void ufs_hce_reset(UfsHc *u)
     int i;
 
     trace_ufs_hce_reset();
+    ufs_rpmb_reset(u);
     u->config_next_index = 0;
 
     u->resetting = true;
@@ -2478,13 +2480,6 @@ static QueryRespCode ufs_exec_query_attr(UfsRequest *req, int op)
     return ret;
 }
 
-static const RpmbUnitDescriptor rpmb_unit_desc = {
-    .length = sizeof(RpmbUnitDescriptor),
-    .descriptor_idn = 2,
-    .unit_index = UFS_UPIU_RPMB_WLUN,
-    .lu_enable = 0,
-};
-
 static QueryRespCode ufs_read_unit_desc(UfsRequest *req)
 {
     UfsHc *u = req->hc;
@@ -2497,7 +2492,7 @@ static QueryRespCode ufs_read_unit_desc(UfsRequest *req)
     }
 
     if (lun == UFS_UPIU_RPMB_WLUN) {
-        memcpy(&req->rsp_upiu.qr.data, &rpmb_unit_desc, rpmb_unit_desc.length);
+        ufs_rpmb_unit_desc(u, (RpmbUnitDescriptor *)req->rsp_upiu.qr.data);
     } else {
         memcpy(&req->rsp_upiu.qr.data, &u->lus[lun]->unit_desc,
                sizeof(u->lus[lun]->unit_desc));
@@ -2569,7 +2564,7 @@ static QueryRespCode ufs_read_string_desc(UfsRequest *req)
         desc = product_name_str_desc();
         memcpy(&req->rsp_upiu.qr.data, &desc, desc.length);
     } else if (index == u->device_desc.serial_number) {
-        memcpy(&req->rsp_upiu.qr.data, &null_str_desc, null_str_desc.length);
+        memcpy(req->rsp_upiu.qr.data, &u->serial_desc, u->serial_desc.length);
     } else if (index == u->device_desc.oem_id) {
         memcpy(&req->rsp_upiu.qr.data, &null_str_desc, null_str_desc.length);
     } else if (index == u->device_desc.product_revision_level) {
@@ -3179,6 +3174,28 @@ static void ufs_idle_timer_cb(void *opaque)
     timer_mod(&u->idle_timer, now + UFS_IDLE_TIMER_TICK);
 }
 
+static bool ufs_init_serial_desc(UfsHc *u, Error **errp)
+{
+    StringDescriptor *desc = &u->serial_desc;
+
+    *desc = null_str_desc;
+    if (u->params.serial) {
+        glong n;
+        g_autofree gunichar2 *utf16 = g_utf8_to_utf16(u->params.serial, -1,
+                                                      NULL, &n, NULL);
+
+        if (!utf16 || n > ARRAY_SIZE(desc->UC)) {
+            error_setg(errp, "UFS serial must fit a UTF-16 string descriptor");
+            return false;
+        }
+        desc->length += n * sizeof(desc->UC[0]);
+        for (glong i = 0; i < n; i++) {
+            desc->UC[i] = cpu_to_be16(utf16[i]);
+        }
+    }
+    return true;
+}
+
 static bool ufs_check_constraints(UfsHc *u, Error **errp)
 {
     if (u->params.model_link && u->params.mcq) {
@@ -3326,6 +3343,7 @@ static void ufs_init_hc(UfsHc *u)
     u->device_desc.device_sub_class = 0x00; /* Embedded bootable device */
     u->device_desc.number_lu = 0x00;
     u->device_desc.number_wlu = 0x04;
+    u->device_desc.security_lu = u->rpmb != NULL;
     u->device_desc.init_power_mode = UFS_ACTIVE_PWR_MODE;
     u->device_desc.high_priority_lun = 0x7F; /* Same Priority */
     u->device_desc.spec_version = cpu_to_be16(UFS_SPEC_VER);
@@ -3357,7 +3375,7 @@ static void ufs_init_hc(UfsHc *u)
     u->geometry_desc.min_addr_block_size = 0x8; /* 4KB */
     u->geometry_desc.max_in_buffer_size = 0x8;
     u->geometry_desc.max_out_buffer_size = 0x8;
-    u->geometry_desc.rpmb_read_write_size = 0x40;
+    u->geometry_desc.rpmb_read_write_size = u->rpmb ? UFS_RPMB_MAX_FRAMES : 0;
     u->geometry_desc.data_ordering =
         0x0; /* out-of-order data transfer is not supported */
     u->geometry_desc.max_context_id_number = 0x5;
@@ -3493,7 +3511,8 @@ bool ufs_realize(UfsHc *u, DeviceState *dev, AddressSpace *dma_as, Error **errp)
     u->dev = dev;
     u->dma_as = dma_as;
 
-    if (!ufs_check_constraints(u, errp) || !ufs_config_load(u, errp)) {
+    if (!ufs_check_constraints(u, errp) || !ufs_init_serial_desc(u, errp) ||
+        !ufs_config_load(u, errp) || !ufs_rpmb_realize(u, errp)) {
         return false;
     }
 
@@ -3527,6 +3546,7 @@ void ufs_unrealize(UfsHc *u)
         qemu_remove_machine_init_done_notifier(&u->config_ready);
         u->config_ready.notify = NULL;
     }
+    g_clear_pointer(&u->rpmb, g_free);
     timer_del(&u->idle_timer);
 
     qemu_bh_delete(u->doorbell_bh);

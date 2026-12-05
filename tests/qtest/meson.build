@@ -284,7 +284,7 @@ qtests_arm = \
 
 # TODO: once aarch64 TCG is fixed on ARM 32 bit host, make bios-tables-test unconditional
 qtests_aarch64 = \
-  (config_all_devices.has_key('CONFIG_ZENA_CSS_FULL') ? ['zena-ufs-boot-test', 'zena-ufs-link-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_ZENA_CSS_FULL') ? ['zena-ufs-boot-test', 'zena-ufs-link-test', 'zena-ufs-rpmb-test'] : []) + \
   (config_all_devices.has_key('CONFIG_ZENA_CSS_RSE') ? ['zena-rse-flash-test'] : []) + \
   (config_all_devices.has_key('CONFIG_ZENA_CSS') and
    config_all_devices.has_key('CONFIG_IOMMU_TESTDEV') ? ['zena-smmu-test'] : []) + \
@@ -474,6 +474,7 @@ qtests = {
   'zena-css-full-test': [fdt, files('zena-ufs-test-utils.c')],
   'zena-ufs-boot-test': files('zena-ufs-test-utils.c'),
   'zena-ufs-link-test': files('zena-ufs-test-utils.c'),
+  'zena-ufs-rpmb-test': files('zena-ufs-test-utils.c'),
   'netdev-socket': files('netdev-socket.c', '../unit/socket-helpers.c'),
 }
 

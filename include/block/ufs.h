@@ -435,10 +435,10 @@ typedef struct QEMU_PACKED RpmbUnitDescriptor {
     uint8_t lu_queue_depth;
     uint8_t psa_sensitive;
     uint8_t memory_type;
-    uint8_t reserved;
+    uint8_t region_enable;
     uint8_t logical_block_size;
     uint64_t logical_block_count;
-    uint32_t erase_block_size;
+    uint8_t region_size[4];
     uint8_t provisioning_type;
     uint64_t phy_mem_resource_count;
     uint8_t reserved2[3];
