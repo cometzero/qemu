@@ -9,12 +9,14 @@
 #include "hw/misc/arm-mhuv3.h"
 
 static SysBusDevice *rom_mhu(Object *parent, const char *name,
-                             unsigned channels)
+                             unsigned channels, bool tze)
 {
     DeviceState *dev = qdev_new(TYPE_ARM_MHUV3);
 
     object_property_add_child(parent, name, OBJECT(dev));
     qdev_prop_set_uint32(dev, "num-channels", channels);
+    qdev_prop_set_bit(dev, "trustzone", tze);
+    qdev_prop_set_bit(dev, "fvp-tze-reset", tze);
     /* Cfg2 SI and RSE: one four-byte FIFO and one 32-bit fast channel. */
     qdev_prop_set_uint32(dev, "num-fifo-channels", 1);
     qdev_prop_set_uint32(dev, "fifo-depth", 4);
@@ -27,7 +29,7 @@ static SysBusDevice *rom_mhu(Object *parent, const char *name,
 
 void zena_rom_mhu_create(Object *parent, MemoryRegion *si_root,
                          ZenaAPDomain *ap, ZenaSIDomain *si,
-                         ZenaRSEDomain *rse, ZenaFabric *fabric)
+                         ZenaRSEDomain *rse, ZenaFabric *fabric, bool cfg2_v23)
 {
     static const struct {
         const char *name;
@@ -54,7 +56,10 @@ void zena_rom_mhu_create(Object *parent, MemoryRegion *si_root,
     };
 
     for (unsigned i = 0; i < ARRAY_SIZE(links); i++) {
-        SysBusDevice *bus = rom_mhu(parent, links[i].name, links[i].channels);
+        bool tze = cfg2_v23 && links[i].access == ZENA_FABRIC_NONSECURE;
+        unsigned access = links[i].access | (tze ? ZENA_FABRIC_SECURE : 0);
+        SysBusDevice *bus = rom_mhu(parent, links[i].name,
+                                    links[i].channels, tze);
         unsigned frame = links[i].ap_sender ? 0 : 1;
 
         memory_region_add_subregion(si_root, links[i].host,
@@ -63,7 +68,8 @@ void zena_rom_mhu_create(Object *parent, MemoryRegion *si_root,
                                     sysbus_mmio_get_region(bus, 1 - frame));
         zena_fabric_export(fabric, links[i].name,
                            0x4000000000000ULL + links[i].host,
-                           si_root, links[i].host, 0x10000, links[i].access);
+                           si_root, links[i].host, tze ? 0x20000 : 0x10000,
+                           access);
         sysbus_connect_irq(bus, frame, zena_ap_irq(ap, links[i].ap_spi));
         sysbus_connect_irq(bus, 1 - frame,
                             zena_si_get_irq(si, links[i].si_irq));
@@ -72,7 +78,7 @@ void zena_rom_mhu_create(Object *parent, MemoryRegion *si_root,
     /* Cfg2 inter-cluster links: SCP si0_mmap.h and deployed Zephyr DTS. */
     for (unsigned i = 0; i < 2; i++) {
         const char *name = i ? "si1-to-si0" : "si0-to-si1";
-        SysBusDevice *bus = rom_mhu(parent, name, 8);
+        SysBusDevice *bus = rom_mhu(parent, name, 8, false);
 
         memory_region_add_subregion(si_root, i ? 0x39200000 : 0x38200000,
                                     sysbus_mmio_get_region(bus, 0));
@@ -84,7 +90,7 @@ void zena_rom_mhu_create(Object *parent, MemoryRegion *si_root,
 
     for (unsigned i = 0; i < 2; i++) {
         const char *name = i ? "rse-to-ap-secure" : "ap-to-rse-secure";
-        SysBusDevice *bus = rom_mhu(parent, name, 4);
+        SysBusDevice *bus = rom_mhu(parent, name, 4, false);
         unsigned rse_frame = i ? 0 : 1;
         MemoryRegion *host = sysbus_mmio_get_region(bus, 1 - rse_frame);
         AddressSpace *host_as = g_new0(AddressSpace, 1);

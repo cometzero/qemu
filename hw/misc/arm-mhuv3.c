@@ -1,8 +1,8 @@
 /*
  * MHUv3 transport for local Zena CSS integration experiments.
  * Register contract: Arm MHU-320AE TRM 107612_0001, PBX/MBX DBE/FCE pages.
- * TrustZone extension and RAS are not implemented
- * or advertised. Both ends are in an always-powered functional domain.
+ * Optional TrustZone security-control frames precede PBX/MBX.
+ * Both ends are in an always-powered functional domain.
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
@@ -14,6 +14,7 @@
 #include "hw/misc/arm-mhuv3.h"
 #include "migration/vmstate.h"
 
+#define BLOCK_SIZE 0x10000
 #define CHANNELS 128
 #define FAST_CHANNELS 1024
 #define FAST_GROUPS (FAST_CHANNELS / 32)
@@ -48,6 +49,10 @@ struct ARMMHUv3State {
     qemu_irq irq[2];
     qemu_irq fast_irq[FAST_GROUPS];
     qemu_irq fast_channel_irq[FAST_CHANNELS];
+    bool tze;
+    bool tze_migrated;
+    bool fvp_tze_reset;
+    uint8_t security_group[2];
     uint32_t num_channels;
     uint32_t status[CHANNELS];
     uint32_t mask[CHANNELS];
@@ -343,7 +348,7 @@ static void mhu_fifo_write(ARMMHUv3State *s, MHUFifo *f, bool rx,
     }
 }
 
-static uint64_t mhu_read(void *opaque, hwaddr addr, unsigned size)
+static uint64_t mhu_box_read(void *opaque, hwaddr addr, unsigned size)
 {
     MHUFrame *f = opaque;
     ARMMHUv3State *s = f->link;
@@ -428,7 +433,7 @@ static uint64_t mhu_read(void *opaque, hwaddr addr, unsigned size)
     case 0x000:
         return rx ? 1 : 0;
     case 0x010:
-        return 1 | (s->num_fast_channels ? 0x100 : 0) |
+        return 1 | (s->tze ? 0x1000 : 0) | (s->num_fast_channels ? 0x100 : 0) |
                (s->num_fifo_channels ? 0x10 : 0);
     case 0x020:
         return s->num_channels - 1;
@@ -460,7 +465,8 @@ static uint64_t mhu_read(void *opaque, hwaddr addr, unsigned size)
     }
 }
 
-static void mhu_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
+static void mhu_box_write(void *opaque, hwaddr addr, uint64_t value,
+                          unsigned size)
 {
     MHUFrame *f = opaque;
     ARMMHUv3State *s = f->link;
@@ -546,12 +552,60 @@ static void mhu_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
     mhu_update(s);
 }
 
+static uint64_t mhu_read(void *opaque, hwaddr addr, unsigned size)
+{
+    MHUFrame *f = opaque;
+    ARMMHUv3State *s = f->link;
+
+    if (!s->tze || addr >= BLOCK_SIZE) {
+        return mhu_box_read(f, addr % BLOCK_SIZE, size);
+    }
+
+    switch (addr) {
+    case 0x000:
+        return f->receiver ? 3 : 2; /* RSC or SSC */
+    case 0x010:
+    case 0x020:
+    case 0x030:
+    case 0x040:
+    case 0xfc8:
+    case 0xfcc:
+        return mhu_box_read(f, addr, size);
+    case 0x110:
+        return s->security_group[f->receiver];
+    default:
+        return 0;
+    }
+}
+
+static void mhu_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
+{
+    MHUFrame *f = opaque;
+    ARMMHUv3State *s = f->link;
+
+    if (!s->tze || addr >= BLOCK_SIZE) {
+        mhu_box_write(f, addr % BLOCK_SIZE, value, size);
+    } else if (addr == 0x110 && (value & 3) < 2) {
+        s->security_group[f->receiver] = value & 1;
+    }
+}
+
 static bool mhu_valid(void *opaque, hwaddr addr, unsigned size,
                        bool is_write, MemTxAttrs attrs)
 {
     MHUFrame *f = opaque;
     ARMMHUv3State *s = f->link;
 
+    if (s->tze) {
+        if (!attrs.unspecified && !attrs.secure &&
+            (addr < BLOCK_SIZE || !s->security_group[f->receiver])) {
+            return false;
+        }
+        if (addr < BLOCK_SIZE) {
+            return size == 4;
+        }
+        addr -= BLOCK_SIZE;
+    }
     if (size == 4) {
         return true;
     }
@@ -575,6 +629,12 @@ static void mhu_reset(DeviceState *dev)
 {
     ARMMHUv3State *s = ARM_MHUV3(dev);
 
+    /*
+     * Cfg2 FVP 11.32 resets both SG registers to 2 and allows S and NS
+     * box accesses until firmware explicitly assigns the security group.
+     */
+    memset(s->security_group, s->fvp_tze_reset ? 2 : 0,
+           sizeof(s->security_group));
     memset(s->status, 0, sizeof(s->status));
     memset(s->mask, 0, sizeof(s->mask));
     memset(s->ack, 0, sizeof(s->ack));
@@ -627,6 +687,11 @@ static void mhu_realize(DeviceState *dev, Error **errp)
                    "depth 4..1024 bytes");
         return;
     }
+    if (s->tze) {
+        for (unsigned i = 0; i < 2; i++) {
+            memory_region_set_size(&s->frame[i].mr, 2 * BLOCK_SIZE);
+        }
+    }
     if (s->num_fast_channels) {
         qdev_init_gpio_out_named(dev, s->fast_channel_irq, "fast-channel-irq",
                                  s->num_fast_channels);
@@ -637,6 +702,7 @@ static int mhu_pre_load(void *opaque)
 {
     ARMMHUv3State *s = opaque;
 
+    s->tze_migrated = false;
     s->fast_migrated = s->wide_migrated = s->fifo_migrated = false;
     s->fifo_64bit_expected = s->fifo_64bit;
     s->fast_topology_migrated = false;
@@ -648,7 +714,8 @@ static int mhu_post_load(void *opaque, int version_id)
 {
     ARMMHUv3State *s = opaque;
 
-    if (!!s->num_fast_channels != s->fast_migrated ||
+    if (s->tze != s->tze_migrated ||
+        !!s->num_fast_channels != s->fast_migrated ||
         (s->fast_channel_width == 64) != s->wide_migrated ||
         !!s->num_fifo_channels != s->fifo_migrated ||
         (s->fast_channels_per_group != 32 || !s->fast_group_interrupts) !=
@@ -658,6 +725,31 @@ static int mhu_post_load(void *opaque, int version_id)
     mhu_update(s);
     return 0;
 }
+
+static bool mhu_tze_needed(void *opaque)
+{
+    return ((ARMMHUv3State *)opaque)->tze;
+}
+
+static int mhu_tze_post_load(void *opaque, int version_id)
+{
+    ARMMHUv3State *s = opaque;
+
+    s->tze_migrated = true;
+    return 0;
+}
+
+static const VMStateDescription vmstate_mhu_tze = {
+    .name = TYPE_ARM_MHUV3 "/trustzone",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = mhu_tze_needed,
+    .post_load = mhu_tze_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8_ARRAY(security_group, ARMMHUv3State, 2),
+        VMSTATE_END_OF_LIST()
+    },
+};
 
 static bool mhu_fast_needed(void *opaque)
 {
@@ -821,6 +913,7 @@ static const VMStateDescription vmstate_mhu = {
         VMSTATE_END_OF_LIST()
     },
     .subsections = (const VMStateDescription * const []) {
+        &vmstate_mhu_tze,
         &vmstate_mhu_fast,
         &vmstate_mhu_wide,
         &vmstate_mhu_fifo,
@@ -830,6 +923,8 @@ static const VMStateDescription vmstate_mhu = {
 };
 
 static const Property mhu_properties[] = {
+    DEFINE_PROP_BOOL("fvp-tze-reset", ARMMHUv3State, fvp_tze_reset, false),
+    DEFINE_PROP_BOOL("trustzone", ARMMHUv3State, tze, false),
     DEFINE_PROP_UINT32("num-channels", ARMMHUv3State, num_channels, 1),
     DEFINE_PROP_UINT32("num-fast-channels", ARMMHUv3State,
                        num_fast_channels, 0),
@@ -858,7 +953,7 @@ static void mhu_init(Object *obj)
         s->frame[i].link = s;
         s->frame[i].receiver = i;
         memory_region_init_io(&s->frame[i].mr, obj, &mhu_ops, &s->frame[i],
-                              i ? "mhuv3.mbx" : "mhuv3.pbx", 0x10000);
+                              i ? "mhuv3.mbx" : "mhuv3.pbx", BLOCK_SIZE);
         sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->frame[i].mr);
         sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq[i]);
     }

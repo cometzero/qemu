@@ -958,7 +958,7 @@ static void zena_full_init(MachineState *ms)
         qemu_register_reset(zena_full_reset_smd, s);
         zena_full_create_rse_mailboxes(s);
         zena_rom_mhu_create(OBJECT(s), &s->si_root, s->ap, s->si,
-                             s->rse, s->fabric);
+                             s->rse, s->fabric, s->cfg2_v2_3);
         zena_si_atu_create(OBJECT(s->si), &s->si_root, s->fabric,
                            s->cfg2_v2_3);
         zena_fabric_export(s->fabric, "ap-cmn-config", 0x100000000ULL,

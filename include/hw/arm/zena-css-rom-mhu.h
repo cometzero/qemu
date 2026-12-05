@@ -9,6 +9,6 @@
 /* Firmware-owned transport; no SCMI or PSA messages are synthesized. */
 void zena_rom_mhu_create(Object *parent, MemoryRegion *si_root,
                          ZenaAPDomain *ap, ZenaSIDomain *si,
-                         ZenaRSEDomain *rse, ZenaFabric *fabric);
+                         ZenaRSEDomain *rse, ZenaFabric *fabric, bool cfg2_v23);
 
 #endif

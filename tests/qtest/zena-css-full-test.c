@@ -596,6 +596,67 @@ static void test_rom_systop_ppu(void)
     qtest_quit(q);
 }
 
+static void test_rom_mhu_tze(void)
+{
+    const uint32_t regs = 0x40000000, tx = 0x40020000;
+    const uint64_t physical = 0x400003b000000ULL;
+    uint64_t delta = (physical - tx) >> 13;
+    g_autoptr(GString) args = g_string_new(
+        "-M zena-css-full,boot-mode=rse-rom,cfg2-v2-3=on -smp 10 -nodefaults");
+    QTestState *q;
+
+    /* Give qtest a secure window onto the AP ATU's own control page. */
+    add_atu_page(args, 0, 0x31000000, 0xd0000000, 0x20000d0080000ULL);
+    add_atu_page(args, 1, 0xd0000000, regs, 0x20000d0080000ULL);
+    q = qtest_init(args->str);
+    for (unsigned atu = 0; atu < 2; atu++) {
+        for (unsigned reg = 0; reg < 6; reg++) {
+            g_autofree char *path = g_strdup_printf(
+                "/machine/peripheral/atu%u-%u", atu, reg);
+
+            qtest_qom_set_bool(q, path, "realized", false);
+            qtest_qom_set_bool(q, path, "realized", true);
+        }
+    }
+    qtest_system_reset(q);
+
+    /* Map SSC + PBX through AP ATU region 1 for the AP-to-SI0 link. */
+    qtest_writel(q, regs + 0x024, tx >> 13);
+    qtest_writel(q, regs + 0x0a4, (tx + 0x1ffff) >> 13);
+    qtest_writel(q, regs + 0x124, delta);
+    qtest_writel(q, regs + 0x1a4, delta >> 32);
+    qtest_writel(q, regs + 0x224, 0x8000);
+    qtest_writel(q, regs + 4, 3);
+    g_assert_cmphex(qtest_readl(q, tx), ==, 2);
+    g_assert_cmphex(qtest_readl(q, tx + 0x10), ==, 0x1111);
+    g_assert_cmphex(qtest_readl(q, tx + 0x110), ==, 2);
+    g_assert_cmphex(qtest_readl(q, tx + 0x10000), ==, 0);
+    g_assert_cmphex(si_read(q, 0x38040000), ==, 3);
+    g_assert_cmphex(si_read(q, 0x38050000), ==, 1);
+    g_assert_cmphex(si_read(q, 0x39040000), ==, 3);
+    g_assert_cmphex(si_read(q, 0x39050000), ==, 1);
+    g_assert_cmphex(si_read(q, 0x39000000), ==, 2);
+    g_assert_cmphex(si_read(q, 0x39010000), ==, 0);
+
+    /* A non-secure sender can ring at reset, but cannot reassign its box. */
+    qtest_writel(q, regs + 0x224, 0x800c);
+    qtest_writel(q, tx + 0x110, 0);
+    qtest_writel(q, tx + 0x1100c, 1);
+    g_assert_cmphex(si_read(q, 0x38051000), ==, 1);
+    qtest_writel(q, regs + 0x224, 0x8000);
+    g_assert_cmphex(qtest_readl(q, tx + 0x110), ==, 2);
+    qtest_writel(q, tx + 0x110, 0);
+    qtest_writel(q, regs + 0x224, 0x800c);
+    qtest_writel(q, tx + 0x1100c, 2);
+    g_assert_cmphex(si_read(q, 0x38051000), ==, 1);
+    qtest_writel(q, regs + 0x224, 0x8000);
+    qtest_writel(q, tx + 0x110, 1);
+    qtest_writel(q, regs + 0x224, 0x800c);
+    qtest_writel(q, tx + 0x1100c, 4);
+    g_assert_cmphex(si_read(q, 0x38051000), ==, 5);
+    qtest_quit(q);
+}
+
 /* RSE M55 is CPU9 in this four-AP/five-SI topology. */
 static void test_rom_rse_mhu(void)
 {
@@ -987,6 +1048,7 @@ int main(int argc, char **argv)
     qtest_add_func("zena-css-full/rom-watchdog", test_rom_watchdog);
     qtest_add_func("zena-css-full/ap-gic-fmu", test_ap_gic_fmu);
     qtest_add_func("zena-css-full/rom-mhu", test_rom_mhu);
+    qtest_add_func("zena-css-full/cfg2-v2-3/mhu", test_rom_mhu_tze);
     qtest_add_func("zena-css-full/cfg2-v2-3/systop-ppu", test_rom_systop_ppu);
     qtest_add_func("zena-css-full/rom-rse-mhu", test_rom_rse_mhu);
     qtest_add_data_func("zena-css-full/ap4", GUINT_TO_POINTER(10),
