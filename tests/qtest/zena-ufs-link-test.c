@@ -123,6 +123,37 @@ static void check_abandoned(QTestState *q, uint32_t table)
     g_assert_cmpmem(&rsp, sizeof(rsp), poison, sizeof(poison));
 }
 
+static void test_utrlclr(void)
+{
+    QTestState *q = start("-blockdev driver=null-co,node-name=test-lu");
+    UtpTransferReqDesc tr;
+    uint32_t last, mask;
+
+    qtest_irq_intercept_out_named(q, TEST_UFS_HOST, "sysbus-irq");
+    zena_ufs_park_read(q);
+    qtest_writel(q, TEST_UFS_HC + A_IE, R_IS_UTRCS_MASK);
+    last = FIELD_EX32(qtest_readl(q, TEST_UFS_HC + A_CAP), CAP, NUTRS);
+    g_assert_cmpuint(last, >, 0);
+    mask = 1u << last;
+    qtest_memread(q, TEST_UFS_TABLE, &tr, sizeof(tr));
+    qtest_memwrite(q, TEST_UFS_TABLE + last * sizeof(tr), &tr, sizeof(tr));
+    qtest_writel(q, TEST_UFS_HC + A_UTRLDBR, mask);
+    qtest_writel(q, TEST_UFS_HC + A_UTRLCLR, UINT32_MAX);
+    g_assert_cmphex(qtest_readl(q, TEST_UFS_HC + A_UTRLDBR), ==, mask | 1);
+    qtest_writel(q, TEST_UFS_HC + A_UTRLCLR, ~mask);
+    g_assert_cmphex(qtest_readl(q, TEST_UFS_HC + A_UTRLDBR), ==, 1);
+    qtest_writel(q, TEST_UFS_HC + A_UTRLCLR, ~1u);
+    g_assert_cmphex(qtest_readl(q, TEST_UFS_HC + A_UTRLDBR), ==, 0);
+    g_assert_cmpuint(zena_ufs_uic(q, UFS_UIC_CMD_DME_HIBER_EXIT, 0, 0), ==, 0);
+    qtest_clock_step(q, 1000);
+    g_assert_cmphex(qtest_readl(q, TEST_UFS_HC + A_UTRLCNR), ==, 0);
+    g_assert_false(qtest_get_irq(q, 0));
+    check_abandoned(q, TEST_UFS_TABLE);
+    g_assert_cmphex(qtest_readb(q, TEST_UFS_DST), ==, 0xcd);
+    zena_ufs_ready(q, TEST_UFS_TABLE);
+    qtest_quit(q);
+}
+
 static uint64_t writes(QTestState *q)
 {
     QDict *reply = qtest_qmp(q, "{'execute':'query-blockstats'}");
@@ -299,6 +330,7 @@ int main(int argc, char **argv)
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("/zena-ufs/dme-power-mode", test_dme);
     qtest_add_func("/zena-ufs/hibern8-data-reset", test_data);
+    qtest_add_func("/zena-ufs/utrlclr", test_utrlclr);
     qtest_add_data_func("/zena-ufs/hce-reset-backend-inflight",
                         GINT_TO_POINTER(false), test_reset_inflight);
     qtest_add_data_func("/zena-ufs/ap-reset-backend-inflight",

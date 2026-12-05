@@ -865,7 +865,7 @@ static bool ufs_fault_inject_tmr(UfsHc *u, uint8_t tm_func, uint8_t lun,
     return false;
 }
 
-static void ufs_fault_inject_sq_cleanup(UfsHc *u, UfsRequest *req)
+static void ufs_fault_inject_forget_req(UfsHc *u, UfsRequest *req)
 {
     if (u->held_req == req) {
         u->held_req = NULL;
@@ -1044,6 +1044,25 @@ void ufs_reset_host_and_device(UfsHc *u)
         UFS_CURRENT_ACTIVE : UFS_CURRENT_SLEEP;
 }
 
+static void ufs_cancel_scsi_req(UfsRequest *req)
+{
+    if (req->sreq) {
+        SCSIRequest *sreq = req->sreq;
+
+        req->sreq = NULL;
+        scsi_req_cancel(sreq);
+    }
+}
+
+static void ufs_clear_slot(UfsHc *u, UfsRequest *req)
+{
+    ufs_fault_inject_forget_req(u, req);
+    req->state = UFS_REQUEST_ERROR;
+    ufs_clear_req(req);
+    u->reg.utrldbr &= ~(1u << req->slot);
+    req->state = UFS_REQUEST_IDLE;
+}
+
 static UfsRequest *ufs_find_req_by_tag(UfsHc *u, uint8_t lun, uint32_t task_tag)
 {
     if (task_tag < u->params.nutrs) {
@@ -1117,16 +1136,10 @@ static void ufs_process_tmr(UfsHc *u, uint32_t val)
 
                 if (req) {
                     if (ufs_mcq_req(req)) {
-                        if (req->sreq != NULL) {
-                            SCSIRequest *sreq = req->sreq;
-                            req->sreq = NULL;
-                            scsi_req_cancel(sreq);
-                        }
                         req->state = UFS_REQUEST_ERROR;
+                        ufs_cancel_scsi_req(req);
                     } else {
-                        ufs_clear_req(req);
-                        req->state = UFS_REQUEST_IDLE;
-                        u->reg.utrldbr &= ~(1 << req->slot);
+                        ufs_clear_slot(u, req);
                     }
                 }
                 tm_resp = UFS_UPIU_TASK_MANAGEMENT_FUNC_COMPL;
@@ -1256,7 +1269,15 @@ static void ufs_write_reg(UfsHc *u, hwaddr offset, uint32_t data, unsigned size)
         u->reg.utmrlrsr = data;
         break;
     case A_UTRLCLR:
-        trace_ufs_err_unsupport_register_offset(offset);
+        if (FIELD_EX32(u->reg.utrlrsr, UTRLRSR, UTRLRSR)) {
+            uint32_t clear = u->reg.utrldbr & ~data;
+
+            for (int i = 0; i < u->params.nutrs; i++) {
+                if (clear & (1u << i)) {
+                    ufs_clear_slot(u, &u->req_list[i]);
+                }
+            }
+        }
         break;
     default:
         trace_ufs_err_invalid_register_offset(offset);
@@ -1382,12 +1403,8 @@ static void ufs_mcq_sq_cleanup(UfsHc *u, uint8_t qid)
         }
 
         if (req) {
-            ufs_fault_inject_sq_cleanup(u, req);
-            if (req->sreq != NULL) {
-                SCSIRequest *sreq = req->sreq;
-                req->sreq = NULL;
-                scsi_req_cancel(sreq);
-            }
+            ufs_fault_inject_forget_req(u, req);
+            ufs_cancel_scsi_req(req);
             req->utrd.header.dword_2 = cpu_to_le32(
                 (le32_to_cpu(req->utrd.header.dword_2) & ~UFS_MASK_OCS) |
                 UFS_OCS_ABORTED);
@@ -2770,11 +2787,7 @@ void ufs_complete_req(UfsRequest *req, UfsReqResult req_result)
 
 static void ufs_clear_req(UfsRequest *req)
 {
-    if (req->sreq != NULL) {
-        SCSIRequest *sreq = req->sreq;
-        req->sreq = NULL;
-        scsi_req_cancel(sreq);
-    }
+    ufs_cancel_scsi_req(req);
 
     if (req->sg != NULL) {
         qemu_sglist_destroy(req->sg);
@@ -2815,8 +2828,8 @@ static void ufs_sendback_req(void *opaque)
             u->reg.is = FIELD_DP32(u->reg.is, IS, UTRCS, 1);
         }
 
-        u->reg.utrldbr &= ~(1 << slot);
-        u->reg.utrlcnr |= (1 << slot);
+        u->reg.utrldbr &= ~(1u << slot);
+        u->reg.utrlcnr |= (1u << slot);
 
         trace_ufs_sendback_req(req->slot);
 
