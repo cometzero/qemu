@@ -1,12 +1,13 @@
 /*
  * Bounded Zena SMCF MGI: DEN0108 sampling, interrupt and DMA protocols.
- * No sensor/AMU source is invented: monitor-valid defaults to zero.
+ * Cfg2 v2.3 connects test sensor inputs to the MGIs, as on the FVP.
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
 #include "qemu/bswap.h"
 #include "qemu/bitops.h"
 #include "qemu/module.h"
+#include "qemu/guest-random.h"
 #include "qemu/timer.h"
 #include "hw/arm/arm-security.h"
 #include "hw/misc/zena-smcf.h"
@@ -39,6 +40,7 @@ struct ZenaSMCF {
     uint64_t write_addr;
     uint32_t data[3], valid, sample_id;
     uint32_t input[3], input_valid;
+    bool test_source;
 };
 
 static void smcf_irq(ZenaSMCF *s)
@@ -105,8 +107,14 @@ static void smcf_sample(void *opaque)
     if (!(s->monitor & 1)) {
         smcf_error(s, 1); /* Sample on disabled monitor. */
     } else {
-        memcpy(s->data, s->input, sizeof(s->data));
         s->valid = s->input_valid & 1;
+        if (s->test_source && !s->valid) {
+            /* The FVP supplies twelve synthetic 8-bit sensor/AMU samples. */
+            qemu_guest_getrandom_nofail(s->data, sizeof(s->data));
+            s->valid = 1;
+        } else {
+            memcpy(s->data, s->input, sizeof(s->data));
+        }
         s->sample_id = 0x80000000 | ((s->sample_id + 1) & COUNT_MASK);
         s->irq_status |= IRQ_SAMPLE;
         if (s->write_enable) {
@@ -410,13 +418,15 @@ static void smcf_register_types(void)
 type_init(smcf_register_types)
 
 DeviceState *zena_smcf_create(Object *parent, const char *name,
-                              AddressSpace *dma_as, qemu_irq irq)
+                              AddressSpace *dma_as, qemu_irq irq,
+                              bool test_source)
 {
     DeviceState *dev = qdev_new(TYPE_ZENA_SMCF);
     ZenaSMCF *s = ZENA_SMCF(dev);
 
     g_assert(dma_as);
     s->dma_as = dma_as;
+    s->test_source = test_source;
     object_property_add_child(parent, name, OBJECT(dev));
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, irq);

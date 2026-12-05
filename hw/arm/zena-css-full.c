@@ -1008,7 +1008,7 @@ static void zena_full_init(MachineState *ms)
             g_autofree char *name = g_strdup_printf("smcf-mgi%u", i);
             DeviceState *smcf = zena_smcf_create(OBJECT(s), name,
                 i ? &s->ap_dma_as : &s->smd_dma_as,
-                zena_si_get_irq(s->si, irq));
+                zena_si_get_irq(s->si, irq), s->cfg2_v2_3);
             MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(smcf), 0);
 
             memory_region_add_subregion(get_system_memory(), base, mr);

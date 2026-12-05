@@ -116,9 +116,34 @@ static void periodic_and_error(void)
     qtest_quit(q);
 }
 
+static void cfg2_test_source(void)
+{
+    QTestState *q = qtest_init("-M zena-css-full,boot-mode=rse-rom,"
+                               "cfg2-v2-3=on -smp 10 -nodefaults -seed 1");
+    const uint64_t bases[] = { 0x20000d8100000ULL, MGI };
+
+    for (unsigned i = 0; i < G_N_ELEMENTS(bases); i++) {
+        uint64_t base = bases[i];
+
+        g_assert_cmphex(qtest_readl(q, base + 0xf00), ==, 0);
+        qtest_writel(q, base + 0x60, 1);
+        qtest_writel(q, base + 0x30, 1);
+        qtest_clock_step(q, 8);
+        g_assert_cmphex(qtest_readl(q, base + 0xf00), ==, 1);
+        g_assert_cmphex(qtest_readl(q, base + 0xf40), ==, 0x80000001);
+    }
+    set_input(q, "monitor-data0", 0x04030201);
+    set_input(q, "monitor-valid", 1);
+    qtest_writel(q, MGI + 0x30, 1);
+    qtest_clock_step(q, 8);
+    g_assert_cmphex(qtest_readl(q, MGI + 0x700), ==, 0x04030201);
+    qtest_quit(q);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
+    qtest_add_func("zena-smcf/cfg2-test-source", cfg2_test_source);
     qtest_add_func("zena-smcf/sample-dma", sample_dma);
     qtest_add_func("zena-smcf/periodic-error-reset", periodic_and_error);
     return g_test_run();

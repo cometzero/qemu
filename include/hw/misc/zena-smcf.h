@@ -11,6 +11,7 @@
  * One monitor, twelve packed 8-bit values. Frame 0 is 64 KiB, IRQ 0 is level.
  */
 DeviceState *zena_smcf_create(Object *parent, const char *name,
-                              AddressSpace *dma_as, qemu_irq irq);
+                              AddressSpace *dma_as, qemu_irq irq,
+                              bool test_source);
 
 #endif
