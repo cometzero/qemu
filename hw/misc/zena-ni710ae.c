@@ -18,12 +18,13 @@
 
 OBJECT_DECLARE_SIMPLE_TYPE(ZenaNI710AE, ZENA_NI710AE)
 #define TYPE_ZENA_NI_APU_FILTER "zena-ni710ae-apu-filter"
-#define NI_ADDRESS_SIZE (1ULL << 40)
+#define NI_ADDRESS_SIZE (1ULL << 52)
 
 typedef struct NIAPUFilter {
     IOMMUMemoryRegion iommu;
     ZenaNI710AE *ni;
     unsigned apu;
+    int output_secure; /* -1 uses incoming transaction attributes. */
     uint32_t node_id;
     int apuid; /* Immutable per path; -1 means the identity is unknown. */
     MemoryRegion blocked;
@@ -386,16 +387,153 @@ static const NIAPU mhu_apus[] = {
     { 0x05000, 16 },
 };
 
+/* Reset topology of the RSE-managed Cfg2 NI configuration frames. */
+static const NINode sysctrl_nodes[] = {
+    { 0x00000, 3, { 0, 1, 0x1000 } },
+    { 0x01000, 3, { 1, 1, 0x2000 } },
+    { 0x02000, 6, { 2, 4, 0x3000, 0x13000, 0x16000, 0x1a000 } },
+    { 0x03000, 16, { 3, 0xe, 0x4000, 0x5000, 0x6000, 0x7000, 0x8000, 0x9000,
+        0xa000, 0xb000, 0xc000, 0xd000, 0xe000, 0x10000, 0x11000, 0x12000 } },
+    { 0x04000, 10, { 4, 0x52 } },
+    { 0x05000, 10, { 0x10004, 0x52, [5] = 1 } },
+    { 0x06000, 10, { 5, 0x52 } },
+    { 0x07000, 10, { 0x10005, 0x52, [5] = 1 } },
+    { 0x08000, 10, { 0x20005, 0x52, [5] = 2 } },
+    { 0x09000, 10, { 0x30005, 0x52, [5] = 3 } },
+    { 0x0a000, 10, { 0x40005, 0x52, [5] = 4 } },
+    { 0x0b000, 10, { 0x50005, 0x52, [5] = 5 } },
+    { 0x0c000, 10, { 0x60005, 0x52, [5] = 6 } },
+    { 0x0d000, 10, { 0x70005, 0x52, [5] = 7 } },
+    { 0x0e000, 12, { 0x90005, 0x52, [5] = 9, [9] = 1, 0, 0xf000 } },
+    { 0x10000, 10, { 0xa0005, 0x52, [5] = 10 } },
+    { 0x11000, 10, { 0xb0005, 0x52, [5] = 11 } },
+    { 0x12000, 1, { 0x110006 } },
+    { 0x13000, 4, { 0x10003, 2, 0x14000, 0x15000 } },
+    { 0x14000, 10, { 0x20004, 0x52, [5] = 2 } },
+    { 0x15000, 1, { 0x120006 } },
+    { 0x16000, 4, { 0x20003, 2, 0x17000, 0x19000 } },
+    { 0x17000, 12, { 0x80005, 0x52, [5] = 8, [9] = 1, 0, 0x18000 } },
+    { 0x19000, 1, { 0x130006 } },
+    { 0x1a000, 4, { 0x30003, 2, 0x1b000, 0x1d000 } },
+    { 0x1b000, 12, { 0xc0009, 1, [5] = 12, [9] = 1, 0, 0x1c000 } },
+    { 0x1d000, 1, { 0x140006 } },
+};
+
+static const NIAPU sysctrl_apus[] = {
+    { 0x0f000, 8 },
+    { 0x18000, 8 },
+    { 0x1c000, 8 },
+};
+
+static const NINode peripheral_nodes[] = {
+    { 0x00000, 3, { 0, 1, 0x1000 } },
+    { 0x01000, 3, { 1, 1, 0x2000 } },
+    { 0x02000, 6, { 2, 4, 0x3000, 0x6000, 0xb000, 0xe000 } },
+    { 0x03000, 4, { 3, 2, 0x4000, 0x5000 } },
+    { 0x04000, 10, { 0x10009, 4, [5] = 1 } },
+    { 0x05000, 1, { 0x60006 } },
+    { 0x06000, 5, { 0x10003, 3, 0x7000, 0x9000, 0xa000 } },
+    { 0x07000, 12, { 0x10004, 0x52, [5] = 1, [9] = 1, 0, 0x8000 } },
+    { 0x09000, 10, { 5, 0x52 } },
+    { 0x0a000, 1, { 0x70006 } },
+    { 0x0b000, 4, { 0x20003, 2, 0xc000, 0xd000 } },
+    { 0x0c000, 10, { 4, 0x52 } },
+    { 0x0d000, 1, { 0x80006 } },
+    { 0x0e000, 4, { 0x30003, 2, 0xf000, 0x10000 } },
+    { 0x0f000, 10, { 0x20009, 5, [5] = 2 } },
+    { 0x10000, 1, { 0x90006 } },
+};
+
+static const NIAPU peripheral_apus[] = {
+    { 0x08000, 8 },
+};
+
+static const NINode dsu_nodes[] = {
+    { 0x00000, 3, { 0, 1, 0x1000 } },
+    { 0x01000, 3, { 1, 1, 0x2000 } },
+    { 0x02000, 6, { 2, 4, 0x3000, 0x6000, 0xf000, 0x12000 } },
+    { 0x03000, 4, { 3, 2, 0x4000, 0x5000 } },
+    { 0x04000, 10, { 0x20009, 2, [5] = 2 } },
+    { 0x05000, 1, { 0x80006 } },
+    { 0x06000, 7, { 0x10003, 5, 0x7000, 0x8000, 0xa000, 0xc000, 0xe000 } },
+    { 0x07000, 10, { 0x10004, 0x52, [5] = 1 } },
+    { 0x08000, 12, { 5, 0x52, [9] = 1, 0, 0x9000 } },
+    { 0x0a000, 12, { 0x10005, 0x52, [5] = 1, [9] = 1, 0, 0xb000 } },
+    { 0x0c000, 12, { 0x30009, 1, [5] = 3, [9] = 1, 0, 0xd000 } },
+    { 0x0e000, 1, { 0x90006 } },
+    { 0x0f000, 4, { 0x20003, 2, 0x10000, 0x11000 } },
+    { 0x10000, 10, { 0x20004, 0x52, [5] = 2 } },
+    { 0x11000, 1, { 0xa0006 } },
+    { 0x12000, 4, { 0x30003, 2, 0x13000, 0x14000 } },
+    { 0x13000, 10, { 4, 0x52 } },
+    { 0x14000, 1, { 0xb0006 } },
+};
+
+static const NIAPU dsu_apus[] = {
+    { 0x09000, 8 },
+    { 0x0b000, 8 },
+    { 0x0d000, 8 },
+};
+
+static const NINode smd_nodes[] = {
+    { 0x00000, 3, { 0, 1, 0x1000 } },
+    { 0x01000, 3, { 1, 1, 0x2000 } },
+    { 0x02000, 8, { 2, 6, 0x3000, 0x7000, 0xa000, 0x11000, 0x16000, 0x23000 } },
+    { 0x03000, 5, { 3, 3, 0x4000, 0x5000, 0x6000 } },
+    { 0x04000, 10, { 0x80009, 0xc, [5] = 8 } },
+    { 0x05000, 10, { 0xc0009, 9, [5] = 12 } },
+    { 0x06000, 1, { 0x150006 } },
+    { 0x07000, 4, { 0x10003, 2, 0x8000, 0x9000 } },
+    { 0x08000, 10, { 0xd0009, 3, [5] = 13 } },
+    { 0x09000, 1, { 0x160006 } },
+    { 0x0a000, 7, { 0x20003, 5, 0xb000, 0xd000, 0xe000, 0xf000, 0x10000 } },
+    { 0x0b000, 12, { 0x20004, 0x52, [5] = 2, [9] = 1, 0, 0xc000 } },
+    { 0x0d000, 10, { 0x10005, 0x52, [5] = 1 } },
+    { 0x0e000, 10, { 0x20005, 0x52, [5] = 2 } },
+    { 0x0f000, 10, { 0x90009, 0xa, [5] = 9 } },
+    { 0x10000, 1, { 0x170006 } },
+    { 0x11000, 5, { 0x30003, 3, 0x12000, 0x14000, 0x15000 } },
+    { 0x12000, 12, { 0x30004, 0x52, [5] = 3, [9] = 1, 0, 0x13000 } },
+    { 0x14000, 10, { 0x30005, 0x52, [5] = 3 } },
+    { 0x15000, 1, { 0x180006 } },
+    { 0x16000, 11, { 0x40003, 9, 0x17000, 0x18000, 0x19000, 0x1a000, 0x1c000,
+        0x1e000, 0x1f000, 0x21000, 0x22000 } },
+    { 0x17000, 10, { 4, 0x52 } },
+    { 0x18000, 10, { 0x10004, 0x52, [5] = 1 } },
+    { 0x19000, 10, { 0x50004, 0x52, [5] = 5 } },
+    { 0x1a000, 12, { 5, 0x52, [9] = 1, 0, 0x1b000 } },
+    { 0x1c000, 12, { 0x50005, 0x52, [5] = 5, [9] = 1, 0, 0x1d000 } },
+    { 0x1e000, 10, { 0x60005, 0x52, [5] = 6 } },
+    { 0x1f000, 12, { 0x70009, 1, [5] = 7, [9] = 1, 0, 0x20000 } },
+    { 0x21000, 10, { 0xb0009, 2, [5] = 11 } },
+    { 0x22000, 1, { 0x190006 } },
+    { 0x23000, 6, { 0x50003, 4, 0x24000, 0x26000, 0x28000, 0x29000 } },
+    { 0x24000, 12, { 0x40004, 0x52, [5] = 4, [9] = 1, 0, 0x25000 } },
+    { 0x26000, 12, { 0x40005, 0x52, [5] = 4, [9] = 1, 0, 0x27000 } },
+    { 0x28000, 10, { 0xa0009, 1, [5] = 10 } },
+    { 0x29000, 1, { 0x1a0006 } },
+};
+
+static const NIAPU smd_apus[] = {
+    { 0x0c000, 8 },
+    { 0x13000, 8 },
+    { 0x1b000, 8 },
+    { 0x1d000, 8 },
+    { 0x20000, 8 },
+    { 0x25000, 8 },
+    { 0x27000, 8 },
+};
+
 struct ZenaNI710AE {
     SysBusDevice parent_obj;
     MemoryRegion mmio;
     const NINode *nodes;
     const NIAPU *apus;
     unsigned num_nodes, num_apus;
+    uint8_t pid4;
     uint32_t region[8][32][6];
     uint32_t control[8];
-    NIAPUFilter filters[8];
-    unsigned num_filters;
+    GSList *filters;
     DeviceState *fmu;
 };
 
@@ -423,6 +561,9 @@ static IOMMUAccessFlags ni_permissions(NIAPUFilter *f, hwaddr addr, bool secure)
     uint32_t *r, permissions;
     IOMMUAccessFlags result = IOMMU_NONE;
 
+    if (f->output_secure >= 0) {
+        secure = f->output_secure;
+    }
     if (!(s->control[f->apu] & 1)) {
         return IOMMU_RW;
     }
@@ -485,9 +626,11 @@ static void ni_invalidate(ZenaNI710AE *s)
         .entry = { .addr_mask = NI_ADDRESS_SIZE - 1, .perm = IOMMU_NONE },
     };
 
-    for (unsigned f = 0; f < s->num_filters; f++) {
+    for (GSList *it = s->filters; it; it = it->next) {
+        NIAPUFilter *f = it->data;
+
         for (unsigned index = 0; index < 2; index++) {
-            memory_region_notify_iommu(&s->filters[f].iommu, index, event);
+            memory_region_notify_iommu(&f->iommu, index, event);
         }
     }
 }
@@ -626,6 +769,15 @@ static MemTxResult ni_read(void *opaque, hwaddr addr, uint64_t *value,
     if (!attrs.unspecified && !attrs.secure) {
         return MEMTX_ERROR;
     }
+    /* Peripheral and component identification registers in the global page. */
+    if (addr >= 0xfd0 && addr <= 0xffc) {
+        static const uint8_t id[] = {
+            0, 0, 0, 0, 0x3d, 0xb4, 0x1b, 0, 0x0d, 0xf0, 0x05, 0xb1,
+        };
+
+        *value = addr == 0xfd0 ? s->pid4 : id[(addr - 0xfd0) / 4];
+        return MEMTX_OK;
+    }
     node = ni_node(s, addr);
     if (node) {
         *value = node->value[(addr - node->offset) / 4];
@@ -658,7 +810,7 @@ static MemTxResult ni_write(void *opaque, hwaddr addr, uint64_t value,
     if (!attrs.unspecified && !attrs.secure) {
         return MEMTX_ERROR;
     }
-    if (ni_node(s, addr)) {
+    if ((addr >= 0xfd0 && addr <= 0xffc) || ni_node(s, addr)) {
         return MEMTX_OK; /* Read-only discovery. */
     }
     apu = ni_apu(s, addr);
@@ -758,10 +910,13 @@ static void ni_finalize(Object *obj)
 {
     ZenaNI710AE *s = ZENA_NI710AE(obj);
 
-    for (unsigned i = 0; i < s->num_filters; i++) {
-        address_space_destroy(&s->filters[i].downstream);
-        address_space_destroy(&s->filters[i].blocked_as);
+    for (GSList *it = s->filters; it; it = it->next) {
+        NIAPUFilter *f = it->data;
+
+        address_space_destroy(&f->downstream);
+        address_space_destroy(&f->blocked_as);
     }
+    g_slist_free_full(s->filters, g_free);
 }
 
 static void ni_filter_class_init(ObjectClass *oc, const void *data)
@@ -781,32 +936,22 @@ static const TypeInfo ni_filter_type = {
     .class_init = ni_filter_class_init,
 };
 
-MemoryRegion *zena_ni710ae_filter(DeviceState *dev, unsigned apu_offset,
-                                 MemoryRegion *downstream)
+MemoryRegion *zena_ni710ae_filter_id(DeviceState *dev, unsigned apu_offset,
+                                    MemoryRegion *downstream, int apuid,
+                                    int output_secure)
 {
     ZenaNI710AE *s = ZENA_NI710AE(dev);
     int apu = ni_apu(s, apu_offset);
     NIAPUFilter *f;
     g_autofree char *name = g_strdup_printf("apu-filter-%x", apu_offset);
 
-    g_assert(apu >= 0 && s->num_filters < ARRAY_SIZE(s->filters));
-    f = &s->filters[s->num_filters++];
+    g_assert(apu >= 0);
+    f = g_new0(NIAPUFilter, 1);
+    s->filters = g_slist_prepend(s->filters, f);
+    f->output_secure = output_secure;
     f->ni = s;
     f->apu = apu;
-    f->apuid = -1;
-    /*
-     * Installed Cfg2 primary NI: apu_subsystem_id="" assigns APUID zero to
-     * every xSNI. Bind only the confirmed CL0/CL1, DMA and shared-RAM paths.
-     * This is an FVP integration choice, not a silicon requester-ID mapping.
-     * Keeping identity immutable per filter also keeps its IOTLB independent
-     * of MemTxAttrs.requester_id, which does not carry an Arm APUID contract.
-     */
-    if (s->apus == primary_apus &&
-        (apu_offset == 0x5000 || apu_offset == 0x8000 ||
-         apu_offset == 0x20000 || apu_offset == 0x2e000 ||
-         apu_offset == 0x30000)) {
-        f->apuid = 0;
-    }
+    f->apuid = apuid;
     for (unsigned i = 0; i < s->num_nodes; i++) {
         if (s->nodes[i].words >= 12 &&
             s->nodes[i].value[11] == apu_offset) {
@@ -825,6 +970,28 @@ MemoryRegion *zena_ni710ae_filter(DeviceState *dev, unsigned apu_offset,
     f->blocked.disable_reentrancy_guard = true;
     address_space_init(&f->blocked_as, &f->blocked, "apu-blocked");
     return MEMORY_REGION(&f->iommu);
+}
+
+MemoryRegion *zena_ni710ae_filter(DeviceState *dev, unsigned apu_offset,
+                                 MemoryRegion *downstream)
+{
+    ZenaNI710AE *s = ZENA_NI710AE(dev);
+    int apuid = -1;
+
+    /*
+     * Installed Cfg2 primary NI: apu_subsystem_id="" assigns APUID zero to
+     * every xSNI. Bind only the confirmed CL0/CL1, DMA and shared-RAM paths.
+     * This is an FVP integration choice, not a silicon requester-ID mapping.
+     * Keeping identity immutable per filter also keeps its IOTLB independent
+     * of MemTxAttrs.requester_id, which does not carry an Arm APUID contract.
+     */
+    if (s->apus == primary_apus &&
+        (apu_offset == 0x5000 || apu_offset == 0x8000 ||
+         apu_offset == 0x20000 || apu_offset == 0x2e000 ||
+         apu_offset == 0x30000)) {
+        apuid = 0;
+    }
+    return zena_ni710ae_filter_id(dev, apu_offset, downstream, apuid, -1);
 }
 
 static const TypeInfo ni_type = {
@@ -851,18 +1018,28 @@ DeviceState *zena_ni710ae_create(Object *parent, const char *name,
         const NINode *nodes;
         const NIAPU *apus;
         unsigned num_nodes, num_apus;
+        uint8_t pid4;
     } profiles[] = {
         { primary_nodes, primary_apus,
-          ARRAY_SIZE(primary_nodes), ARRAY_SIZE(primary_apus) },
+          ARRAY_SIZE(primary_nodes), ARRAY_SIZE(primary_apus), 0x74 },
         { secondary_nodes, secondary_apus,
-          ARRAY_SIZE(secondary_nodes), ARRAY_SIZE(secondary_apus) },
+          ARRAY_SIZE(secondary_nodes), ARRAY_SIZE(secondary_apus), 0x44 },
         { mhu_nodes, mhu_apus,
-          ARRAY_SIZE(mhu_nodes), ARRAY_SIZE(mhu_apus) },
+          ARRAY_SIZE(mhu_nodes), ARRAY_SIZE(mhu_apus), 0x74 },
+        [ZENA_NI710AE_SYSCTRL] = { sysctrl_nodes, sysctrl_apus,
+          ARRAY_SIZE(sysctrl_nodes), ARRAY_SIZE(sysctrl_apus), 0x54 },
+        [ZENA_NI710AE_PERIPHERAL] = { peripheral_nodes, peripheral_apus,
+          ARRAY_SIZE(peripheral_nodes), ARRAY_SIZE(peripheral_apus), 0x54 },
+        [ZENA_NI710AE_DSU] = { dsu_nodes, dsu_apus,
+          ARRAY_SIZE(dsu_nodes), ARRAY_SIZE(dsu_apus), 0x54 },
+        [ZENA_NI710AE_SMD] = { smd_nodes, smd_apus,
+          ARRAY_SIZE(smd_nodes), ARRAY_SIZE(smd_apus), 0x74 },
     };
     DeviceState *dev = qdev_new(TYPE_ZENA_NI710AE);
     ZenaNI710AE *s = ZENA_NI710AE(dev);
 
     g_assert((unsigned)profile < ARRAY_SIZE(profiles));
+    s->pid4 = profiles[profile].pid4;
     s->nodes = profiles[profile].nodes;
     s->apus = profiles[profile].apus;
     s->num_nodes = profiles[profile].num_nodes;

@@ -29,6 +29,7 @@
 #include "hw/misc/zena-rse-atu.h"
 #include "hw/misc/zena-smcf.h"
 #include "hw/misc/zena-ap-sbist.h"
+#include "hw/misc/zena-ni710ae.h"
 #include "hw/misc/zena-ni710ae-fmu.h"
 #include "hw/misc/zena-rse-bootctrl.h"
 #include "hw/intc/arm-gic720ae-multiview.h"
@@ -49,10 +50,26 @@ OBJECT_DECLARE_SIMPLE_TYPE(ZenaFullState, ZENA_FULL_MACHINE)
 /* Model-specific SCP reset control in the existing secure SMD expansion. */
 #define ZENA_SMD_AP_UFS_RESET 0x1ff00
 
+/* A fabric ATU selects the output PAS before entering these NI ports. */
+typedef struct ZenaNIBus {
+    MemoryRegion root;
+    MemoryRegion passthrough;
+    MemoryRegion windows[4];
+} ZenaNIBus;
+
+typedef struct ZenaNIView {
+    ZenaNIBus peripheral;
+    ZenaNIBus smd;
+    AddressSpace as;
+} ZenaNIView;
+
 struct ZenaFullState {
     MachineState parent_obj;
     MemoryRegion si_root;
     MemoryRegion rse_root;
+    ZenaNIBus ap_cpu_bus;
+    ZenaNIView *ni_views;
+    DeviceState *ni[ZENA_NI710AE_SMD + 1];
     MemoryRegion ap_si_mailbox;
     MemoryRegion secure_uart_aliases[ZENA_PRIMECELL_ALIASES];
     MemoryRegion smd_pik;
@@ -572,6 +589,114 @@ static const MemoryRegionOps zena_nv_counter_ops = {
     .impl.max_access_size = 4,
 };
 
+static void zena_ni_bus_init(ZenaNIBus *bus, Object *parent,
+                             MemoryRegion *downstream)
+{
+    memory_region_init(&bus->root, parent, "cfg2-ni-bus", UINT64_MAX);
+    memory_region_init_alias(&bus->passthrough, parent, "cfg2-ni-downstream",
+                             downstream, 0, UINT64_MAX);
+    memory_region_add_subregion(&bus->root, 0, &bus->passthrough);
+}
+
+typedef struct ZenaNIWindow {
+    ZenaNI710AEProfile profile;
+    unsigned apu;
+    hwaddr base;
+    uint64_t size;
+} ZenaNIWindow;
+
+/* TF-M css-aspen/ni_710ae_nci_apu_config.c, addresses on the target NI. */
+static const ZenaNIWindow peripheral_windows[] = {
+    { ZENA_NI710AE_SYSCTRL, 0x18000, 0x20000000, 0x8000000 },
+    { ZENA_NI710AE_PERIPHERAL, 0x8000, 0, 0x8000000 },
+    { ZENA_NI710AE_PERIPHERAL, 0x8000, 0x1a400000, 0xb0000 },
+    { ZENA_NI710AE_PERIPHERAL, 0x8000, 0x1a800000, 0x70000 },
+};
+
+static const ZenaNIWindow smd_windows[] = {
+    { ZENA_NI710AE_SMD, 0x1b000, 0, 0x100000000ULL },
+    { ZENA_NI710AE_SMD, 0x1b000, 0x140000000ULL, 0xec0000000ULL },
+    { ZENA_NI710AE_SMD, 0x27000, 0x20000d8000000ULL, 0x8000000 },
+    { ZENA_NI710AE_SMD, 0x1d000, 0x2000060000000ULL, MiB },
+};
+
+static void zena_ni_bus_map(ZenaFullState *s, ZenaNIBus *bus,
+                            MemoryRegion *downstream, int apuid, int secure,
+                            const ZenaNIWindow *windows, unsigned count)
+{
+    MemoryRegion *filter = NULL;
+
+    assert(count <= ARRAY_SIZE(bus->windows));
+    for (unsigned i = 0; i < count; i++) {
+        const ZenaNIWindow *w = &windows[i];
+
+        if (i == 0 || w->apu != windows[i - 1].apu ||
+            w->profile != windows[i - 1].profile) {
+            filter = zena_ni710ae_filter_id(s->ni[w->profile], w->apu,
+                                            downstream, apuid, secure);
+        }
+        memory_region_init_alias(&bus->windows[i], OBJECT(s), "cfg2-ni-window",
+                                 filter, w->base, w->size);
+        memory_region_add_subregion_overlap(&bus->root, w->base,
+                                            &bus->windows[i], 1);
+    }
+}
+
+static void zena_full_create_host_ni(ZenaFullState *s)
+{
+    static const struct {
+        const char *name;
+        hwaddr base;
+        ZenaNI710AEProfile profile;
+    } nodes[] = {
+        { "ni-sysctrl", 0x11000000, ZENA_NI710AE_SYSCTRL },
+        { "ni-peripheral", 0x12000000, ZENA_NI710AE_PERIPHERAL },
+        { "ni-dsu0", 0x140e20000ULL, ZENA_NI710AE_DSU },
+        { "ni-dsu1", 0x144e20000ULL, ZENA_NI710AE_DSU },
+        { "ni-dsu2", 0x148e20000ULL, ZENA_NI710AE_DSU },
+        { "ni-dsu3", 0x14ce20000ULL, ZENA_NI710AE_DSU },
+        { "ni-smd", 0x20000d3020000ULL, ZENA_NI710AE_SMD },
+    };
+
+    static const int master_id[ZENA_MASTER_COUNT] = {
+        [ZENA_MASTER_AP] = 0, [ZENA_MASTER_SMB_EXP] = 16,
+        [ZENA_MASTER_SI] = 32, [ZENA_MASTER_RSE] = 62,
+    };
+
+    for (unsigned i = 0; i < ARRAY_SIZE(nodes); i++) {
+        DeviceState *dev = zena_ni710ae_create(OBJECT(s), nodes[i].name,
+                                               nodes[i].profile);
+        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 0);
+
+        s->ni[nodes[i].profile] = dev;
+        memory_region_add_subregion(get_system_memory(), nodes[i].base, mr);
+        zena_fabric_export(s->fabric, nodes[i].name, nodes[i].base,
+                           get_system_memory(), nodes[i].base,
+                           memory_region_size(mr), ZENA_FABRIC_SECURE);
+    }
+    zena_ni_bus_map(s, &s->ap_cpu_bus, get_system_memory(), 0, -1,
+                    peripheral_windows, ARRAY_SIZE(peripheral_windows));
+    s->ni_views = g_new0(ZenaNIView, ZENA_MASTER_COUNT * 4);
+    for (unsigned m = 0; m < ZENA_MASTER_COUNT; m++) {
+        for (unsigned i = 0; i < 4; i++) {
+            ZenaNIView *view = &s->ni_views[m * 4 + i];
+            bool secure = i < 2;
+            MemoryRegion *downstream = zena_fabric_as(s->fabric, m, secure,
+                                                       i & 1)->root;
+
+            zena_ni_bus_init(&view->peripheral, OBJECT(s), downstream);
+            zena_ni_bus_map(s, &view->peripheral, downstream, master_id[m],
+                            secure, peripheral_windows,
+                            ARRAY_SIZE(peripheral_windows));
+            zena_ni_bus_init(&view->smd, OBJECT(s), &view->peripheral.root);
+            zena_ni_bus_map(s, &view->smd, &view->peripheral.root, master_id[m],
+                            secure, smd_windows, ARRAY_SIZE(smd_windows));
+            address_space_init(&view->as, &view->smd.root, "cfg2-atu-output");
+            zena_fabric_set_master_as(s->fabric, m, i, &view->as);
+        }
+    }
+}
+
 static void zena_full_init(MachineState *ms)
 {
     ZenaFullState *s = ZENA_FULL_MACHINE(ms);
@@ -634,8 +759,12 @@ static void zena_full_init(MachineState *ms)
     memory_region_init(&s->si_root, OBJECT(s), "zena-full.si", 1ULL << 40);
     memory_region_init(&s->rse_root, OBJECT(s), "zena-full.rse", 1ULL << 32);
 
+    if (s->cfg2_v2_3) {
+        zena_ni_bus_init(&s->ap_cpu_bus, OBJECT(s), get_system_memory());
+    }
     s->ap = zena_ap_create(ms, s->ap_root, get_system_memory(), nap, 0, true,
-                           !s->rom_boot);
+                           !s->rom_boot, s->cfg2_v2_3 ? &s->ap_cpu_bus.root :
+                           get_system_memory());
     if (s->ap_ufs) {
         s->ap_ufs_reset = zena_ap_create_ufs(s->ap);
     }
@@ -668,6 +797,7 @@ static void zena_full_init(MachineState *ms)
         uint64_t high_size = s->cfg2_v2_3 ? 22 * GiB : 2 * GiB;
 
         if (s->cfg2_v2_3) {
+            zena_full_create_host_ni(s);
             object_register_sugar_prop(TYPE_ZENA_RSE_BOOTCTRL, "dma-boot",
                                        "on", false);
             object_register_sugar_prop(TYPE_ZENA_RSE_BOOTCTRL,
@@ -840,13 +970,15 @@ static void zena_full_init(MachineState *ms)
         zena_host_atu_create(OBJECT(s), "ap-atu", get_system_memory(),
                               0x40000000, 256 * MiB, s->fabric,
                               0x20000d0080000ULL,
-                              zena_rse_get_irq(s->rse, 146), s->cfg2_v2_3);
+                              zena_rse_get_irq(s->rse, 146), s->cfg2_v2_3,
+                              ZENA_MASTER_AP);
         address_space_init(&s->ap_dma_as, get_system_memory(), "ap-smcf-dma");
         memory_region_init(&s->smd_dma_root, OBJECT(s), "smd-expansion-dma",
                            1ULL << 32);
         zena_host_atu_create(OBJECT(s), "smd-expansion-atu", &s->smd_dma_root,
                               0, 1ULL << 32, s->fabric, 0x20000d0070000ULL,
-                              zena_rse_get_irq(s->rse, 145), s->cfg2_v2_3);
+                              zena_rse_get_irq(s->rse, 145), s->cfg2_v2_3,
+                              ZENA_MASTER_SMB_EXP);
         address_space_init(&s->smd_dma_as, &s->smd_dma_root, "smd-smcf-dma");
         for (unsigned i = 0; i < 5; i++) {
             hwaddr base = i ? 0x140200000ULL + (i - 1) * 0x4000000 :
@@ -921,6 +1053,10 @@ static void zena_full_init(MachineState *ms)
             DeviceState *parent_fmu = DEVICE(object_resolve_path_component(
                 OBJECT(s->si), "fmu1"));
 
+            if (s->cfg2_v2_3 && (i == 4 || i == 5)) {
+                zena_ni710ae_set_fmu(s->ni[i == 4 ? ZENA_NI710AE_SYSCTRL :
+                                                   ZENA_NI710AE_SMD], fmu);
+            }
             memory_region_add_subregion(get_system_memory(), base,
                 sysbus_mmio_get_region(SYS_BUS_DEVICE(fmu), 0));
             zena_fabric_export(s->fabric, name, base, get_system_memory(),
@@ -1072,6 +1208,12 @@ static void zena_full_finalize(Object *obj)
 {
     ZenaFullState *s = ZENA_FULL_MACHINE(obj);
 
+    if (s->ni_views) {
+        for (unsigned i = 0; i < ZENA_MASTER_COUNT * 4; i++) {
+            address_space_destroy(&s->ni_views[i].as);
+        }
+        g_free(s->ni_views);
+    }
     if (s->counter) {
         notifier_remove(&s->counter_notifier);
         object_unref(OBJECT(s->counter));

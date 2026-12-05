@@ -15,7 +15,18 @@ typedef struct ZenaFabric ZenaFabric;
  * Separate downstream views apply ATU output security/privilege attributes.
  */
 ZenaFabric *zena_fabric_create(Object *parent);
-AddressSpace *zena_fabric_as(ZenaFabric *s, bool secure, bool user);
+typedef enum ZenaFabricMaster {
+    ZENA_MASTER_AP,
+    ZENA_MASTER_SMB_EXP,
+    ZENA_MASTER_SI,
+    ZENA_MASTER_RSE,
+    ZENA_MASTER_COUNT,
+} ZenaFabricMaster;
+
+AddressSpace *zena_fabric_as(ZenaFabric *s, ZenaFabricMaster master,
+                             bool secure, bool user);
+void zena_fabric_set_master_as(ZenaFabric *s, ZenaFabricMaster master,
+                               unsigned view, AddressSpace *as);
 
 /*
  * Export a contiguous portion of one leaf RAM/MMIO region. Containers and

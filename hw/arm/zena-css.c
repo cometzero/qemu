@@ -222,14 +222,13 @@ static void zena_create_fdt(ZenaAPDomain *s)
                           ZENA_PMU_INTID - 16, GIC_FDT_IRQ_FLAGS_LEVEL_HI);
 }
 
-static void zena_create_cpus(ZenaAPDomain *s)
+static void zena_create_cpus(ZenaAPDomain *s, MemoryRegion *sysmem)
 {
     MachineState *ms = s->ms;
     const CPUArchIdList *ids =
         MACHINE_GET_CLASS(ms)->possible_cpu_arch_ids(ms);
     DeviceState *dsu[ZENA_MAX_CLUSTERS];
     DeviceState *clusters[ZENA_MAX_CLUSTERS] = {};
-    MemoryRegion *sysmem = s->root;
     void *fdt = ms->fdt;
 
     for (unsigned i = 0; i < (s->ncpu / ZENA_CORES_PER_CLUSTER); i++) {
@@ -674,7 +673,7 @@ static void *zena_get_dtb(const struct arm_boot_info *info, int *size)
 ZenaAPDomain *zena_ap_create(MachineState *ms, Object *parent,
                             MemoryRegion *root, unsigned ncpu,
                             unsigned serial_index, bool clusters,
-                            bool direct_boot)
+                            bool direct_boot, MemoryRegion *cpu_memory)
 {
     ZenaAPDomain *s = g_new0(ZenaAPDomain, 1);
     DeviceState *cmn = qdev_new(TYPE_ARM_CMN_S3);
@@ -688,7 +687,7 @@ ZenaAPDomain *zena_ap_create(MachineState *ms, Object *parent,
     s->clusters = clusters;
     memory_region_add_subregion(root, ZENA_RAM_BASE, ms->ram);
     zena_create_fdt(s);
-    zena_create_cpus(s);
+    zena_create_cpus(s, cpu_memory);
     zena_create_gic(s, direct_boot);
     zena_create_pcie(s);
     object_property_add_child(parent, "cmn", OBJECT(cmn));
@@ -772,7 +771,7 @@ static void zena_init(MachineState *ms)
     migrate_add_blocker(&s->migration_blocker, &error_fatal);
 
     s->ap = zena_ap_create(ms, OBJECT(s), get_system_memory(), ms->smp.cpus,
-                            0, false, true);
+                            0, false, true, get_system_memory());
     if (s->power_control) {
         zena_css_power_create(ms, OBJECT(s), get_system_memory(),
                               s->ap->gic, ms->smp.cpus);

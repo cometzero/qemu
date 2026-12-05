@@ -24,6 +24,6 @@ void zena_si_atu_create(Object *parent, MemoryRegion *si_root,
 void zena_host_atu_create(Object *parent, const char *name, MemoryRegion *root,
                           hwaddr base, uint64_t size, ZenaFabric *fabric,
                           hwaddr config_phys, qemu_irq irq,
-                          bool secure_user_config);
+                          bool secure_user_config, ZenaFabricMaster master);
 
 #endif

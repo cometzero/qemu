@@ -42,6 +42,20 @@ static void walk(QTestState *q, uint64_t base, unsigned offset,
     }
 }
 
+static void check_discovery(QTestState *q, uint64_t base, unsigned node_count,
+                            unsigned apu_count)
+{
+    unsigned nodes = 0, apus = 0;
+    uint64_t visited = 0;
+
+    g_assert_cmphex(qtest_readl(q, base + 0xfe0), ==, 0x3d);
+    walk(q, base, 0, &visited, &nodes, &apus);
+    g_assert_cmpuint(nodes, ==, node_count);
+    g_assert_cmpuint(apus, ==, apu_count);
+    qtest_writel(q, base + 8, UINT32_MAX);
+    g_assert_cmphex(qtest_readl(q, base + 8), ==, 0x1000);
+}
+
 static void discovery(void)
 {
     QTestState *q = qtest_init("-M zena-css-si -nodefaults");
@@ -53,18 +67,26 @@ static void discovery(void)
     };
 
     for (unsigned i = 0; i < ARRAY_SIZE(expected); i++) {
-        unsigned nodes = 0, apus = 0;
-        uint64_t visited = 0;
-
-        walk(q, expected[i].base, 0, &visited, &nodes, &apus);
-        g_assert_cmpuint(nodes, ==, expected[i].nodes);
-        g_assert_cmpuint(apus, ==, expected[i].apus);
-        qtest_writel(q, expected[i].base + 8, UINT32_MAX);
-        g_assert_cmphex(qtest_readl(q, expected[i].base + 8), ==, 0x1000);
+        check_discovery(q, expected[i].base, expected[i].nodes,
+                        expected[i].apus);
     }
     /* Actual node IDs are not synthetic array indices. */
     g_assert_cmphex(qtest_readl(q, PRIMARY + 0xc000), ==, 0x160009);
     g_assert_cmphex(qtest_readl(q, MHU + 0x6000), ==, 0x110006);
+    qtest_quit(q);
+}
+
+static void cfg2_v23_discovery(void)
+{
+    QTestState *q = qtest_init("-M zena-css-full,boot-mode=rse-rom,"
+                               "cfg2-v2-3=on -smp 10 -nodefaults");
+
+    check_discovery(q, 0x11000000, 27, 3);
+    check_discovery(q, 0x12000000, 16, 1);
+    for (unsigned i = 0; i < 4; i++) {
+        check_discovery(q, 0x140e20000ULL + i * 0x4000000, 18, 3);
+    }
+    check_discovery(q, 0x20000d3020000ULL, 35, 7);
     qtest_quit(q);
 }
 
@@ -340,6 +362,7 @@ int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("zena-ni710ae/discovery", discovery);
+    qtest_add_func("zena-ni710ae/cfg2-v23-discovery", cfg2_v23_discovery);
     qtest_add_func("zena-ni710ae/apu-config-lock-reset", apu_config);
     qtest_add_func("zena-ni710ae/shared-sram-enforcement", shared_sram);
     qtest_add_func("zena-ni710ae/apuid-entities", apuid_entities);

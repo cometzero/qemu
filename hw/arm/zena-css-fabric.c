@@ -35,6 +35,7 @@ struct ZenaFabric {
     Object parent_obj;
     MemoryRegion root[FABRIC_VIEWS];
     AddressSpace as[FABRIC_VIEWS];
+    AddressSpace *master_as[ZENA_MASTER_COUNT][FABRIC_VIEWS];
     bool initialized;
 };
 
@@ -106,9 +107,20 @@ ZenaFabric *zena_fabric_create(Object *parent)
     return s;
 }
 
-AddressSpace *zena_fabric_as(ZenaFabric *s, bool secure, bool user)
+AddressSpace *zena_fabric_as(ZenaFabric *s, ZenaFabricMaster master,
+                             bool secure, bool user)
 {
-    return &s->as[(secure ? 0 : 2) | user];
+    unsigned view = (secure ? 0 : 2) | user;
+    AddressSpace *as = s->master_as[master][view];
+
+    return as ? as : &s->as[view];
+}
+
+void zena_fabric_set_master_as(ZenaFabric *s, ZenaFabricMaster master,
+                               unsigned view, AddressSpace *as)
+{
+    assert(!s->master_as[master][view]);
+    s->master_as[master][view] = as;
 }
 
 void zena_fabric_export(ZenaFabric *s, const char *name, hwaddr physical,

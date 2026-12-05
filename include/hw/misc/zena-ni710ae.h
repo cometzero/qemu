@@ -10,6 +10,10 @@ typedef enum ZenaNI710AEProfile {
     ZENA_NI710AE_PRIMARY,
     ZENA_NI710AE_SECONDARY,
     ZENA_NI710AE_MHU,
+    ZENA_NI710AE_SYSCTRL,
+    ZENA_NI710AE_PERIPHERAL,
+    ZENA_NI710AE_DSU,
+    ZENA_NI710AE_SMD,
 } ZenaNI710AEProfile;
 
 /* Frame 0 is 1 MiB. */
@@ -25,6 +29,11 @@ DeviceState *zena_ni710ae_create(Object *parent, const char *name,
  */
 MemoryRegion *zena_ni710ae_filter(DeviceState *dev, unsigned apu_offset,
                                  MemoryRegion *downstream);
+
+/* Attach a port whose requester ID is wired by the board. */
+MemoryRegion *zena_ni710ae_filter_id(DeviceState *dev, unsigned apu_offset,
+                                    MemoryRegion *downstream, int apuid,
+                                    int output_secure);
 
 /*
  * Transaction-dispatched version for bounded leaf exports. The caller maps

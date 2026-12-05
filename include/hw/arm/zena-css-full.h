@@ -23,7 +23,7 @@ void zena_ap_map_primecell(MemoryRegion *root, Object *owner,
 ZenaAPDomain *zena_ap_create(MachineState *ms, Object *parent,
                             MemoryRegion *root, unsigned ncpu,
                             unsigned serial_index, bool clusters,
-                            bool direct_boot);
+                            bool direct_boot, MemoryRegion *cpu_memory);
 qemu_irq zena_ap_create_ufs(ZenaAPDomain *s);
 void zena_ap_load_kernel(ZenaAPDomain *s);
 void zena_ap_destroy(ZenaAPDomain *s);

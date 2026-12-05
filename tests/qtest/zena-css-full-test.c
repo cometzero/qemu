@@ -866,6 +866,59 @@ static void test_rom_topology(void)
     qtest_quit(qts);
 }
 
+static void test_cfg2_ap_ni(void)
+{
+    g_autoptr(GString) args = g_string_new("-M zena-css-full,boot-mode=rse-rom,"
+                                           "cfg2-v2-3=on -smp 10 -nodefaults");
+    const uint64_t ram = 0x180000, peripheral = 0x12008000;
+    const uint64_t gic = 0x20800004, sysctrl = 0x11018000;
+    const uint64_t smd = 0x20000d303b000ULL;
+    const uint32_t pcma = 0xd0000000;
+    QTestState *q;
+    uint32_t typer;
+
+    add_atu_page(args, 0, 0x31000000, pcma, ram);
+    q = qtest_init(args->str);
+    for (unsigned i = 0; i < 6; i++) {
+        g_autofree char *path = g_strdup_printf("/machine/peripheral/atu0-%u",
+                                                i);
+
+        qtest_qom_set_bool(q, path, "realized", false);
+        qtest_qom_set_bool(q, path, "realized", true);
+    }
+    qtest_system_reset(q);
+    typer = cpu_read(q, 0, gic);
+    qtest_writel(q, ram, 0x12345678);
+    g_assert_cmphex(cpu_read(q, 0, ram), ==, 0x12345678);
+    g_assert_cmphex(typer, !=, 0);
+
+    /* Permit only requester 62 (RSE), then change it to requester 0 (AP). */
+    qtest_writel(q, peripheral, ram | 1);
+    qtest_writel(q, peripheral + 8, ram | 1);
+    qtest_writel(q, peripheral + 16, 0xf3e);
+    qtest_writel(q, peripheral + 0xff8, 1);
+    g_assert_cmphex(cpu_read(q, 0, ram), ==, 0);
+    qtest_writel(q, peripheral + 16, 0xf00);
+    g_assert_cmphex(cpu_read(q, 0, ram), ==, 0x12345678);
+
+    /* SI PCMA enters the same peripheral through the SMD AP expansion. */
+    g_assert_cmphex(si_read(q, pcma), ==, 0);
+    qtest_writel(q, peripheral + 16, 0xf20);
+    g_assert_cmphex(si_read(q, pcma), ==, 0x12345678);
+    qtest_writel(q, smd + 0xff8, 1);
+    g_assert_cmphex(si_read(q, pcma), ==, 0);
+    qtest_writel(q, smd, ram | 1);
+    qtest_writel(q, smd + 8, ram | 1);
+    qtest_writel(q, smd + 16, 0xa20);
+    g_assert_cmphex(si_read(q, pcma), ==, 0x12345678);
+
+    qtest_writel(q, sysctrl + 0xff8, 1);
+    g_assert_cmphex(cpu_read(q, 0, gic), ==, 0);
+    qtest_system_reset(q);
+    g_assert_cmphex(cpu_read(q, 0, gic), ==, typer);
+    qtest_quit(q);
+}
+
 static void test_cfg2_v2_3(gconstpointer opaque)
 {
     unsigned ncpu = GPOINTER_TO_UINT(opaque);
@@ -1048,6 +1101,7 @@ int main(int argc, char **argv)
     qtest_add_func("zena-css-full/rom-watchdog", test_rom_watchdog);
     qtest_add_func("zena-css-full/ap-gic-fmu", test_ap_gic_fmu);
     qtest_add_func("zena-css-full/rom-mhu", test_rom_mhu);
+    qtest_add_func("zena-css-full/cfg2-v2-3/ap-ni", test_cfg2_ap_ni);
     qtest_add_func("zena-css-full/cfg2-v2-3/mhu", test_rom_mhu_tze);
     qtest_add_func("zena-css-full/cfg2-v2-3/systop-ppu", test_rom_systop_ppu);
     qtest_add_func("zena-css-full/rom-rse-mhu", test_rom_rse_mhu);
