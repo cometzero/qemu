@@ -761,6 +761,30 @@ static void test_rom_topology(void)
     qtest_quit(qts);
 }
 
+static void test_cfg2_v2_3(gconstpointer opaque)
+{
+    unsigned ncpu = GPOINTER_TO_UINT(opaque);
+    QTestState *q = qtest_initf("-M zena-css-full,boot-mode=rse-rom,"
+                                "cfg2-v2-3=on -smp %u -nodefaults",
+                                ncpu);
+    const uint64_t high = 0x880000000ULL;
+    const uint64_t end = 0xe00000000ULL;
+
+    qtest_writel(q, 0x80000000, 1);
+    qtest_writel(q, high, 2);
+    qtest_writel(q, end - 4, 3);
+    qtest_writel(q, end, 4);
+    qtest_writel(q, 0x20000000000ULL, 5);
+    g_assert_cmphex(qtest_readl(q, 0x80000000), ==, 1);
+    g_assert_cmphex(qtest_readl(q, high), ==, 2);
+    g_assert_cmphex(qtest_readl(q, end - 4), ==, 3);
+    g_assert_cmphex(qtest_readl(q, end), ==, 0);
+    g_assert_cmphex(qtest_readl(q, 0x20000000000ULL), ==, 0);
+    g_assert_cmpuint(get_uint(q, "/machine/rse/bootctrl",
+                              "sam-event-counters"), ==, 4);
+    qtest_quit(q);
+}
+
 static void test_atu_fault_routing(void)
 {
     QTestState *q = qtest_init("-M zena-css-full,boot-mode=rse-rom "
@@ -832,6 +856,8 @@ typedef struct InvalidArgs {
 } InvalidArgs;
 
 static const InvalidArgs invalid_args[] = {
+    { "cfg2-v2-3-runtime", "-M", "zena-css-full,cfg2-v2-3=on",
+      "requires boot-mode=rse-rom" },
     { "standalone-ap-ufs", "-M", "zena-css,ap-ufs=on",
       "Property 'zena-css-machine.ap-ufs' not found" },
     { "ufs-unipro-version", "-global", "sysbus-ufs.unipro-version=0x300",
@@ -901,6 +927,10 @@ int main(int argc, char **argv)
     qtest_add_func("zena-css-full/atu-fault-routing", test_atu_fault_routing);
     qtest_add_func("zena-css-full/persistent-flash", test_persistent_flash);
     qtest_add_func("zena-css-full/rom-topology", test_rom_topology);
+    qtest_add_data_func("zena-css-full/cfg2-v2-3/ap4", GUINT_TO_POINTER(10),
+                        test_cfg2_v2_3);
+    qtest_add_data_func("zena-css-full/cfg2-v2-3/ap16", GUINT_TO_POINTER(22),
+                        test_cfg2_v2_3);
     qtest_add_func("zena-css-full/rom-watchdog", test_rom_watchdog);
     qtest_add_func("zena-css-full/ap-gic-fmu", test_ap_gic_fmu);
     qtest_add_func("zena-css-full/rom-mhu", test_rom_mhu);

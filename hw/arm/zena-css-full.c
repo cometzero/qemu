@@ -30,9 +30,11 @@
 #include "hw/misc/zena-smcf.h"
 #include "hw/misc/zena-ap-sbist.h"
 #include "hw/misc/zena-ni710ae-fmu.h"
+#include "hw/misc/zena-rse-bootctrl.h"
 #include "hw/intc/arm-gic720ae-multiview.h"
 #include "hw/intc/arm-gic720ae-fmu.h"
 #include "migration/blocker.h"
+#include "qom/compat-properties.h"
 #include "system/address-spaces.h"
 #include "system/qtest.h"
 #include "system/reset.h"
@@ -79,6 +81,7 @@ struct ZenaFullState {
     Notifier counter_notifier;
     SBSA_GWDTState *ap_watchdog[2];
     bool rom_boot;
+    bool cfg2_v2_3;
     bool ap_ufs;
     bool ap_ufs_reset_held;
     qemu_irq ap_ufs_reset;
@@ -583,6 +586,10 @@ static void zena_full_init(MachineState *ms)
         error_report("zena-css-full requires 2 GiB AP RAM without hotplug");
         exit(1);
     }
+    if (s->cfg2_v2_3 && !s->rom_boot) {
+        error_report("cfg2-v2-3 requires boot-mode=rse-rom");
+        exit(1);
+    }
     if ((!s->rom_boot && (s->ap_flash_drive || s->rse_flash_drive ||
                          s->rse_otp_output)) ||
         (s->ap_flash && s->ap_flash_drive) ||
@@ -655,6 +662,17 @@ static void zena_full_init(MachineState *ms)
         DeviceState *flash = qdev_new(TYPE_PFLASH_CFI01);
         DeviceState *uart = qdev_new(TYPE_PL011);
         MemoryRegion *flash_mr;
+        hwaddr high_base = s->cfg2_v2_3 ? 0x880000000ULL : 0x20000000000ULL;
+        uint64_t high_size = s->cfg2_v2_3 ? 22 * GiB : 2 * GiB;
+
+        if (s->cfg2_v2_3) {
+            object_register_sugar_prop(TYPE_ZENA_RSE_BOOTCTRL, "dma-boot",
+                                       "on", false);
+            object_register_sugar_prop(TYPE_ZENA_RSE_BOOTCTRL,
+                                       "fvp-secure-unprivileged", "on", false);
+            object_register_sugar_prop(TYPE_ZENA_RSE_BOOTCTRL,
+                                       "sam-event-counters", "4", false);
+        }
 
         object_property_add_child(OBJECT(s), "ap-secure-uart", OBJECT(uart));
         qdev_prop_set_chr(uart, "chardev", serial_hd(4));
@@ -711,11 +729,11 @@ static void zena_full_init(MachineState *ms)
                            get_system_memory(), 0x2000060000000ULL, MiB,
                            ZENA_FABRIC_SECURE);
         memory_region_init_ram_flags_nomigrate(&s->ap_high_ram, OBJECT(s),
-            "ap-high-dram", 2 * GiB, 0, &error_fatal);
-        memory_region_add_subregion(get_system_memory(), 0x20000000000ULL,
+            "ap-high-dram", high_size, 0, &error_fatal);
+        memory_region_add_subregion(get_system_memory(), high_base,
                                     &s->ap_high_ram);
-        zena_fabric_export(s->fabric, "ap-high-dram", 0x20000000000ULL,
-                           get_system_memory(), 0x20000000000ULL, 2 * GiB,
+        zena_fabric_export(s->fabric, "ap-high-dram", high_base,
+                           get_system_memory(), high_base, high_size,
                            ZENA_FABRIC_SECURE | ZENA_FABRIC_NONSECURE);
         object_property_add_child(OBJECT(s), "ap-boot-flash", OBJECT(flash));
         qdev_prop_set_uint32(flash, "num-blocks", 512);
@@ -985,6 +1003,22 @@ static void zena_full_set_ap_ufs(Object *obj, bool value, Error **errp)
     s->ap_ufs = value;
 }
 
+static bool zena_full_get_cfg2_v2_3(Object *obj, Error **errp)
+{
+    return ZENA_FULL_MACHINE(obj)->cfg2_v2_3;
+}
+
+static void zena_full_set_cfg2_v2_3(Object *obj, bool value, Error **errp)
+{
+    ZenaFullState *s = ZENA_FULL_MACHINE(obj);
+
+    if (s->ap) {
+        error_setg(errp, "cfg2-v2-3 must be set before machine initialization");
+        return;
+    }
+    s->cfg2_v2_3 = value;
+}
+
 static void zena_full_set_mode(Object *obj, const char *value, Error **errp)
 {
     if (strcmp(value, "integrated-runtime") && strcmp(value, "rse-rom")) {
@@ -1082,6 +1116,10 @@ static void zena_full_class_init(ObjectClass *oc, const void *data)
     mc->cpu_index_to_instance_props = zena_full_cpu_props;
     object_class_property_add_str(oc, "boot-mode", zena_full_get_mode,
                                    zena_full_set_mode);
+    object_class_property_add_bool(oc, "cfg2-v2-3", zena_full_get_cfg2_v2_3,
+                                   zena_full_set_cfg2_v2_3);
+    object_class_property_set_description(oc, "cfg2-v2-3",
+        "Use the Zena CSS v2.3 cfg2 ROM boot and memory map");
     object_class_property_add_bool(oc, "ap-ufs", zena_full_get_ap_ufs,
                                    zena_full_set_ap_ufs);
     object_class_property_set_description(oc, "ap-ufs",
