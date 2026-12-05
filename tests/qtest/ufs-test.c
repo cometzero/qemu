@@ -2887,6 +2887,19 @@ static void ufs_test_fault_injection_legacy(void *obj, void *data,
     ufs_exit(ufs, alloc);
 }
 
+static uint32_t ufs_tmr_response(QUfs *ufs, uint64_t base, uint8_t func,
+                                 uint8_t lun, uint8_t tag)
+{
+    UtpTaskReqDesc desc;
+
+    ufs_send_tmr(ufs, base, 0, func, lun, tag, &desc);
+    g_assert_cmpuint(le32_to_cpu(desc.header.dword_2) & UFS_MASK_OCS, ==,
+                     UFS_OCS_SUCCESS);
+    g_assert_cmpuint(desc.upiu_rsp.rsp_header.trans_type, ==,
+                     UFS_UPIU_TRANSACTION_TASK_RSP);
+    return be32_to_cpu(desc.upiu_rsp.output_param1);
+}
+
 static void ufs_check_unit_ready(QUfs *ufs, uint8_t lun, uint8_t status)
 {
     const uint8_t cdb[UFS_CDB_SIZE] = { TEST_UNIT_READY };
@@ -2895,6 +2908,107 @@ static void ufs_check_unit_ready(QUfs *ufs, uint8_t lun, uint8_t status)
     g_assert_cmpuint(ufs_send_scsi_command(ufs, lun, cdb, NULL, 0, NULL, 0,
                                            &rsp), ==, UFS_OCS_SUCCESS);
     g_assert_cmpuint(rsp.header.scsi_status, ==, status);
+}
+
+static void ufs_test_logical_unit_reset(void *obj, void *data,
+                                        QGuestAllocator *alloc)
+{
+    QUfs *ufs = obj;
+    QTestState *qts = ufs->dev.bus->qts;
+    const uint8_t ready[UFS_CDB_SIZE] = { TEST_UNIT_READY };
+    const uint8_t sleep[UFS_CDB_SIZE] = { START_STOP, [4] = 0x20 };
+    const uint8_t write[UFS_CDB_SIZE] = { WRITE_10, [8] = 1 };
+    const uint8_t read[UFS_CDB_SIZE] = { READ_10, [8] = 1 };
+    uint8_t expected[4096], actual[4096];
+    UtpUpiuRsp rsp;
+    uint64_t tm;
+    int tag, reserved;
+
+    ufs_init(ufs, alloc);
+    tm = guest_alloc(alloc, 1024);
+    ufs_wreg(ufs, A_UTMRLBA, tm);
+    ufs_wreg(ufs, A_UTMRLBAU, tm >> 32);
+    ufs_wreg(ufs, A_UTMRLRSR, 1);
+    for (int lun = 0; lun < 2; lun++) {
+        ufs_check_unit_ready(ufs, lun, CHECK_CONDITION);
+        ufs_check_unit_ready(ufs, lun, GOOD);
+    }
+    memset(expected, 0xb7, sizeof(expected));
+    g_assert_cmpuint(ufs_send_scsi_command(ufs, 1, write, expected,
+                                           sizeof(expected), NULL, 0, &rsp),
+                     ==, UFS_OCS_SUCCESS);
+    g_assert_cmpuint(rsp.header.scsi_status, ==, GOOD);
+
+    /* The synchronous legacy helper uses transfer slot zero. */
+    reserved = alloc_cmd_desc_slot(ufs);
+    tag = find_first_zero_bit(ufs->cmd_desc_bitmap, UFS_MAX_CMD_DESC);
+    qtest_qmp_assert_success(qts, "{'execute':'qom-set','arguments':{"
+                             "'path':'/machine/peripheral/ufs0',"
+                             "'property':'x-fault-inject-tag','value':%d}}",
+                             tag);
+    if (ufs->support_mcq) {
+        g_assert_cmpint(ufs_mcq_send_scsi_cmd_async(ufs, 1, ready), ==, tag);
+    } else {
+        ufs_wreg(ufs, A_UTRLCNR, UINT32_MAX);
+        g_assert_cmpint(ufs_send_scsi_cmd_doorbell_async(ufs, 1, ready), ==,
+                        tag);
+    }
+    release_cmd_desc_slot(ufs, reserved);
+    qtest_clock_step(qts, 100);
+    g_assert_cmpuint(ufs_send_scsi_command(ufs, UFS_UPIU_UFS_DEVICE_WLUN,
+                                           sleep, NULL, 0, NULL, 0, &rsp),
+                     ==, UFS_OCS_SUCCESS);
+    g_assert_cmpuint(rsp.header.scsi_status, ==, BUSY);
+    g_assert_cmpuint(ufs_tmr_response(ufs, tm, UFS_LOGICAL_RESET, 7, 0), ==,
+                     UFS_UPIU_INCORRECT_LOGICAL_UNIT_NO);
+    g_assert_cmpuint(ufs_tmr_response(ufs, tm, UFS_LOGICAL_RESET, 0, 0), ==,
+                     UFS_UPIU_TASK_MANAGEMENT_FUNC_COMPL);
+    g_assert_cmpuint(ufs_tmr_response(ufs, tm, UFS_QUERY_TASK, 1, tag), ==,
+                     UFS_UPIU_TASK_MANAGEMENT_FUNC_SUCCEEDED);
+    ufs_check_unit_ready(ufs, 0, CHECK_CONDITION);
+    ufs_check_unit_ready(ufs, 0, GOOD);
+    g_assert_cmpuint(ufs_tmr_response(ufs, tm, UFS_LOGICAL_RESET, 1, 0), ==,
+                     UFS_UPIU_TASK_MANAGEMENT_FUNC_COMPL);
+    g_assert_cmpuint(ufs_tmr_response(ufs, tm, UFS_QUERY_TASK, 1, tag), ==,
+                     UFS_UPIU_TASK_MANAGEMENT_FUNC_COMPL);
+
+    if (ufs->support_mcq) {
+        uint32_t sq = ufs->sqdao[TEST_QID], cq = ufs->cqdao[TEST_QID];
+        uint32_t head = ufs_rreg(ufs, cq);
+        UfsCqEntry cqe;
+
+        g_assert_cmpuint(ufs_rreg(ufs, cq + 4), ==, head);
+        ufs_wreg(ufs, sq + A_SQRTC, R_SQRTC_STOP_MASK);
+        ufs_wreg(ufs, sq + A_SQCTI, (1 << 8) | tag);
+        ufs_wreg(ufs, sq + A_SQRTC, R_SQRTC_STOP_MASK | R_SQRTC_ICU_MASK);
+        g_assert_cmpuint(FIELD_EX32(ufs_rreg(ufs, sq + A_SQRTS), SQRTS, RTC),
+                         ==, 0);
+        g_assert_cmpuint(ufs_rreg(ufs, cq + 4), !=, head);
+        qtest_memread(qts, ufs->cqlba[TEST_QID] + head, &cqe, sizeof(cqe));
+        g_assert_cmpuint(cqe.status, ==, UFS_OCS_ABORTED);
+        g_assert_cmpuint(cqe.task_tag, ==, tag);
+        g_assert_cmpuint(cqe.lun, ==, 1);
+        ufs_wreg(ufs, cq, ufs_rreg(ufs, cq + 4));
+        ufs_wreg(ufs, A_IS, R_IS_CQES_MASK);
+        ufs_wreg(ufs, sq + A_SQRTC, 0);
+    } else {
+        uint32_t bit = 1u << tag;
+
+        g_assert_cmphex(ufs_rreg(ufs, A_UTRLDBR), ==, bit);
+        ufs_wreg(ufs, A_UTRLCLR, ~bit);
+        g_assert_cmphex(ufs_rreg(ufs, A_UTRLDBR), ==, 0);
+        g_assert_cmphex(ufs_rreg(ufs, A_UTRLCNR) & bit, ==, 0);
+    }
+    release_cmd_desc_slot(ufs, tag);
+    ufs_check_unit_ready(ufs, 0, GOOD);
+    ufs_check_unit_ready(ufs, 1, CHECK_CONDITION);
+    g_assert_cmpuint(ufs_send_scsi_command(ufs, 1, read, NULL, 0, actual,
+                                           sizeof(actual), &rsp), ==,
+                     UFS_OCS_SUCCESS);
+    g_assert_cmpuint(rsp.header.scsi_status, ==, GOOD);
+    g_assert_cmpmem(actual, sizeof(actual), expected, sizeof(expected));
+    guest_free(alloc, tm);
+    ufs_exit(ufs, alloc);
 }
 
 static void ufs_test_ssu(QUfs *ufs, uint8_t condition, uint8_t status,
@@ -3035,6 +3149,10 @@ static void ufs_register_nodes(void)
     qos_add_test("hce-reset", "ufs", ufs_test_hce_reset, &mcq_test_opts);
     qos_add_test("tmr-handling", "ufs", ufs_test_tmr_handling, &mcq_test_opts);
     qos_add_test("device-power", "ufs", ufs_test_device_power, &io_test_opts);
+    qos_add_test("legacy-logical-unit-reset", "ufs",
+                 ufs_test_logical_unit_reset, &io_test_opts);
+    qos_add_test("mcq-logical-unit-reset", "ufs", ufs_test_logical_unit_reset,
+                 &mcq_test_opts);
     qos_add_test("fault-injection-abort", "ufs",
                  ufs_test_fault_injection_abort, &mcq_test_opts);
     qos_add_test("fault-injection-legacy", "ufs",

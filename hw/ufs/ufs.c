@@ -1063,13 +1063,18 @@ static void ufs_clear_slot(UfsHc *u, UfsRequest *req)
     req->state = UFS_REQUEST_IDLE;
 }
 
+static bool ufs_active_task(const UfsRequest *req, uint8_t lun)
+{
+    return req->state == UFS_REQUEST_RUNNING &&
+           req->req_upiu.header.trans_type == UFS_UPIU_TRANSACTION_COMMAND &&
+           req->req_upiu.header.lun == lun;
+}
+
 static UfsRequest *ufs_find_req_by_tag(UfsHc *u, uint8_t lun, uint32_t task_tag)
 {
-    if (task_tag < u->params.nutrs) {
-        UfsRequest *req = &u->req_list[task_tag];
-        if ((req->state == UFS_REQUEST_RUNNING ||
-             req->state == UFS_REQUEST_READY) &&
-            req->req_upiu.header.lun == lun &&
+    for (int i = 0; i < u->params.nutrs; i++) {
+        UfsRequest *req = &u->req_list[i];
+        if (ufs_active_task(req, lun) &&
             req->req_upiu.header.task_tag == task_tag) {
             return req;
         }
@@ -1083,8 +1088,7 @@ static UfsRequest *ufs_find_req_by_tag(UfsHc *u, uint8_t lun, uint32_t task_tag)
             }
             for (int i = 0; i < sq->size; i++) {
                 UfsRequest *req = &sq->req[i];
-                if (req->state == UFS_REQUEST_RUNNING &&
-                    req->req_upiu.header.lun == lun &&
+                if (ufs_active_task(req, lun) &&
                     req->req_upiu.header.task_tag == task_tag) {
                     return req;
                 }
@@ -1093,6 +1097,53 @@ static UfsRequest *ufs_find_req_by_tag(UfsHc *u, uint8_t lun, uint32_t task_tag)
     }
 
     return NULL;
+}
+
+static void ufs_reset_lu_tasks(UfsRequest *reqs, unsigned count, UfsLu *lu,
+                               bool has_boot_alias)
+{
+    for (unsigned i = 0; i < count; i++) {
+        UfsRequest *req = &reqs[i];
+
+        /* An already dispatched Boot read retains its original backing LU. */
+        if (ufs_active_task(req, lu->lun) ||
+            (ufs_active_task(req, UFS_UPIU_BOOT_WLUN) &&
+             (req->sreq ? req->sreq->dev == lu->scsi_dev : has_boot_alias))) {
+            /* The host reclaims the descriptor via UTRLCLR or SQ cleanup. */
+            req->state = UFS_REQUEST_ERROR;
+            ufs_fault_inject_forget_req(req->hc, req);
+            ufs_cancel_scsi_req(req);
+        }
+    }
+}
+
+static uint8_t ufs_reset_lu(UfsHc *u, uint8_t lun)
+{
+    UfsLu *boot = ufs_boot_lu(u);
+    UfsLu *lu;
+
+    if (lun == UFS_UPIU_BOOT_WLUN) {
+        lu = boot;
+    } else if (lun < UFS_MAX_LUS) {
+        lu = u->lus[lun];
+    } else {
+        return is_wlun(lun) ? UFS_UPIU_TASK_MANAGEMENT_FUNC_NOT_SUPPORTED :
+                              UFS_UPIU_INCORRECT_LOGICAL_UNIT_NO;
+    }
+    if (!lu || !lu->unit_desc.lu_enable) {
+        return UFS_UPIU_INCORRECT_LOGICAL_UNIT_NO;
+    }
+
+    ufs_reset_lu_tasks(u->req_list, u->params.nutrs, lu, lu == boot);
+    for (int i = 0; i < ARRAY_SIZE(u->sq); i++) {
+        UfsSq *sq = u->sq[i];
+
+        if (sq) {
+            ufs_reset_lu_tasks(sq->req, sq->size, lu, lu == boot);
+        }
+    }
+    scsi_device_set_ua(lu->scsi_dev, SENSE_CODE(RESET));
+    return UFS_UPIU_TASK_MANAGEMENT_FUNC_COMPL;
 }
 
 static void ufs_process_tmr(UfsHc *u, uint32_t val)
@@ -1143,6 +1194,8 @@ static void ufs_process_tmr(UfsHc *u, uint32_t val)
                     }
                 }
                 tm_resp = UFS_UPIU_TASK_MANAGEMENT_FUNC_COMPL;
+            } else if (tm_func == UFS_LOGICAL_RESET) {
+                tm_resp = ufs_reset_lu(u, lun);
             } else {
                 tm_resp = UFS_UPIU_TASK_MANAGEMENT_FUNC_NOT_SUPPORTED;
             }
