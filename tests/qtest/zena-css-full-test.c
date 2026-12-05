@@ -866,6 +866,54 @@ static void test_rom_topology(void)
     qtest_quit(qts);
 }
 
+static void test_cfg2_gic_ras(void)
+{
+    QTestState *q = qtest_init("-M zena-css-full,boot-mode=rse-rom,"
+                               "cfg2-v2-3=on -smp 10 -nodefaults "
+                               "-device loader,addr=0x30020008,data=0x10d,"
+                               "data-len=4,cpu-num=4 "
+                               "-device loader,addr=0x30020208,data=0x10d,"
+                               "data-len=4,cpu-num=4 "
+                               "-device loader,addr=0x3005f010,"
+                               "data=0x8000000080020000,data-len=8,cpu-num=4");
+    const uint64_t spi = 0x2000ea08, its = 0x2004c010, gict = 0x20020000;
+    const uint64_t status = gict + 64 + 16;
+
+    g_assert_cmphex(si_read(q, 0x3002e000), ==, 1U << 8);
+    g_assert_cmphex(si_read(q, 0x30020210), ==, 0x64200107);
+    g_assert_cmphex(si_read(q, 0x30020220), ==, 0x80);
+
+    qtest_writeq(q, gict + 8, 0x10d);
+    qtest_writeq(q, gict + 64 + 8, 0x10d);
+    qtest_writeq(q, gict + 26 * 64 + 8, 0x10d);
+    g_assert_cmphex(qtest_readq(q, spi), ==, UINT64_C(0x1000ffff000001ff));
+    qtest_writel(q, spi, 0x8000);
+    g_assert_cmphex(qtest_readq(q, gict + 0xe000), ==, 0);
+    qtest_writel(q, spi + 4, 1U << 31);
+    g_assert_cmphex(qtest_readq(q, gict + 0xe000), ==, 2);
+    g_assert_cmphex(qtest_readq(q, status), ==, 0x46000107);
+    g_assert_cmphex(si_read(q, 0x30000228) & (3U << 28), ==, 1U << 28);
+    qtest_writeq(q, its, UINT64_C(0x8000000080020000));
+    g_assert_cmphex(qtest_readq(q, gict + 26 * 64 + 16), ==, 0x64200106);
+    g_assert_cmphex(qtest_readq(q, gict + 26 * 64 + 32), ==, 2);
+    g_assert_cmphex(si_read(q, 0x30000228) & (3U << 28), ==, 3U << 28);
+
+    qtest_writeq(q, spi, UINT64_C(0x8000000080020000));
+    g_assert_cmphex(qtest_readl(q, 0x2000e108), ==, 1);
+    qtest_writel(q, 0x2000e108, 1);
+    g_assert_cmphex(qtest_readl(q, 0x2000e108), ==, 0);
+    qtest_writeq(q, gict + 2 * 64 + 16, 0x64200107);
+    qtest_writeq(q, status, 1U << 30);
+    g_assert_cmphex(qtest_readq(q, status), ==, 0x46000107);
+    qtest_writeq(q, status, 3U << 24);
+    qtest_writeq(q, status, 0x44000107);
+    g_assert_cmphex(qtest_readq(q, status), ==, 0x107);
+    g_assert_cmphex(qtest_readq(q, gict + 0xe000), ==, 1U << 26);
+    qtest_system_reset(q);
+    g_assert_cmphex(qtest_readq(q, gict + 0xe000), ==, 0);
+    qtest_quit(q);
+}
+
 static void test_cfg2_ap_ni(void)
 {
     g_autoptr(GString) args = g_string_new("-M zena-css-full,boot-mode=rse-rom,"
@@ -949,6 +997,11 @@ static void test_cfg2_v2_3(gconstpointer opaque)
     qtest_writel(q, fmu + 0xfffc, 1);
     g_assert_cmphex(qtest_readl(q, fmu + 0xfffc), ==, 0);
     g_assert_cmphex(qtest_readl(q, fmu + 0xf20), ==, 0);
+    g_assert_cmphex(qtest_readl(q, 0x2002ffc8), ==, 29);
+    g_assert_cmphex(qtest_readl(q, 0x2002fffc), ==, 0xb1);
+    qtest_writeq(q, 0x20020008, 0x10d);
+    g_assert_cmphex(qtest_readq(q, 0x20020008), ==, 0x10d);
+    g_assert_cmphex(cpu_read(q, ncpu - 6, 0x3002ffc8), ==, 9);
     qtest_quit(q);
 }
 
@@ -1098,6 +1151,7 @@ int main(int argc, char **argv)
                         test_cfg2_v2_3);
     qtest_add_data_func("zena-css-full/cfg2-v2-3/ap16", GUINT_TO_POINTER(22),
                         test_cfg2_v2_3);
+    qtest_add_func("zena-css-full/cfg2-v2-3/gic-ras", test_cfg2_gic_ras);
     qtest_add_func("zena-css-full/rom-watchdog", test_rom_watchdog);
     qtest_add_func("zena-css-full/ap-gic-fmu", test_ap_gic_fmu);
     qtest_add_func("zena-css-full/rom-mhu", test_rom_mhu);

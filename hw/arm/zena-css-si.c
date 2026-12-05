@@ -31,6 +31,7 @@
 #include "hw/misc/zena-ni710ae-fmu.h"
 #include "hw/intc/arm_gicv3.h"
 #include "hw/intc/arm-gic720ae-fmu.h"
+#include "hw/intc/arm-gic720ae-multiview.h"
 #include "hw/intc/arm-zena-fmu.h"
 #include "hw/misc/zena-ssu.h"
 #include "hw/core/split-irq.h"
@@ -114,6 +115,7 @@ struct ZenaSIDomain {
     uint32_t ppu_policy[8], ppu_imr[8], ppu_isr[8], ppu_iesr[8];
     bool ppu_key[2];
     bool cfg2_v23;
+    GIC720AERAS ras_gic;
     uint32_t rvbar_lo[SI_CPUS], rvbar_hi[SI_CPUS];
     bool released[SI_CPUS];
     unsigned power_generation[SI_CPUS];
@@ -291,6 +293,10 @@ static MemTxResult si_gic_read(void *opaque, hwaddr addr, uint64_t *value,
     MemTxResult ret;
 
     *value = 0;
+    if (!view && s->cfg2_v23 &&
+        gic720ae_ras_access(&s->ras_gic, addr, value, size, false, true)) {
+        return MEMTX_OK;
+    }
     if (size == 8 && addr < SI_GIC_RD &&
         !(addr >= 0x6000 && addr < 0x8000) && addr != 0xf000) {
         return MEMTX_ERROR;
@@ -379,6 +385,10 @@ static MemTxResult si_gic_write(void *opaque, hwaddr addr, uint64_t value,
     ZenaSIDomain *s = r->s;
     unsigned view = r->index, first, bits;
 
+    if (!view && s->cfg2_v23 &&
+        gic720ae_ras_access(&s->ras_gic, addr, &value, size, true, true)) {
+        return MEMTX_OK;
+    }
     if (size == 8 && addr < SI_GIC_RD &&
         !(addr >= 0x6000 && addr < 0x8000) && addr != 0xf000) {
         return MEMTX_ERROR;
@@ -1069,6 +1079,7 @@ static void si_reset_hold(Object *obj, ResetType type)
 {
     ZenaSIDomain *s = ZENA_SI_DOMAIN(obj);
 
+    gic720ae_ras_reset(&s->ras_gic);
     s->safectlr = 1; /* Standalone loader enables UART/debug. */
     s->memprotctlr = 0x133; /* Cfg2: ROM, LM0/1 and SH1/2 protection. */
     s->cpuhalt = 0;
@@ -1150,6 +1161,10 @@ static void si_region(ZenaSIDomain *s, SIRegion *r, unsigned index,
 void zena_si_set_cfg2_v23(ZenaSIDomain *s, bool enable)
 {
     s->cfg2_v23 = enable;
+    if (enable) {
+        s->ras_gic.fhi = zena_si_get_fmu_record(s, 4, 201);
+        s->ras_gic.eri = zena_si_get_fmu_record(s, 4, 202);
+    }
 }
 
 static void si_create_fmu(ZenaSIDomain *s)

@@ -801,6 +801,8 @@ static void zena_full_init(MachineState *ms)
 
         if (s->cfg2_v2_3) {
             zena_full_create_host_ni(s);
+            zena_ap_enable_cfg2_gict(s->ap, zena_si_get_irq(s->si, 348),
+                                     zena_si_get_irq(s->si, 349));
             object_register_sugar_prop(TYPE_ZENA_RSE_BOOTCTRL, "dma-boot",
                                        "on", false);
             object_register_sugar_prop(TYPE_ZENA_RSE_BOOTCTRL,

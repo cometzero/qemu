@@ -118,6 +118,7 @@ struct ZenaAPDomain {
     ARMCPU *cpu[ZENA_CORES_PER_CLUSTER * ZENA_MAX_CLUSTERS];
     struct arm_boot_info bootinfo;
     DeviceState *gic;
+    DeviceState *gic_views;
     int fdt_size;
     uint32_t gic_phandle;
     uint32_t clock_phandle;
@@ -396,6 +397,7 @@ static void zena_create_gic(ZenaAPDomain *s, bool direct_boot)
                              &error_fatal);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(its), &error_fatal);
     views = qdev_new(TYPE_ARM_GIC720AE_MULTIVIEW);
+    s->gic_views = views;
     object_property_add_child(s->parent, "gic-views", OBJECT(views));
     object_property_set_link(OBJECT(views), "gic", OBJECT(s->gic),
                              &error_fatal);
@@ -732,6 +734,11 @@ qemu_irq zena_ap_irq(ZenaAPDomain *s, unsigned spi)
 {
     assert(spi < ZENA_NUM_SPI);
     return qdev_get_gpio_in(s->gic, spi);
+}
+
+void zena_ap_enable_cfg2_gict(ZenaAPDomain *s, qemu_irq fhi, qemu_irq eri)
+{
+    gic720ae_multiview_enable_gict(s->gic_views, fhi, eri);
 }
 
 DeviceState *zena_ap_gic(ZenaAPDomain *s)

@@ -10,6 +10,7 @@
 #include "qapi/error.h"
 #include "qemu/module.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/core/irq.h"
 #include "hw/intc/arm-gic720ae-multiview.h"
 #include "hw/intc/arm_gicv3.h"
 #include "hw/intc/arm_gicv3_its_common.h"
@@ -38,10 +39,215 @@ struct GIC720AEMultiview {
     AddressSpace as;
     GIC720AEView view[VIEW_COUNT];
     bool direct_boot;
+    bool has_gict;
+    GIC720AERAS ras;
     uint32_t ctl[VIEW_COUNT];
     uint8_t irq_view[IRQ_COUNT];
     uint8_t cpu_view[MV_CPU_COUNT];
 };
+
+/* GIC-720AE Cfg2 functional error-injection sources. */
+static const struct {
+    uint32_t ap_offset;
+    uint32_t si_offset;
+    uint64_t capabilities;
+    uint8_t ce_record;
+    uint8_t misc;
+} gic720ae_sources[] = {
+    { 0x0ea00, 0x0ea00, 0x1000ffff000001ff, 3, 0 },    /* SGI */
+    { 0x0ea08, 0x0ea08, 0x1000ffff000001ff, 1, 0 },    /* SPI */
+    { 0x0ea18, 0x0ea18, 0x1000ffff000001ff, 5, 0 },    /* Target SPI */
+    { 0x9f010, 0x5f010, 0x1000004000000007, 7, 0x80 }, /* RD0 PPI */
+    { 0x4c000, 0,       0x1000020000000088, 25, 1 },   /* Collection */
+    { 0x4c008, 0,       0x1000080000000071, 25, 3 },   /* Device */
+    { 0x4c010, 0,       0x1000001000000017, 25, 2 },   /* Event */
+};
+
+static void gic720ae_ras_update(GIC720AERAS *s)
+{
+    /* Cfg2 uses ERR0CTLR to gate both outputs for all record pairs. */
+    bool ce = s->valid & 0xaaaaaaaa;
+    bool ue = s->valid & 0x55555555;
+
+    qemu_set_irq(s->fhi, (ce && (s->control & BIT(8))) ||
+                         (ue && (s->control & BIT(3))));
+    qemu_set_irq(s->eri, ue && (s->control & BIT(2)));
+}
+
+void gic720ae_ras_reset(GIC720AERAS *s)
+{
+    s->control = 0;
+    s->valid = 0;
+    s->recovery = 0;
+    memset(s->status, 0, sizeof(s->status));
+    memset(s->misc, 0, sizeof(s->misc));
+    memset(s->inject_low, 0, sizeof(s->inject_low));
+    gic720ae_ras_update(s);
+}
+
+static void gic720ae_inject(GIC720AERAS *s, unsigned source, uint64_t value)
+{
+    bool ue = value & (1ULL << 31);
+    unsigned n = gic720ae_sources[source].ce_record + ue;
+    uint32_t syndrome = n >= 25 ? 0x106 : 0x107;
+    uint32_t status = (ue ? 0x64200000 : 0x46000000) | syndrome;
+
+    if (!(value & (1ULL << 63)) || !(ue || (value & (1ULL << 15)))) {
+        return;
+    }
+    if (ue && (n == 2 || n == 4 || n == 8)) {
+        s->recovery |= n;
+    }
+    if (s->valid & (1U << n)) {
+        s->status[n] |= 1U << 27;  /* Overflow, preserve the first error. */
+    } else {
+        s->status[n] = status;
+        s->misc[n] = gic720ae_sources[source].misc;
+        s->valid |= 1U << n;
+    }
+    gic720ae_ras_update(s);
+}
+
+static void gic720ae_ras_ack(GIC720AERAS *s, unsigned n, uint32_t value)
+{
+    uint32_t status = s->status[n];
+    uint32_t pending;
+
+    if (!(status & BIT(30))) {
+        return;
+    }
+    /* Acknowledge OF, then UE/CE, before clearing the valid snapshot. */
+    pending = status & BIT(27);
+    if (!pending) {
+        pending = status & (BIT(29) | MAKE_64BIT_MASK(24, 2));
+    }
+    if (pending && !(pending & value)) {
+        return;
+    }
+    s->status[n] = (status & ~(value & 0xfff80000U) & ~0xffffU) |
+                   (value & 0xffff);
+    if (!(s->status[n] & BIT(30))) {
+        s->valid &= ~BIT(n);
+    }
+    gic720ae_ras_update(s);
+}
+
+bool gic720ae_ras_access(GIC720AERAS *s, hwaddr addr, uint64_t *value,
+                         unsigned size, bool write, bool si)
+{
+    hwaddr reg = addr & ~7ULL;
+    unsigned shift = (addr & 4) * 8;
+    bool aligned = (size == 4 || size == 8) && !(addr & (size - 1));
+
+    /*
+     * With the Cfg2 CLI injection location, SPI ID 0 maps to ICERRR2,
+     * SGI 0 to RD2 ICDERRR, and the PPI injection to RD0 ISERRR0.
+     * These flags survive GICT acknowledgment until software repairs them.
+     */
+    unsigned recovery = 0;
+    if (addr == 0xe108) {
+        recovery = 2;
+    } else if (addr == (si ? 0x9c008 : 0x11c008)) {
+        recovery = 4;
+    } else if (addr == (si ? 0x5c100 : 0x9c100) ||
+               addr == (si ? 0x5c180 : 0x9c180)) {
+        recovery = 8;
+    }
+    if (recovery && size == 4) {
+        if (!write) {
+            *value = !!(s->recovery & recovery);
+        } else if (*value & 1) {
+            if ((addr & 0xffff) == 0xc180) {
+                s->recovery |= recovery;
+            } else {
+                s->recovery &= ~recovery;
+            }
+        }
+        return true;
+    }
+
+    if (addr >= GIC720AE_GICT_BASE && addr < GIC720AE_GICT_END) {
+        unsigned offset = addr - GIC720AE_GICT_BASE;
+        unsigned n = offset / 64;
+        uint64_t result = 0;
+
+        if (aligned && n < ARRAY_SIZE(s->status)) {
+            switch (offset % 64) {
+            case 0:
+                result = n ? 0 : 0xaa1;
+                break;
+            case 8:
+                if (write && !n) {
+                    s->control = *value;
+                    gic720ae_ras_update(s);
+                }
+                result = n ? 0 : s->control;
+                break;
+            case 16:
+                if (write) {
+                    gic720ae_ras_ack(s, n, *value);
+                }
+                result = s->status[n];
+                break;
+            case 32:
+                result = s->misc[n];
+                break;
+            }
+        } else if (aligned) {
+            switch (offset) {
+            case 0xe000:
+                result = s->valid;
+                break;
+            case 0xffc8:
+                result = si ? 9 : 29;
+                break;
+            case 0xfffc:
+                result = 0xb1;
+                break;
+            }
+        }
+        if (!write) {
+            *value = result;
+        }
+        return true;
+    }
+
+    for (unsigned i = 0; i < ARRAY_SIZE(gic720ae_sources); i++) {
+        hwaddr base = si ? gic720ae_sources[i].si_offset :
+                           gic720ae_sources[i].ap_offset;
+
+        if (!base || base != reg) {
+            continue;
+        }
+        if (write && aligned) {
+            uint64_t data = *value;
+
+            if (!shift) {
+                s->inject_low[i] = data;
+            }
+            if (size == 8 || shift) {
+                if (shift) {
+                    data = (data << 32) | s->inject_low[i];
+                }
+                gic720ae_inject(s, i, data);
+            }
+        } else if (!write) {
+            *value = aligned ? gic720ae_sources[i].capabilities >> shift : 0;
+        }
+        return true;
+    }
+    return false;
+}
+
+void gic720ae_multiview_enable_gict(DeviceState *dev,
+                                    qemu_irq fhi, qemu_irq eri)
+{
+    GIC720AEMultiview *s = ARM_GIC720AE_MULTIVIEW(dev);
+
+    s->ras.fhi = fhi;
+    s->ras.eri = eri;
+    s->has_gict = true;
+}
 
 static MemTxResult mv_read(GIC720AEMultiview *s, hwaddr addr, uint64_t *val,
                           unsigned size, MemTxAttrs attrs)
@@ -177,6 +383,10 @@ static MemTxResult mv_view_read(void *opaque, hwaddr addr, uint64_t *value,
     if (!view && attrs.unspecified) {
         attrs.secure = true;
     }
+    if (!view && s->has_gict &&
+        gic720ae_ras_access(&s->ras, addr, value, size, false, false)) {
+        return MEMTX_OK;
+    }
     if (mv_rd(s, addr, &cpu, &off)) {
         if (!mv_rd_access(s, view, cpu, off)) {
             return MEMTX_OK;
@@ -280,6 +490,10 @@ static MemTxResult mv_view_write(void *opaque, hwaddr addr, uint64_t value,
     if (!view && attrs.unspecified) {
         attrs.secure = true;
     }
+    if (!view && s->has_gict &&
+        gic720ae_ras_access(&s->ras, addr, &value, size, true, false)) {
+        return MEMTX_OK;
+    }
     if (mv_rd(s, addr, &cpu, &off)) {
         if (!mv_rd_access(s, view, cpu, off)) {
             return MEMTX_OK;
@@ -380,6 +594,7 @@ static void mv_reset_hold(Object *obj, ResetType type)
 {
     GIC720AEMultiview *s = ARM_GIC720AE_MULTIVIEW(obj);
 
+    gic720ae_ras_reset(&s->ras);
     memset(s->ctl, 0, sizeof(s->ctl));
     /* ROM firmware owns initial resource assignment and master enables. */
     s->ctl[0] = s->direct_boot ? 7 : 0;
