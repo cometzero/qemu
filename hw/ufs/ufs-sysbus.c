@@ -62,6 +62,7 @@ static void ufs_sysbus_init(Object *obj)
 {
     SysbusUfsState *s = SYSBUS_UFS(obj);
 
+    ufs_init_temperature(&s->ufs, obj);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->ufs.irq);
     qdev_init_gpio_in_named(DEVICE(obj), ufs_sysbus_ap_reset, "ap-reset", 1);
 }

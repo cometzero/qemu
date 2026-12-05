@@ -329,6 +329,7 @@ static inline bool ufs_mcq_cq_full(UfsHc *u, uint32_t qid)
 bool ufs_config_load(UfsHc *u, Error **errp);
 void ufs_config_apply(UfsHc *u);
 void ufs_wb_init(UfsHc *u);
+void ufs_init_temperature(UfsHc *u, Object *obj);
 UfsLu *ufs_boot_lu(UfsHc *u);
 QueryRespCode ufs_config_read(UfsRequest *req);
 QueryRespCode ufs_config_write(UfsRequest *req);

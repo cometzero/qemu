@@ -106,11 +106,17 @@ static void ufs_pci_class_init(ObjectClass *oc, const void *data)
     dc->vmsd = &ufs_pci_vmstate;
 }
 
+static void ufs_pci_init(Object *obj)
+{
+    ufs_init_temperature(&UFS_PCI(obj)->ufs, obj);
+}
+
 static const TypeInfo ufs_pci_info = {
     .name = TYPE_UFS_PCI,
     .parent = TYPE_PCI_DEVICE,
     .class_init = ufs_pci_class_init,
     .instance_size = sizeof(UfsPciState),
+    .instance_init = ufs_pci_init,
     .interfaces = (const InterfaceInfo[]){ { INTERFACE_PCIE_DEVICE }, {} },
 };
 

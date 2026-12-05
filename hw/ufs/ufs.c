@@ -1682,7 +1682,7 @@ static void ufs_update_ee_status(UfsHc *u)
         ee_status &= ~MASK_EE_TOO_HIGH_TEMP;
     }
 
-    if (u->temperature <= low_temp_thresh) {
+    if (u->temperature && u->temperature <= low_temp_thresh) {
         ee_status |= MASK_EE_TOO_LOW_TEMP;
     } else {
         ee_status &= ~MASK_EE_TOO_LOW_TEMP;
@@ -3419,12 +3419,6 @@ static void ufs_init_hc(UfsHc *u)
 
     ufs_wb_init(u);
 
-    /*
-     * The temperature value is fixed to UFS_TEMPERATURE and does not change
-     * dynamically
-     */
-    u->temperature = UFS_TEMPERATURE;
-
     timer_init_ms(&u->idle_timer, QEMU_CLOCK_VIRTUAL, ufs_idle_timer_cb, u);
     timer_mod(&u->idle_timer, now + UFS_IDLE_TIMER_TICK);
 
@@ -3504,6 +3498,13 @@ const PropertyInfo ufs_prop_fault_inject_mode = {
     .set_default_value = qdev_propinfo_set_default_value_enum,
     .realized_set_allowed = true,
 };
+
+void ufs_init_temperature(UfsHc *u, Object *obj)
+{
+    u->temperature = UFS_TEMPERATURE;
+    object_property_add_uint8_ptr(obj, "case-temperature", &u->temperature,
+                                  OBJ_PROP_FLAG_READWRITE);
+}
 
 /* Cold-plugged UFS LUs are realized after the controller. */
 static void ufs_check_boot_lus(Notifier *notifier, void *unused)
