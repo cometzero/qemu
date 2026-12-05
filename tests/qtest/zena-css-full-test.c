@@ -1001,6 +1001,87 @@ static void test_cfg2_ap_ni(void)
     qtest_quit(q);
 }
 
+static void test_cfg2_mpam_smd(void)
+{
+    g_autoptr(GString) args = g_string_new("-M zena-css-full,boot-mode=rse-rom,"
+                                           "cfg2-v2-3=on -smp 10 -nodefaults");
+    QTestState *q;
+
+    /* One SI PCMA page spans the HN discovery frame and its MSC. */
+    add_atu_page(args, 0, 0x31000000, 0xd0000000, 0x102490000ULL);
+    q = qtest_init(args->str);
+    for (unsigned i = 0; i < 6; i++) {
+        g_autofree char *path = g_strdup_printf("/machine/peripheral/atu0-%u",
+                                                i);
+        qtest_qom_set_bool(q, path, "realized", false);
+        qtest_qom_set_bool(q, path, "realized", true);
+    }
+    qtest_system_reset(q);
+    g_assert_cmphex(si_read(q, 0xd0000000), ==, 0x4c0202);
+    g_assert_cmphex(si_read(q, 0xd0001030), ==, 16);
+    qtest_quit(q);
+}
+
+static void test_cfg2_mpam(void)
+{
+    QTestState *q = qtest_init("-M zena-css-full,boot-mode=rse-rom,"
+                               "cfg2-v2-3=on -smp 22 -nodefaults");
+    const uint64_t slc = 0x102491000ULL;
+    const uint64_t tcu = 0x1c0050000ULL;
+
+    for (unsigned i = 0; i < 4; i++) {
+        uint64_t dsu = 0x141010000ULL + i * 0x4000000;
+
+        g_assert_cmphex(qtest_readl(q, dsu + 0x30), ==, 8);
+        qtest_writel(q, dsu + 0x1000, 0xf0f);
+        g_assert_cmphex(qtest_readl(q, dsu + 0x1000), ==, 0xf);
+        g_assert_cmphex(qtest_readl(q, dsu + 0x80), ==, 0);
+    }
+    for (unsigned i = 0; i < 8; i++) {
+        uint64_t base = slc + i / 2 * 0x2000000 + i % 2 * 0x400000;
+
+        g_assert_cmphex(qtest_readl(q, base + 0x30), ==, 16);
+        g_assert_cmphex(qtest_readl(q, base + 0x38), ==, 7);
+        qtest_writel(q, base + 0x100, 63);
+        qtest_writel(q, base + 0x108, 0x3fff);
+        qtest_writel(q, base + 0x1000, 0x5aff);
+        qtest_writel(q, base + 0x100, 0);
+        g_assert_cmphex(qtest_readl(q, base + 0x108), ==, 0xfe00);
+        g_assert_cmphex(qtest_readl(q, base + 0x1000), ==, 0xffff);
+        qtest_writel(q, base + 0x100, 63);
+        g_assert_cmphex(qtest_readl(q, base + 0x108), ==, 0x3e00);
+        g_assert_cmphex(qtest_readl(q, base + 0x1000), ==, 0x5aff);
+    }
+    for (unsigned i = 0; i < 6; i++) {
+        uint64_t base = i ? 0x1c0140000ULL + (i - 1) * 0x80000 : tcu;
+
+        g_assert_cmphex(qtest_readl(q, base) & 0xffff, ==, 511);
+        g_assert_cmphex(qtest_readl(q, base + 0x38), ==, 8);
+        qtest_writel(q, base + 0x100, 511);
+        qtest_writel(q, base + 0x108, 0x1fff);
+        g_assert_cmphex(qtest_readl(q, base + 0x108), ==, 0x1f00);
+        qtest_writel(q, base + 0x100, 512);
+        qtest_writel(q, base + 0x108, 0);
+        g_assert_cmphex(qtest_readl(q, base + 0x108), ==, 0);
+        qtest_writel(q, base + 0x100, 511);
+        g_assert_cmphex(qtest_readl(q, base + 0x108), ==, 0x1f00);
+    }
+    qtest_writel(q, slc + 0x800, 7);
+    qtest_writel(q, slc + 0x810, 0x1003f);
+    qtest_writel(q, slc + 0x818, 0x80030043);
+    qtest_writel(q, slc + 0x800, 0);
+    g_assert_cmphex(qtest_readl(q, slc + 0x818), ==, 0x43);
+    qtest_writel(q, slc + 0x800, 7);
+    g_assert_cmphex(qtest_readl(q, slc + 0x810), ==, 0x1003f);
+    g_assert_cmphex(qtest_readl(q, slc + 0x818), ==, 0x80030043);
+    g_assert_cmphex(qtest_readl(q, slc + 0x840), ==, 0);
+    qtest_system_reset(q);
+    g_assert_cmphex(qtest_readl(q, slc + 0x800), ==, 0);
+    qtest_writel(q, slc + 0x100, 63);
+    g_assert_cmphex(qtest_readl(q, slc + 0x1000), ==, 0xffff);
+    qtest_quit(q);
+}
+
 static void test_cfg2_v2_3(gconstpointer opaque)
 {
     unsigned ncpu = GPOINTER_TO_UINT(opaque);
@@ -1185,6 +1266,8 @@ int main(int argc, char **argv)
                         test_cfg2_v2_3);
     qtest_add_data_func("zena-css-full/cfg2-v2-3/ap16", GUINT_TO_POINTER(22),
                         test_cfg2_v2_3);
+    qtest_add_func("zena-css-full/cfg2-v2-3/mpam-smd", test_cfg2_mpam_smd);
+    qtest_add_func("zena-css-full/cfg2-v2-3/mpam", test_cfg2_mpam);
     qtest_add_func("zena-css-full/cfg2-v2-3/si-ras", test_cfg2_si_ras);
     qtest_add_func("zena-css-full/cfg2-v2-3/gic-ras", test_cfg2_gic_ras);
     qtest_add_func("zena-css-full/rom-watchdog", test_rom_watchdog);

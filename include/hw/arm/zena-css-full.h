@@ -6,6 +6,7 @@
 #define HW_ARM_ZENA_CSS_FULL_H
 
 #include "hw/core/boards.h"
+#include "hw/arm/zena-css-fabric.h"
 #include "hw/core/irq.h"
 #include "system/memory.h"
 
@@ -29,6 +30,8 @@ void zena_ap_load_kernel(ZenaAPDomain *s);
 void zena_ap_destroy(ZenaAPDomain *s);
 qemu_irq zena_ap_irq(ZenaAPDomain *s, unsigned spi);
 void zena_cfg2_pmcg_create(Object *parent, MemoryRegion *root, qemu_irq irq);
+void zena_cfg2_mpam_create(Object *parent, MemoryRegion *root,
+                           ZenaFabric *fabric, unsigned ncpu);
 void zena_ap_enable_cfg2_gict(ZenaAPDomain *s, qemu_irq fhi, qemu_irq eri);
 DeviceState *zena_ap_gic(ZenaAPDomain *s);
 

@@ -764,6 +764,8 @@ static void zena_full_init(MachineState *ms)
     if (s->cfg2_v2_3) {
         object_register_sugar_prop(TYPE_ARM_ZENA_FMU, "separate-record-ack",
                                    "on", false);
+        object_register_sugar_prop(ARM_CPU_TYPE_NAME("cortex-a720ae"),
+                                   "x-mpam", "on", false);
         zena_ni_bus_init(&s->ap_cpu_bus, OBJECT(s), get_system_memory());
     }
     s->ap = zena_ap_create(ms, s->ap_root, get_system_memory(), nap, 0, true,
@@ -805,6 +807,8 @@ static void zena_full_init(MachineState *ms)
                 s->ap_root, "cmn"));
             qemu_irq cmn_irq[4];
 
+            zena_cfg2_mpam_create(s->ap_root, get_system_memory(), s->fabric,
+                                  nap);
             zena_full_create_host_ni(s);
             for (unsigned i = 0; i < ARRAY_SIZE(cmn_irq); i++) {
                 cmn_irq[i] = zena_si_get_fmu_record(s->si, 1, 60 + i);
@@ -1114,9 +1118,11 @@ static void zena_full_init(MachineState *ms)
                              s->rse, s->fabric, s->cfg2_v2_3);
         zena_si_atu_create(OBJECT(s->si), &s->si_root, s->fabric,
                            s->cfg2_v2_3);
-        zena_fabric_export(s->fabric, "ap-cmn-config", 0x100000000ULL,
-                           get_system_memory(), 0x100000000ULL, GiB,
-                           ZENA_FABRIC_SECURE);
+        if (!s->cfg2_v2_3) {
+            zena_fabric_export(s->fabric, "ap-cmn-config", 0x100000000ULL,
+                               get_system_memory(), 0x100000000ULL, GiB,
+                               ZENA_FABRIC_SECURE);
+        }
         zena_fabric_export(s->fabric, "si-atu-config", 0x4000031000000ULL,
                            &s->si_root, 0x31000000, 0x1000,
                            ZENA_FABRIC_SECURE);
