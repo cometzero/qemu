@@ -40,6 +40,8 @@ struct ARMZenaFMUState {
     uint32_t injected[384];
     bool level[384];
     bool unlocked;
+    bool separate_ack;
+    bool acknowledged[384];
 };
 
 static bool zena_fmu_present(ARMZenaFMUState *s, unsigned record)
@@ -57,7 +59,7 @@ static void zena_fmu_update(ARMZenaFMUState *s)
     bool critical = false, noncritical = false;
 
     for (unsigned i = 0; i < 384; i++) {
-        if (!(s->status[i] & ST_V)) {
+        if (s->acknowledged[i] || !(s->status[i] & ST_V)) {
             continue;
         }
         if (s->status[i] & ST_CI) {
@@ -84,6 +86,10 @@ static void zena_fmu_error(ARMZenaFMUState *s, unsigned slot, uint32_t syndrome)
     }
     if (!s->critical[slot] && count < 255) {
         s->impdef[slot] = deposit32(s->impdef[slot], 16, 8, count + 1);
+    }
+    if (s->acknowledged[slot]) {
+        s->status[slot] = 0;
+        s->acknowledged[slot] = false;
     }
     if (slot == 383 && (s->status[slot] & ST_V)) {
         s->status[slot] |= ST_OF;
@@ -158,7 +164,7 @@ static MemTxResult zena_fmu_read(void *opaque, hwaddr addr, uint64_t *value,
             unsigned record = i;
 
             if (record >= first && record < first + 32 &&
-                (s->status[i] & ST_V)) {
+                !s->acknowledged[i] && (s->status[i] & ST_V)) {
                 *value |= 1U << (record - first);
             }
         }
@@ -225,8 +231,15 @@ static MemTxResult zena_fmu_write(void *opaque, hwaddr addr, uint64_t value,
             s->injected[slot] &= ~((value & 0xc) << 9);
             s->injected[slot] |= (value & 0x3000) >> 1;
             zena_fmu_error(s, slot, (value & 0x3000) >> 1);
-            /* Clear injection never acknowledges a still-asserted source. */
-            if ((value & 0xc) && !s->level[slot] && !s->injected[slot]) {
+            /*
+             * Cfg2 v2.3 IC acknowledges the summary and output even when
+             * the source is high. SCP still reads the complete STATUS here.
+             */
+            if (s->separate_ack && (s->status[slot] & ((value & 0xc) << 9)) &&
+                !s->injected[slot]) {
+                s->acknowledged[slot] = true;
+            } else if ((value & 0xc) && !s->level[slot] &&
+                       !s->injected[slot]) {
                 /* SCP reads the last syndrome after acknowledging injection. */
                 s->status[slot] &= 0x1fff;
             }
@@ -244,6 +257,7 @@ static void zena_fmu_reset_hold(Object *obj, ResetType type)
 
     memset(s->status, 0, sizeof(s->status));
     memset(s->injected, 0, sizeof(s->injected));
+    memset(s->acknowledged, 0, sizeof(s->acknowledged));
     memset(s->level, 0, sizeof(s->level));
     for (unsigned i = 0; i < 384; i++) {
         s->ctl[i] = CT_CI | CT_ED | (s->critical[i] ? 0 : CT_NC);
@@ -302,6 +316,8 @@ static void zena_fmu_realize(DeviceState *dev, Error **errp)
 }
 
 static const Property zena_fmu_properties[] = {
+    DEFINE_PROP_BOOL("separate-record-ack", ARMZenaFMUState,
+                     separate_ack, false),
     DEFINE_PROP_UINT32("fmu-number", ARMZenaFMUState, number, 0),
     DEFINE_PROP_UINT32("critical-index", ARMZenaFMUState, critical_index, 0),
     DEFINE_PROP_UINT32("noncritical-index", ARMZenaFMUState,

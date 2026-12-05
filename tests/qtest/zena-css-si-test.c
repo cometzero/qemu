@@ -310,6 +310,30 @@ static void fmu_ack_syndrome(void)
     qtest_quit(q);
 }
 
+static void fmu_cfg2_record_ack(void)
+{
+    QTestState *q = qtest_init("-M zena-css-si -nodefaults "
+                               "-global arm-zena-fmu.separate-record-ack=on");
+    const char *child = "/machine/si/fmu4";
+    unsigned status = 203 * 64 + 0x10;
+
+    qtest_irq_intercept_out_named(q, "/machine/si/fmu0", "sysbus-irq");
+    for (unsigned i = 0; i < 2; i++) {
+        qtest_set_irq_in(q, child, "record", 203, 1);
+        g_assert_true(qtest_get_irq(q, 1));
+        g_assert_cmphex(qtest_readl(q, FMU4 + 0xe018), ==, 1U << 11);
+        /* SCP acknowledges leaf then root, before servicing the source. */
+        fmu_ack(q, FMU4, 203);
+        fmu_ack(q, FMU0, 7);
+        g_assert_cmphex(qtest_readl(q, FMU4 + 0xe018), ==, 0);
+        g_assert_cmphex(qtest_readl(q, FMU0 + 0xe000), ==, 0);
+        g_assert_cmphex(qtest_readl(q, FMU4 + status), ==, 0x60001001);
+        g_assert_false(qtest_get_irq(q, 1));
+        qtest_set_irq_in(q, child, "record", 203, 0);
+    }
+    qtest_quit(q);
+}
+
 static void mhu_fmu_injection(void)
 {
     static const uint64_t bases[] = {
@@ -607,6 +631,7 @@ int main(int argc, char **argv)
     qtest_add_func("zena-css-si/fmu-controls", fmu_controls);
     qtest_add_func("zena-css-si/fmu-partial-clear", fmu_partial_clear);
     qtest_add_func("zena-css-si/fmu-ack-syndrome", fmu_ack_syndrome);
+    qtest_add_func("zena-css-si/fmu-cfg2-record-ack", fmu_cfg2_record_ack);
     qtest_add_func("zena-css-si/mhu-fmu-injection", mhu_fmu_injection);
     qtest_add_func("zena-css-si/fmu-tree", fmu_tree);
     qtest_add_func("zena-css-si/dma64", dma64);

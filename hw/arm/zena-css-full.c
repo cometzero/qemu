@@ -32,6 +32,7 @@
 #include "hw/misc/zena-ni710ae.h"
 #include "hw/misc/zena-ni710ae-fmu.h"
 #include "hw/misc/zena-rse-bootctrl.h"
+#include "hw/intc/arm-zena-fmu.h"
 #include "hw/intc/arm-gic720ae-multiview.h"
 #include "hw/intc/arm-gic720ae-fmu.h"
 #include "migration/blocker.h"
@@ -760,6 +761,8 @@ static void zena_full_init(MachineState *ms)
     memory_region_init(&s->rse_root, OBJECT(s), "zena-full.rse", 1ULL << 32);
 
     if (s->cfg2_v2_3) {
+        object_register_sugar_prop(TYPE_ARM_ZENA_FMU, "separate-record-ack",
+                                   "on", false);
         zena_ni_bus_init(&s->ap_cpu_bus, OBJECT(s), get_system_memory());
     }
     s->ap = zena_ap_create(ms, s->ap_root, get_system_memory(), nap, 0, true,
