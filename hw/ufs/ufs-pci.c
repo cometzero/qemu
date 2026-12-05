@@ -22,6 +22,7 @@
 #include "qemu/osdep.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/core/qdev-properties-system.h"
 #include "hw/pci/pci.h"
 #include "hw/pci/pci_device.h"
 #include "migration/vmstate.h"
@@ -63,6 +64,7 @@ static void ufs_pci_exit(PCIDevice *pci_dev)
 }
 
 static const Property ufs_pci_props[] = {
+    DEFINE_PROP_DRIVE("lu-config", UfsPciState, ufs.lu_config),
     DEFINE_PROP_STRING("serial", UfsPciState, ufs.params.serial),
     DEFINE_PROP_UINT8("nutrs", UfsPciState, ufs.params.nutrs, 32),
     DEFINE_PROP_UINT8("nutmrs", UfsPciState, ufs.params.nutmrs, 8),

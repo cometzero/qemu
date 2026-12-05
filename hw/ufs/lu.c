@@ -267,7 +267,7 @@ static int ufs_emulate_report_luns(UfsRequest *req, uint8_t *outbuf,
 
     if (report_lun_cmd == 0 || report_lun_cmd == 2) {
         for (uint8_t lun = 0; lun < UFS_MAX_LUS; ++lun) {
-            if (u->lus[lun] &&
+            if (u->lus[lun] && u->lus[lun]->unit_desc.lu_enable &&
                 !ufs_append_lun(outbuf, outbuf_len, &len, lun, 0)) {
                 break;
             }
@@ -440,6 +440,22 @@ static UfsReqResult ufs_emulate_scsi_cmd(UfsLu *lu, UfsRequest *req)
     int len = 0;
 
     switch (req->req_upiu.sc.cdb[0]) {
+    case READ_6:
+    case READ_10:
+    case READ_16:
+    case TEST_UNIT_READY:
+        if (lun == UFS_UPIU_BOOT_WLUN) {
+            UfsLu *backing = ufs_boot_lu(req->hc);
+
+            if (backing) {
+                return backing->scsi_op(backing, req);
+            }
+            scsi_build_sense(sense_buf, SENSE_CODE(LUN_NOT_SUPPORTED));
+        } else {
+            scsi_build_sense(sense_buf, SENSE_CODE(INVALID_OPCODE));
+        }
+        scsi_status = CHECK_CONDITION;
+        break;
     case REPORT_LUNS:
         len = ufs_emulate_report_luns(req, outbuf, sizeof(outbuf));
         if (len == SCSI_COMMAND_FAIL) {
@@ -669,7 +685,7 @@ static void ufs_lu_realize(DeviceState *dev, Error **errp)
 
     /* Publish this LUN only after the backing SCSI device is usable. */
     u->lus[lu->lun] = lu;
-    u->device_desc.number_lu++;
+    ufs_config_apply(u);
     sectors = be64_to_cpu(u->geometry_desc.total_raw_device_capacity);
     u->geometry_desc.total_raw_device_capacity =
         cpu_to_be64(sectors + lu->raw_sectors);
@@ -682,7 +698,7 @@ static void ufs_lu_unrealize(DeviceState *dev)
     uint64_t sectors = be64_to_cpu(u->geometry_desc.total_raw_device_capacity);
 
     u->lus[lu->lun] = NULL;
-    u->device_desc.number_lu--;
+    ufs_config_apply(u);
     u->geometry_desc.total_raw_device_capacity =
         cpu_to_be64(sectors - lu->raw_sectors);
     lu->scsi_dev = NULL;

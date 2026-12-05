@@ -67,10 +67,19 @@ static UtpUpiuRsp wait_for_completion(QTestState *q, uint32_t table)
     g_assert_cmphex(qtest_readl(q, TEST_UFS_HC + A_UTRLCNR), ==, 1);
     g_assert_true(qtest_readl(q, TEST_UFS_HC + A_IS) & R_IS_UTRCS_MASK);
     qtest_memread(q, table, &tr, sizeof(tr));
-    g_assert_cmpuint(le32_to_cpu(tr.header.dword_2) & UFS_MASK_OCS, ==,
-                     UFS_OCS_SUCCESS);
     qtest_memread(q, TEST_UFS_RSP(table), &rsp, sizeof(rsp));
+    g_assert_cmpuint(le32_to_cpu(tr.header.dword_2) & UFS_MASK_OCS, ==,
+                     rsp.header.trans_type == UFS_UPIU_TRANSACTION_QUERY_RSP &&
+                     rsp.header.response != UFS_QUERY_RESULT_SUCCESS ?
+                     UFS_OCS_INVALID_CMD_TABLE_ATTR : UFS_OCS_SUCCESS);
     return rsp;
+}
+
+UtpUpiuRsp zena_ufs_xfer(QTestState *q, uint32_t table, const UtpUpiuReq *req,
+                         uint32_t direction, uint32_t data)
+{
+    submit_upiu(q, table, req, direction, data);
+    return wait_for_completion(q, table);
 }
 
 void zena_ufs_submit(QTestState *q, uint32_t table, uint8_t op, uint32_t data)
@@ -117,6 +126,19 @@ void zena_ufs_descriptor(QTestState *q, uint32_t table, uint8_t id,
     g_assert_cmpuint(rsp.header.response, ==, UFS_QUERY_RESULT_SUCCESS);
     g_assert_cmpuint(be16_to_cpu(rsp.qr.length), ==, len);
     memcpy(result, rsp.qr.data, len);
+}
+
+void zena_ufs_powerdown(QTestState *q)
+{
+    UtpUpiuReq req = {};
+    UtpUpiuRsp rsp;
+
+    req.header.trans_type = UFS_UPIU_TRANSACTION_COMMAND;
+    req.header.lun = UFS_UPIU_UFS_DEVICE_WLUN;
+    req.sc.cdb[0] = START_STOP;
+    req.sc.cdb[4] = UFS_POWERDOWN_PWR_MODE << 4;
+    rsp = zena_ufs_xfer(q, TEST_UFS_TABLE, &req, UFS_UTP_NO_DATA_TRANSFER, 0);
+    g_assert_cmpuint(rsp.header.scsi_status, ==, GOOD);
 }
 
 void zena_ufs_ready(QTestState *q, uint32_t table)

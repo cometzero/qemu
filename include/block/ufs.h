@@ -365,6 +365,43 @@ typedef struct QEMU_PACKED GeometryDescriptor {
 
 #define UFS_GEOMETRY_CAPACITY_SHIFT 9
 
+/* Configurable parameters for eight consecutive LUs in each descriptor. */
+#define UFS_CONFIG_LUS_PER_DESC 8
+
+typedef struct QEMU_PACKED UfsUnitConfig {
+    uint8_t lu_enable;
+    uint8_t boot_lun_id;
+    uint8_t lu_write_protect;
+    uint8_t memory_type;
+    uint32_t num_alloc_units;
+    uint8_t data_reliability;
+    uint8_t logical_block_size;
+    uint8_t provisioning_type;
+    uint16_t context_capabilities;
+    uint8_t reserved[9];
+    uint32_t wb_alloc_units;
+} UfsUnitConfig;
+
+typedef struct QEMU_PACKED UfsConfigDescriptor {
+    uint8_t length;
+    uint8_t descriptor_idn;
+    uint8_t conf_desc_continue;
+    uint8_t boot_enable;
+    uint8_t descr_access_en;
+    uint8_t init_power_mode;
+    uint8_t high_priority_lun;
+    uint8_t secure_removal_type;
+    uint8_t init_active_icc_level;
+    uint16_t periodic_rtc_update;
+    uint8_t reserved;
+    uint8_t rpmb_region_enable;
+    uint8_t rpmb_region_sizes[3];
+    uint8_t wb_preserve_user_space;
+    uint8_t wb_buffer_type;
+    uint32_t wb_alloc_units;
+    UfsUnitConfig units[UFS_CONFIG_LUS_PER_DESC];
+} UfsConfigDescriptor;
+
 typedef struct QEMU_PACKED UnitDescriptor {
     uint8_t length;
     uint8_t descriptor_idn;
@@ -1394,6 +1431,9 @@ static inline void _ufs_check_size(void)
     QEMU_BUILD_BUG_ON(sizeof(UfsMcqOpReg) != 48);
     QEMU_BUILD_BUG_ON(sizeof(DeviceDescriptor) != 89);
     QEMU_BUILD_BUG_ON(sizeof(GeometryDescriptor) != 105);
+    QEMU_BUILD_BUG_ON(sizeof(UfsUnitConfig) != 0x1a);
+    QEMU_BUILD_BUG_ON(offsetof(UfsConfigDescriptor, units) != 0x16);
+    QEMU_BUILD_BUG_ON(sizeof(UfsConfigDescriptor) != 0xe6);
     QEMU_BUILD_BUG_ON(sizeof(UnitDescriptor) != 45);
     QEMU_BUILD_BUG_ON(sizeof(RpmbUnitDescriptor) != 35);
     QEMU_BUILD_BUG_ON(sizeof(PowerParametersDescriptor) != 98);

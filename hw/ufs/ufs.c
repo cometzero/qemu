@@ -14,6 +14,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "system/system.h"
 #include "qapi/error.h"
 #include "qapi/qapi-type-infos-common.h"
 #include "qapi/visitor.h"
@@ -946,6 +947,7 @@ static void ufs_hce_reset(UfsHc *u)
     int i;
 
     trace_ufs_hce_reset();
+    u->config_next_index = 0;
 
     u->resetting = true;
 
@@ -1656,9 +1658,19 @@ static UfsReqResult ufs_exec_scsi_cmd(UfsRequest *req)
 
     trace_ufs_exec_scsi_cmd(req->slot, lun, req->req_upiu.sc.cdb[0]);
 
-    if (!is_wlun(lun) && (lun >= UFS_MAX_LUS || u->lus[lun] == NULL)) {
-        trace_ufs_err_scsi_cmd_invalid_lun(lun);
-        return UFS_REQUEST_FAIL;
+    if (!is_wlun(lun)) {
+        if (lun >= UFS_MAX_LUS || !u->lus[lun]) {
+            trace_ufs_err_scsi_cmd_invalid_lun(lun);
+            return UFS_REQUEST_FAIL;
+        }
+        if (!u->lus[lun]->unit_desc.lu_enable) {
+            uint8_t sense[UFS_SENSE_SIZE];
+
+            scsi_build_sense(sense, SENSE_CODE(LUN_NOT_SUPPORTED));
+            ufs_build_scsi_response_upiu(req, sense, sizeof(sense), 0,
+                                         CHECK_CONDITION);
+            return UFS_REQUEST_SUCCESS;
+        }
     }
 
     switch (lun) {
@@ -1860,7 +1872,8 @@ static QueryRespCode ufs_exec_query_flag(UfsRequest *req, int op)
 
 static const int attr_permission[UFS_QUERY_ATTR_IDN_COUNT] = {
     /* booting is not supported */
-    [UFS_QUERY_ATTR_IDN_BOOT_LU_EN] = UFS_QUERY_ATTR_READ,
+    [UFS_QUERY_ATTR_IDN_BOOT_LU_EN] =
+        UFS_QUERY_ATTR_READ | UFS_QUERY_ATTR_WRITE,
     [UFS_QUERY_ATTR_IDN_POWER_MODE] = UFS_QUERY_ATTR_READ,
     [UFS_QUERY_ATTR_IDN_ACTIVE_ICC_LVL] =
         UFS_QUERY_ATTR_READ | UFS_QUERY_ATTR_WRITE,
@@ -1874,7 +1887,8 @@ static const int attr_permission[UFS_QUERY_ATTR_IDN_COUNT] = {
     [UFS_QUERY_ATTR_IDN_DYN_CAP_NEEDED] = UFS_QUERY_ATTR_READ,
     [UFS_QUERY_ATTR_IDN_REF_CLK_FREQ] =
         UFS_QUERY_ATTR_READ | UFS_QUERY_ATTR_WRITE,
-    [UFS_QUERY_ATTR_IDN_CONF_DESC_LOCK] = UFS_QUERY_ATTR_READ,
+    [UFS_QUERY_ATTR_IDN_CONF_DESC_LOCK] =
+        UFS_QUERY_ATTR_READ | UFS_QUERY_ATTR_WRITE,
     [UFS_QUERY_ATTR_IDN_MAX_NUM_OF_RTT] =
         UFS_QUERY_ATTR_READ | UFS_QUERY_ATTR_WRITE,
     [UFS_QUERY_ATTR_IDN_EE_CONTROL] =
@@ -2269,6 +2283,9 @@ static QueryRespCode ufs_hid_write_defrag_operation(UfsHc *u, uint32_t value)
 static QueryRespCode ufs_write_attr_value(UfsHc *u, uint8_t idn, uint32_t value)
 {
     switch (idn) {
+    case UFS_QUERY_ATTR_IDN_BOOT_LU_EN:
+    case UFS_QUERY_ATTR_IDN_CONF_DESC_LOCK:
+        return ufs_config_write_attr(u, idn, value);
     case UFS_QUERY_ATTR_IDN_ACTIVE_ICC_LVL:
         if (value > UFS_QUERY_ATTR_ACTIVE_ICC_MAXVALUE) {
             return UFS_QUERY_RESULT_INVALID_VALUE;
@@ -2346,6 +2363,15 @@ static QueryRespCode ufs_exec_query_attr(UfsRequest *req, int op)
     uint32_t value;
     QueryRespCode ret;
 
+    if (idn == UFS_QUERY_ATTR_IDN_BOOT_LU_EN ||
+        idn == UFS_QUERY_ATTR_IDN_CONF_DESC_LOCK) {
+        if (req->req_upiu.qr.selector) {
+            return UFS_QUERY_RESULT_INVALID_SELECTOR;
+        }
+        if (req->req_upiu.qr.index) {
+            return UFS_QUERY_RESULT_INVALID_INDEX;
+        }
+    }
     ret = ufs_attr_check_idn_valid(idn, op);
     if (ret) {
         return ret;
@@ -2503,6 +2529,9 @@ static QueryRespCode ufs_read_desc(UfsRequest *req)
         memcpy(&req->rsp_upiu.qr.data, &u->device_desc, sizeof(u->device_desc));
         status = UFS_QUERY_RESULT_SUCCESS;
         break;
+    case UFS_QUERY_DESC_IDN_CONFIGURATION:
+        status = ufs_config_read(req);
+        break;
     case UFS_QUERY_DESC_IDN_UNIT:
         status = ufs_read_unit_desc(req);
         break;
@@ -2581,8 +2610,8 @@ static QueryRespCode ufs_exec_query_write(UfsRequest *req)
         status = UFS_QUERY_RESULT_SUCCESS;
         break;
     case UFS_UPIU_QUERY_OPCODE_WRITE_DESC:
-        /* write descriptor is not supported */
-        status = UFS_QUERY_RESULT_NOT_WRITEABLE;
+        status = req->req_upiu.qr.idn == UFS_QUERY_DESC_IDN_CONFIGURATION ?
+                 ufs_config_write(req) : UFS_QUERY_RESULT_NOT_WRITEABLE;
         break;
     case UFS_UPIU_QUERY_OPCODE_WRITE_ATTR:
         status = ufs_exec_query_attr(req, UFS_QUERY_ATTR_WRITE);
@@ -3217,7 +3246,7 @@ static void ufs_init_hc(UfsHc *u)
     memset(&u->device_desc, 0, sizeof(DeviceDescriptor));
     u->device_desc.length = sizeof(DeviceDescriptor);
     u->device_desc.descriptor_idn = UFS_QUERY_DESC_IDN_DEVICE;
-    u->device_desc.device_sub_class = 0x01;
+    u->device_desc.device_sub_class = 0x00; /* Embedded bootable device */
     u->device_desc.number_lu = 0x00;
     u->device_desc.number_wlu = 0x04;
     u->device_desc.init_power_mode = UFS_ACTIVE_PWR_MODE;
@@ -3227,8 +3256,8 @@ static void ufs_init_hc(UfsHc *u)
     u->device_desc.product_name = 0x01;
     u->device_desc.serial_number = 0x02;
     u->device_desc.oem_id = 0x03;
-    u->device_desc.ud_0_base_offset = 0x16;
-    u->device_desc.ud_config_p_length = 0x1A;
+    u->device_desc.ud_0_base_offset = offsetof(UfsConfigDescriptor, units);
+    u->device_desc.ud_config_p_length = sizeof(UfsUnitConfig);
     u->device_desc.device_rtt_cap = 0x02;
     u->device_desc.ufs_features_support = UFS_DEV_HIGH_TEMP_NOTIF |
         UFS_DEV_LOW_TEMP_NOTIF;
@@ -3270,8 +3299,6 @@ static void ufs_init_hc(UfsHc *u)
     u->attributes.max_data_in_size = 0x08;
     u->attributes.max_data_out_size = 0x08;
     u->attributes.ref_clk_freq = 0x01; /* 26 MHz */
-    /* configure descriptor is not supported */
-    u->attributes.config_descr_lock = 0x01;
     u->attributes.max_num_of_rtt = 0x02;
     u->attributes.device_too_high_temp_boundary = UFS_TOO_HIGH_TEMP_BOUNDARY;
     u->attributes.device_too_low_temp_boundary = UFS_TOO_LOW_TEMP_BOUNDARY;
@@ -3369,12 +3396,27 @@ const PropertyInfo ufs_prop_fault_inject_mode = {
     .realized_set_allowed = true,
 };
 
+/* Cold-plugged UFS LUs are realized after the controller. */
+static void ufs_check_boot_lus(Notifier *notifier, void *unused)
+{
+    UfsHc *u = container_of(notifier, UfsHc, config_ready);
+
+    for (unsigned i = 0; i < UFS_MAX_LUS; i++) {
+        if (u->config.boot_id[i] && !u->lus[i]) {
+            error_setg(&error_fatal,
+                       "UFS lu-config expects Boot LU %c at LUN %u, "
+                       "but no ufs-lu is attached there",
+                       'A' + u->config.boot_id[i] - 1, i);
+        }
+    }
+}
+
 bool ufs_realize(UfsHc *u, DeviceState *dev, AddressSpace *dma_as, Error **errp)
 {
     u->dev = dev;
     u->dma_as = dma_as;
 
-    if (!ufs_check_constraints(u, errp)) {
+    if (!ufs_check_constraints(u, errp) || !ufs_config_load(u, errp)) {
         return false;
     }
 
@@ -3383,6 +3425,7 @@ bool ufs_realize(UfsHc *u, DeviceState *dev, AddressSpace *dma_as, Error **errp)
 
     ufs_init_state(u);
     ufs_init_hc(u);
+    ufs_config_apply(u);
     if (u->params.model_link) {
         ufs_link_reset(u);
     }
@@ -3393,12 +3436,20 @@ bool ufs_realize(UfsHc *u, DeviceState *dev, AddressSpace *dma_as, Error **errp)
     ufs_init_wlu(&u->dev_wlu, UFS_UPIU_UFS_DEVICE_WLUN);
     ufs_init_wlu(&u->boot_wlu, UFS_UPIU_BOOT_WLUN);
     ufs_init_wlu(&u->rpmb_wlu, UFS_UPIU_RPMB_WLUN);
+    if (u->config_generation && !dev->hotplugged) {
+        u->config_ready.notify = ufs_check_boot_lus;
+        qemu_add_machine_init_done_notifier(&u->config_ready);
+    }
 
     return true;
 }
 
 void ufs_unrealize(UfsHc *u)
 {
+    if (u->config_ready.notify) {
+        qemu_remove_machine_init_done_notifier(&u->config_ready);
+        u->config_ready.notify = NULL;
+    }
     timer_del(&u->idle_timer);
 
     qemu_bh_delete(u->doorbell_bh);

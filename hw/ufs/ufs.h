@@ -15,6 +15,7 @@
 #include "hw/scsi/scsi.h"
 #include "block/ufs.h"
 #include "scsi/constants.h"
+#include "qemu/notify.h"
 #include "system/dma.h"
 
 #define UFS_MAX_LUS 32
@@ -187,6 +188,15 @@ typedef enum UfsLinkState {
     UFS_LINK_HIBERN8,
 } UfsLinkState;
 
+/* Zero state exposes every attached LU and leaves the boot mapping disabled. */
+typedef struct UfsLuConfig {
+    uint8_t boot_enable;
+    uint8_t selected;
+    uint8_t locked;
+    uint8_t disabled[UFS_MAX_LUS];
+    uint8_t boot_id[UFS_MAX_LUS];
+} UfsLuConfig;
+
 typedef struct UfsHc {
     DeviceState *dev;
     AddressSpace *dma_as;
@@ -204,6 +214,13 @@ typedef struct UfsHc {
     UfsLu dev_wlu;
     bool power_busy;
     UfsLu boot_wlu;
+    BlockBackend *lu_config;
+    UfsLuConfig config;
+    UfsLuConfig pending_config;
+    uint64_t config_generation;
+    uint8_t config_next_index;
+    bool config_busy;
+    Notifier config_ready;
     UfsLu rpmb_wlu;
     DeviceDescriptor device_desc;
     GeometryDescriptor geometry_desc;
@@ -305,6 +322,13 @@ static inline bool ufs_mcq_cq_full(UfsHc *u, uint32_t qid)
     tail = (tail + sizeof(UfsCqEntry)) % (sizeof(UfsCqEntry) * cq_size);
     return tail == ufs_mcq_cq_head(u, qid);
 }
+
+bool ufs_config_load(UfsHc *u, Error **errp);
+void ufs_config_apply(UfsHc *u);
+UfsLu *ufs_boot_lu(UfsHc *u);
+QueryRespCode ufs_config_read(UfsRequest *req);
+QueryRespCode ufs_config_write(UfsRequest *req);
+QueryRespCode ufs_config_write_attr(UfsHc *u, uint8_t idn, uint32_t value);
 
 static inline uint64_t ufs_unit_to_byte(UfsHc *u, uint32_t unit)
 {

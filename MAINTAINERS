@@ -2811,6 +2811,7 @@ S: Supported
 F: hw/ufs/*
 F: include/block/ufs.h
 F: tests/qtest/ufs-test.c
+F: tests/qtest/zena-ufs-*
 F: docs/system/devices/ufs.rst
 
 megasas

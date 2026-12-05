@@ -18,9 +18,12 @@
 uint32_t zena_ufs_uic(QTestState *q, uint32_t command, uint32_t attr,
                       uint32_t value);
 void zena_ufs_enable(QTestState *q, uint32_t table);
+UtpUpiuRsp zena_ufs_xfer(QTestState *q, uint32_t table, const UtpUpiuReq *req,
+                         uint32_t direction, uint32_t data);
 void zena_ufs_submit(QTestState *q, uint32_t table, uint8_t op, uint32_t data);
 unsigned zena_ufs_complete(QTestState *q, uint32_t table);
 void zena_ufs_ready(QTestState *q, uint32_t table);
+void zena_ufs_powerdown(QTestState *q);
 void zena_ufs_descriptor(QTestState *q, uint32_t table, uint8_t id,
                          void *result, unsigned len);
 

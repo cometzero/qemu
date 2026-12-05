@@ -6,6 +6,7 @@
 
 #include "qemu/osdep.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/core/qdev-properties-system.h"
 #include "ufs.h"
 #include "ufs-sysbus.h"
 #include "migration/vmstate.h"
@@ -66,6 +67,7 @@ static void ufs_sysbus_init(Object *obj)
 }
 
 static const Property ufs_sysbus_props[] = {
+    DEFINE_PROP_DRIVE("lu-config", SysbusUfsState, ufs.lu_config),
     DEFINE_PROP_STRING("serial", SysbusUfsState, ufs.params.serial),
     DEFINE_PROP_UINT8("nutrs", SysbusUfsState, ufs.params.nutrs, 32),
     DEFINE_PROP_UINT8("nutmrs", SysbusUfsState, ufs.params.nutmrs, 8),
