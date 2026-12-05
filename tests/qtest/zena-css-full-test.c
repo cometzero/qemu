@@ -769,6 +769,7 @@ static void test_cfg2_v2_3(gconstpointer opaque)
                                 ncpu);
     const uint64_t high = 0x880000000ULL;
     const uint64_t end = 0xe00000000ULL;
+    const uint64_t fmu = 0x20000d2500000ULL;
 
     qtest_writel(q, 0x80000000, 1);
     qtest_writel(q, high, 2);
@@ -782,6 +783,14 @@ static void test_cfg2_v2_3(gconstpointer opaque)
     g_assert_cmphex(qtest_readl(q, 0x20000000000ULL), ==, 0);
     g_assert_cmpuint(get_uint(q, "/machine/rse/bootctrl",
                               "sam-event-counters"), ==, 4);
+    g_assert_cmpuint(get_uint(q, "/machine/ap-gic-fmu/arm-gic720ae-fmu[0]",
+                              "size"), ==, 0x10000);
+    g_assert_cmphex(qtest_readl(q, fmu + 0xffc), ==, 0xb1);
+    g_assert_cmphex(qtest_readl(q, fmu + 0xfffc), ==, 0);
+    qtest_writel(q, fmu + 0xf20, 0xbe);
+    qtest_writel(q, fmu + 0xfffc, 1);
+    g_assert_cmphex(qtest_readl(q, fmu + 0xfffc), ==, 0);
+    g_assert_cmphex(qtest_readl(q, fmu + 0xf20), ==, 0);
     qtest_quit(q);
 }
 

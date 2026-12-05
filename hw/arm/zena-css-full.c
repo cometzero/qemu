@@ -931,17 +931,23 @@ static void zena_full_init(MachineState *ms)
         }
         DeviceState *gic_fmu = qdev_new(TYPE_ARM_GIC720AE_FMU);
         hwaddr gic_fmu_base = 0x20000d2500000ULL;
+        MemoryRegion *gic_fmu_mr;
 
         object_property_add_child(OBJECT(s), "ap-gic-fmu", OBJECT(gic_fmu));
         /* Installed Cfg2 exposes all six types and one FMU-visible GCI. */
         qdev_prop_set_uint32(gic_fmu, "present-mask", 0x3f);
         qdev_prop_set_uint32(gic_fmu, "gci-count", 1);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(gic_fmu), &error_fatal);
+        gic_fmu_mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(gic_fmu), 0);
+        if (s->cfg2_v2_3) {
+            /* Cfg2 decodes 64 KiB; the component ID is at +0xffc only. */
+            memory_region_set_size(gic_fmu_mr, 64 * KiB);
+        }
         memory_region_add_subregion(get_system_memory(), gic_fmu_base,
-            sysbus_mmio_get_region(SYS_BUS_DEVICE(gic_fmu), 0));
+                                    gic_fmu_mr);
         zena_fabric_export(s->fabric, "ap-gic-fmu", gic_fmu_base,
-                           get_system_memory(), gic_fmu_base, 0x1000,
-                           ZENA_FABRIC_SECURE);
+                           get_system_memory(), gic_fmu_base,
+                           memory_region_size(gic_fmu_mr), ZENA_FABRIC_SECURE);
         /* FVP fmu_eri_cri_signal events: CRI -> 78, ERI -> 77. */
         for (unsigned i = 0; i < 2; i++) {
             sysbus_connect_irq(SYS_BUS_DEVICE(gic_fmu), i,

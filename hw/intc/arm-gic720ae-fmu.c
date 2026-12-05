@@ -363,6 +363,11 @@ static MemTxResult fmu_write_attrs(void *opaque, hwaddr offset, uint64_t value,
         fmu_error(s, s->mhu_profile ? 2 : 5, 0, 9, false);
         return MEMTX_OK;
     }
+    /* The reserved cfg2 pages read zero; an unlocked write consumes the key. */
+    if (offset >= 0x1000) {
+        s->unlocked = false;
+        return unlocked ? MEMTX_OK : MEMTX_ERROR;
+    }
     if (offset == 0xf20) {
         s->unlocked = size == 4 && (value & 0xff) == 0xbe;
         if (size != 4) {
