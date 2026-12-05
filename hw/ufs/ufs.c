@@ -2072,8 +2072,6 @@ static uint32_t ufs_read_attr_value(UfsHc *u, uint8_t idn)
         return u->attributes.refresh_freq;
     case UFS_QUERY_ATTR_IDN_REFRESH_UNIT:
         return u->attributes.refresh_unit;
-    case UFS_QUERY_ATTR_IDN_DEVICE_LEVEL_EXCEPTION_ID:
-        return be64_to_cpu(u->attributes.device_level_exception_id);
     case UFS_QUERY_ATTR_IDN_DEFRAG_OP:
         return u->attributes.defrag_op;
     case UFS_QUERY_ATTR_IDN_HID_AVAIL_SIZE:
@@ -2294,9 +2292,6 @@ static QueryRespCode ufs_write_attr_value(UfsHc *u, uint8_t idn, uint32_t value)
     case UFS_QUERY_ATTR_IDN_PSA_DATA_SIZE:
         u->attributes.psa_data_size = cpu_to_be32(value);
         break;
-    case UFS_QUERY_ATTR_IDN_TIMESTAMP:
-        u->attributes.timestamp = cpu_to_be64(value);
-        break;
     case UFS_QUERY_ATTR_IDN_WB_BUFF_RESIZE_EN:
         if (value >= UFS_WB_RESIZE_OP_MAX) {
             return UFS_QUERY_RESULT_INVALID_VALUE;
@@ -2347,6 +2342,16 @@ static QueryRespCode ufs_exec_query_attr(UfsRequest *req, int op)
     ret = ufs_attr_check_idn_valid(idn, op);
     if (ret) {
         return ret;
+    }
+
+    if (idn == UFS_QUERY_ATTR_IDN_TIMESTAMP) {
+        u->attributes.timestamp = req->req_upiu.qr.value64;
+        req->rsp_upiu.qr.value64 = u->attributes.timestamp;
+        return UFS_QUERY_RESULT_SUCCESS;
+    }
+    if (idn == UFS_QUERY_ATTR_IDN_DEVICE_LEVEL_EXCEPTION_ID) {
+        req->rsp_upiu.qr.value64 = u->attributes.device_level_exception_id;
+        return UFS_QUERY_RESULT_SUCCESS;
     }
 
     if (op == UFS_QUERY_ATTR_READ) {
@@ -2608,7 +2613,10 @@ static UfsReqResult ufs_exec_query_cmd(UfsRequest *req)
         status = UFS_QUERY_RESULT_GENERAL_FAILURE;
     }
 
-    data_segment_length = be16_to_cpu(req->rsp_upiu.qr.length);
+    data_segment_length =
+        status == UFS_QUERY_RESULT_SUCCESS &&
+        req->req_upiu.qr.opcode == UFS_UPIU_QUERY_OPCODE_READ_DESC ?
+        be16_to_cpu(req->rsp_upiu.qr.length) : 0;
     ufs_build_upiu_header(req, UFS_UPIU_TRANSACTION_QUERY_RSP, 0, status, 0,
                           data_segment_length);
     ufs_build_query_response(req);

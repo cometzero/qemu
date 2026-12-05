@@ -290,7 +290,7 @@ static int ufs_mcq_poll_cq(QUfs *ufs, UfsCqEntry *cqe, uint16_t n_cqe)
 static enum UtpOcsCodes ufs_send_query(QUfs *ufs, uint8_t query_function,
                                        uint8_t query_opcode, uint8_t idn,
                                        uint8_t index, uint8_t selector,
-                                       uint32_t attr_value, UtpUpiuRsp *rsp_out)
+                                       uint64_t attr_value, UtpUpiuRsp *rsp_out)
 {
     int cmd_desc_slot = alloc_cmd_desc_slot(ufs);
     uint64_t req_upiu_addr =
@@ -302,17 +302,19 @@ static enum UtpOcsCodes ufs_send_query(QUfs *ufs, uint8_t query_function,
     req_upiu.header.trans_type = UFS_UPIU_TRANSACTION_QUERY_REQ;
     req_upiu.header.query_func = query_function;
     req_upiu.header.task_tag = cmd_desc_slot;
-    /*
-     * QEMU UFS does not currently support Write descriptor,
-     * so the value of data_segment_length is always 0.
-     */
-    req_upiu.header.data_segment_length = 0;
     req_upiu.qr.opcode = query_opcode;
     req_upiu.qr.idn = idn;
     req_upiu.qr.index = index;
     req_upiu.qr.selector = selector;
-    req_upiu.qr.value = cpu_to_be32(attr_value);
-    req_upiu.qr.length = UFS_QUERY_DESC_MAX_SIZE;
+    if (query_opcode == UFS_UPIU_QUERY_OPCODE_READ_DESC) {
+        req_upiu.qr.length = cpu_to_be16(UFS_QUERY_DESC_MAX_SIZE);
+    } else if (query_opcode == UFS_UPIU_QUERY_OPCODE_WRITE_ATTR &&
+               idn == UFS_QUERY_ATTR_IDN_TIMESTAMP) {
+        /* OSF3 starts four bytes into the Query TSF, as on the wire. */
+        stq_be_p((uint8_t *)&req_upiu.qr + 4, attr_value);
+    } else {
+        req_upiu.qr.value = cpu_to_be32(attr_value);
+    }
     qtest_memwrite(ufs->dev.bus->qts, req_upiu_addr, &req_upiu,
                    sizeof(req_upiu));
 
@@ -1239,6 +1241,23 @@ static void ufstest_query_attr_request(void *obj, void *data,
     g_assert_cmpuint(ocs, ==, UFS_OCS_SUCCESS);
     g_assert_cmpuint(rsp_upiu.header.response, ==, UFS_COMMAND_RESULT_SUCCESS);
     g_assert_cmpuint(rsp_upiu.qr.value, ==, cpu_to_be32(0x00));
+
+    /* A QWORD timestamp uses OSF3 onward, including the legacy length field. */
+    ocs = ufs_send_query(ufs, UFS_UPIU_QUERY_FUNC_STANDARD_WRITE_REQUEST,
+                         UFS_UPIU_QUERY_OPCODE_WRITE_ATTR,
+                         UFS_QUERY_ATTR_IDN_TIMESTAMP, 0, 0,
+                         UINT64_C(0x123456789abcdef0), &rsp_upiu);
+    g_assert_cmpuint(ocs, ==, UFS_OCS_SUCCESS);
+    g_assert_cmphex(rsp_upiu.header.data_segment_length, ==, 0);
+    g_assert_cmphex(ldq_be_p((uint8_t *)&rsp_upiu.qr + 4), ==,
+                    UINT64_C(0x123456789abcdef0));
+
+    ocs = ufs_send_query(ufs, UFS_UPIU_QUERY_FUNC_STANDARD_READ_REQUEST,
+                         UFS_UPIU_QUERY_OPCODE_READ_ATTR,
+                         UFS_QUERY_ATTR_IDN_TIMESTAMP, 0, 0, 0, &rsp_upiu);
+    g_assert_cmpuint(ocs, ==, UFS_OCS_INVALID_CMD_TABLE_ATTR);
+    g_assert_cmpuint(rsp_upiu.header.response, ==,
+                     UFS_QUERY_RESULT_NOT_READABLE);
 
     /* Reset Written Attributes */
     ocs = ufs_send_query(ufs, UFS_UPIU_QUERY_FUNC_STANDARD_WRITE_REQUEST,

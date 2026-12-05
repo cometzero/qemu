@@ -560,9 +560,14 @@ typedef struct QEMU_PACKED UtpUpiuQuery {
     uint8_t idn;
     uint8_t index;
     uint8_t selector;
-    uint16_t reserved_osf;
-    uint16_t length;
-    uint32_t value;
+    union {
+        struct {
+            uint16_t reserved_osf;
+            uint16_t length;
+            uint32_t value;
+        };
+        uint64_t value64; /* QWORD attributes start at OSF3 in UFS 4.0. */
+    };
     uint32_t reserved[2];
     /* EHS length should be 0. We don't have to worry about EHS area. */
     uint8_t data[UFS_MAX_QUERY_DATA_SIZE];
