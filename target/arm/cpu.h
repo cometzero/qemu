@@ -794,6 +794,7 @@ typedef struct CPUArchState {
     uint64_t a720ae_cpupwrctlr;
     uint64_t r82_cpupwrctlr;
     uint64_t a720ae_trfcr[2];
+    uint64_t mpam_el[4];
 
     /* AArch64 R-profile PMSA state, separate from the AArch32 MPU banks. */
     struct {
@@ -1079,6 +1080,7 @@ struct ArchCPU {
     bool has_el3;
     /* CPU has PMU (Performance Monitor Unit) */
     bool has_pmu;
+    bool cfg2_mpam;
     /* CPU has VFP */
     bool has_vfp;
     /* CPU has 32 VFP registers */

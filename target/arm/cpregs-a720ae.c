@@ -94,6 +94,73 @@ static void trfcr_write(CPUARMState *env, const ARMCPRegInfo *ri,
     env->a720ae_trfcr[index] = value & (index ? 0x6b : 0x63);
 }
 
+/* Cfg2 exposes physical PARTIDs 0..63 and PMGs 0..1 to software. */
+#define MPAM_LABEL_MASK  UINT64_C(0x0101003f003f)
+#define MPAM_EN          BIT_ULL(63)
+#define MPAM_TRAPLOWER   BIT_ULL(62)
+#define MPAM_TRAP_EL0    BIT_ULL(49)
+#define MPAM_TRAP_EL1    BIT_ULL(48)
+
+static CPAccessResult mpam_access(CPUARMState *env, const ARMCPRegInfo *ri,
+                                  bool isread)
+{
+    int el = arm_current_el(env);
+
+    if (el < 3 && (env->mpam_el[3] & MPAM_TRAPLOWER)) {
+        return CP_ACCESS_TRAP_EL3;
+    }
+    if (el == 1 && arm_is_el2_enabled(env) && ri->crm == 5 &&
+        (env->mpam_el[2] & (ri->opc2 ? MPAM_TRAP_EL0 : MPAM_TRAP_EL1))) {
+        return CP_ACCESS_TRAP_EL2;
+    }
+    return CP_ACCESS_OK;
+}
+
+static uint64_t mpam_read(CPUARMState *env, const ARMCPRegInfo *ri)
+{
+    uint64_t value = raw_read(env, ri);
+
+    return value | (env->mpam_el[3] & MPAM_EN);
+}
+
+static void mpam_write(CPUARMState *env, const ARMCPRegInfo *ri, uint64_t value)
+{
+    uint64_t mask = MPAM_LABEL_MASK;
+
+    if (ri->opc1 == 6) {
+        mask |= MPAM_EN | MPAM_TRAPLOWER;
+    } else if (ri->opc1 == 4) {
+        mask |= MPAM_TRAP_EL0 | MPAM_TRAP_EL1;
+    }
+    raw_write(env, ri, value & mask);
+}
+
+static const ARMCPRegInfo cfg2_mpam_regs[] = {
+    { .name = "MPAMIDR_EL1", .state = ARM_CP_STATE_AA64,
+      .opc0 = 3, .opc1 = 0, .crn = 10, .crm = 4, .opc2 = 4,
+      .access = PL1_R, .type = ARM_CP_CONST, .accessfn = mpam_access,
+      .resetvalue = UINT64_C(0x10000003f) },
+    { .name = "MPAM0_EL1", .state = ARM_CP_STATE_AA64,
+      .opc0 = 3, .opc1 = 0, .crn = 10, .crm = 5, .opc2 = 1,
+      .access = PL1_RW, .accessfn = mpam_access, .writefn = mpam_write,
+      .fieldoffset = offsetof(CPUARMState, mpam_el[0]) },
+    { .name = "MPAM1_EL1", .state = ARM_CP_STATE_AA64,
+      .opc0 = 3, .opc1 = 0, .crn = 10, .crm = 5, .opc2 = 0,
+      .access = PL1_RW, .accessfn = mpam_access, .writefn = mpam_write,
+      .readfn = mpam_read, .fieldoffset = offsetof(CPUARMState, mpam_el[1]),
+      .nv2_redirect_offset = 0x900 | NV2_REDIR_NV1,
+      .vhe_redir_to_el2 = ENCODE_AA64_CP_REG(3, 4, 10, 5, 0),
+      .vhe_redir_to_el01 = ENCODE_AA64_CP_REG(3, 5, 10, 5, 0) },
+    { .name = "MPAM2_EL2", .state = ARM_CP_STATE_AA64,
+      .opc0 = 3, .opc1 = 4, .crn = 10, .crm = 5, .opc2 = 0,
+      .access = PL2_RW, .accessfn = mpam_access, .writefn = mpam_write,
+      .readfn = mpam_read, .fieldoffset = offsetof(CPUARMState, mpam_el[2]) },
+    { .name = "MPAM3_EL3", .state = ARM_CP_STATE_AA64,
+      .opc0 = 3, .opc1 = 6, .crn = 10, .crm = 5, .opc2 = 0,
+      .access = PL3_RW, .writefn = mpam_write, .resetvalue = MPAM_TRAPLOWER,
+      .fgt = FGT_MPAM3_EL3, .fieldoffset = offsetof(CPUARMState, mpam_el[3]) },
+};
+
 void arm_register_a720ae_cp_regs(ARMCPU *cpu)
 {
     static const ARMCPRegInfo regs[] = {
@@ -147,4 +214,7 @@ void arm_register_a720ae_cp_regs(ARMCPU *cpu)
 
     /* TCG does not model cache allocation or retention timing. */
     define_arm_cp_regs(cpu, regs);
+    if (cpu->cfg2_mpam) {
+        define_arm_cp_regs(cpu, cfg2_mpam_regs);
+    }
 }

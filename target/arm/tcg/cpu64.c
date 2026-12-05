@@ -1062,10 +1062,14 @@ static void aarch64_a720ae_initfn(Object *obj)
     ARMCPU *cpu = ARM_CPU(obj);
     ARMISARegisters *isar = &cpu->isar;
 
-    cpu->dtb_compatible = "arm,cortex-a720ae";
 #ifndef CONFIG_USER_ONLY
+    static const Property mpam = DEFINE_PROP_BOOL("x-mpam", ARMCPU,
+                                                 cfg2_mpam, false);
+
+    qdev_property_add_static(DEVICE(cpu), &mpam);
     cpu->has_ras_records = true;
 #endif
+    cpu->dtb_compatible = "arm,cortex-a720ae";
     set_feature(&cpu->env, ARM_FEATURE_V8);
     set_feature(&cpu->env, ARM_FEATURE_NEON);
     set_feature(&cpu->env, ARM_FEATURE_NEON_TRAPS);

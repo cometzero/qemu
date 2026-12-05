@@ -2403,7 +2403,11 @@ static void arm_cpu_realizefn(DeviceState *dev, Error **errp)
         FIELD_DP64_IDREG(isar, ID_AA64PFR0, AMU, 0);
         FIELD_DP32_IDREG(isar, ID_PFR0, AMU, 0);
         /* FEAT_MPAM (Memory Partitioning and Monitoring Extension) */
-        FIELD_DP64_IDREG(isar, ID_AA64PFR0, MPAM, 0);
+        if (cpu->cfg2_mpam && !(cpu->has_el2 && cpu->has_el3)) {
+            error_setg(errp, "Cfg2 MPAM requires EL2 and EL3");
+            return;
+        }
+        FIELD_DP64_IDREG(isar, ID_AA64PFR0, MPAM, cpu->cfg2_mpam);
     }
 
     /* MPU can be configured out of a PMSA CPU either by setting has-mpu
