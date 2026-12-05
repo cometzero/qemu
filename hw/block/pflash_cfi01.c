@@ -39,6 +39,7 @@
 #include "qemu/osdep.h"
 #include "hw/block/block.h"
 #include "hw/block/flash.h"
+#include "hw/core/loader.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-properties-system.h"
 #include "system/block-backend.h"
@@ -981,6 +982,26 @@ PFlashCFI01 *pflash_cfi01_register(hwaddr base,
 BlockBackend *pflash_cfi01_get_blk(PFlashCFI01 *fl)
 {
     return fl->blk;
+}
+
+void pflash_cfi01_load_image(PFlashCFI01 *pfl, const char *filename,
+                             Error **errp)
+{
+    uint64_t capacity = memory_region_size(&pfl->mem);
+    int64_t size = get_image_size(filename, errp);
+
+    if (size < 0) {
+        return;
+    }
+    if (size > capacity) {
+        error_setg(errp, "%s: flash image exceeds %" PRIu64 " bytes",
+                   filename, capacity);
+        return;
+    }
+    /* A ROM loader would restore factory data on subsequent guest resets. */
+    if (load_image_size(filename, pfl->storage, capacity) != size) {
+        error_setg(errp, "%s: could not read the entire flash image", filename);
+    }
 }
 
 MemoryRegion *pflash_cfi01_get_memory(PFlashCFI01 *fl)

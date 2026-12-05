@@ -577,7 +577,7 @@ static MemTxResult zena_nv_counter_write(void *opaque, hwaddr addr,
                                         uint64_t value, unsigned size,
                                         MemTxAttrs attrs)
 {
-    /* shortcut: immutable counters; add persistent storage for updates. */
+    /* Arm's development board plat_set_nv_ctr() treats both counters as RO. */
     return MEMTX_ERROR;
 }
 
@@ -907,10 +907,9 @@ static void zena_full_init(MachineState *ms)
             memset(memory_region_get_ram_ptr(flash_mr), 0xff, 128 * MiB);
         }
         memory_region_add_subregion(get_system_memory(), 0x38000000, flash_mr);
-        if (s->ap_flash && load_image_mr(s->ap_flash, flash_mr) < 0) {
-            error_report("Could not load AP flash image '%s' (maximum 128 MiB)",
-                         s->ap_flash);
-            exit(1);
+        if (s->ap_flash) {
+            pflash_cfi01_load_image(PFLASH_CFI01(flash), s->ap_flash,
+                                    &error_fatal);
         }
         zena_fabric_export(s->fabric, "ap-boot-flash", 0x38000000,
                            get_system_memory(), 0x38000000, 128 * MiB,

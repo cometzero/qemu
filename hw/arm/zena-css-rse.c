@@ -1132,11 +1132,8 @@ static void rse_add_external_devices(Object *parent, ZenaRSEDomain *s,
                           "zena-rse.flash-window", 64 * MiB);
     memory_region_add_subregion(s->root, 0xb0000000,
         rse_secure_filter(s, &s->flash_window, false, "zena-rse.flash-secure"));
-    if (image &&
-        load_image_mr(image, flash_mr) < 0) {
-        error_report("Could not load RSE flash image '%s' (maximum 64 MiB)",
-                     image);
-        exit(1);
+    if (image) {
+        pflash_cfi01_load_image(PFLASH_CFI01(flash), image, &error_fatal);
     }
     zena_rse_register_reset_device(s, flash);
     zena_fabric_export(fabric, "host-uart", 0x20000d0300000ULL,

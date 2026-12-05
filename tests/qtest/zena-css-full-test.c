@@ -1182,6 +1182,31 @@ static void test_persistent_flash(void)
     rmdir(dir);
 }
 
+static void test_factory_flash_image(gconstpointer opaque)
+{
+    bool ap = GPOINTER_TO_INT(opaque);
+    uint64_t base = ap ? 0x38000000 : 0xb0000000;
+    g_autofree char *dir = g_dir_make_tmp("zena-factory-flash-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(dir, "factory.img", NULL);
+    QTestState *q;
+
+    g_assert_true(g_file_set_contents(path, "\xc3", 1, NULL));
+    q = ap ? qtest_initf("-M zena-css-full,boot-mode=rse-rom,cfg2-v2-3=on,"
+                         "ap-flash=%s -smp 10 -nodefaults", path) :
+             qtest_initf("-M zena-css-rse,boot-mode=rom,flash-image=%s "
+                         "-nodefaults", path);
+    g_assert_cmphex(qtest_readb(q, base), ==, 0xc3);
+    g_assert_cmphex(qtest_readb(q, base + 1), ==, 0xff);
+    qtest_writeb(q, base, 0x40);
+    qtest_writeb(q, base, 0x42);
+    qtest_writeb(q, base, 0xff);
+    qtest_system_reset(q);
+    g_assert_cmphex(qtest_readb(q, base), ==, 0x42);
+    qtest_quit(q);
+    unlink(path);
+    rmdir(dir);
+}
+
 typedef struct InvalidArgs {
     const char *name;
     const char *option;
@@ -1260,6 +1285,10 @@ int main(int argc, char **argv)
     qtest_add_data_func("zena-css-full/sbist-ap16", GUINT_TO_POINTER(22),
                         test_ap_sbist);
     qtest_add_func("zena-css-full/atu-fault-routing", test_atu_fault_routing);
+    qtest_add_data_func("zena-css-full/cfg2-ap-factory-flash",
+                        GINT_TO_POINTER(true), test_factory_flash_image);
+    qtest_add_data_func("zena-css-full/rse-factory-flash",
+                        GINT_TO_POINTER(false), test_factory_flash_image);
     qtest_add_func("zena-css-full/persistent-flash", test_persistent_flash);
     qtest_add_func("zena-css-full/rom-topology", test_rom_topology);
     qtest_add_data_func("zena-css-full/cfg2-v2-3/ap4", GUINT_TO_POINTER(10),

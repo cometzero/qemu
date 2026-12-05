@@ -23,6 +23,9 @@ PFlashCFI01 *pflash_cfi01_register(hwaddr base,
                                    int be);
 BlockBackend *pflash_cfi01_get_blk(PFlashCFI01 *fl);
 MemoryRegion *pflash_cfi01_get_memory(PFlashCFI01 *fl);
+/* Initialize the writable array once, before starting the machine. */
+void pflash_cfi01_load_image(PFlashCFI01 *pfl, const char *filename,
+                             Error **errp);
 void pflash_cfi01_legacy_drive(PFlashCFI01 *dev, DriveInfo *dinfo);
 
 /* pflash_cfi02.c */
