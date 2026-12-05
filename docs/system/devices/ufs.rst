@@ -19,8 +19,9 @@ Two devices are involved:
   A logical unit attached to a host controller through ``bus=``. Each
   logical unit is backed by a block device.
 
-The well-known logical units (REPORT LUNS, UFS Device, Boot and RPMB)
-are created by the host controller and need no configuration.
+The host creates the REPORT LUNS, UFS Device, Boot and RPMB well-known
+logical units. Boot media are selected by device configuration. Normal
+RPMB data access requires its own backing store.
 
 Adding a UFS Device
 ===================
@@ -43,8 +44,25 @@ Host Controller Properties
 ==========================
 
 ``serial``
-  Serial number string. It is accepted but not reported to the guest
-  yet; the serial number string descriptor reads back empty.
+  UTF-8 serial number returned in the UTF-16BE String Descriptor.
+  Set a distinct serial for each device used with the Linux RPMB framework.
+
+``lu-config``
+  Optional writable 4096-byte block backend for configuration and Boot LU
+  selection. Start with a new zero-filled file. Reuse it with the same LU
+  images to retain the mapping, selection and descriptor lock across QEMU
+  restarts. An omitted backend keeps these settings for the running device.
+
+``rpmb``
+  Optional writable 263168-byte block backend for normal RPMB region 0.
+  A new zero-filled file exposes 512 authenticated 256-byte data blocks,
+  one write-once key and a write counter. The backing file contains key
+  material. Anyone with host access to it can copy or roll back the store.
+
+``case-temperature``
+  Simulated case temperature in UFS units (degrees Celsius plus 80).
+  The default 120 represents 40 degrees Celsius. QMP ``qom-set`` can
+  change this value during operation to exercise threshold notifications.
 
 ``nutrs`` (default 32, maximum 32)
   Number of UTP transfer request slots.
@@ -59,8 +77,10 @@ Host Controller Properties
 ``mcq-maxq`` (default 2, maximum 31)
   Number of MCQ submission and completion queue pairs.
 
-``wb-max-size``, ``wb-min-size`` (default 0x400 and 0x100)
-  Maximum and minimum WriteBooster buffer size, in allocation units.
+``wb-max-size``, ``wb-min-size``
+  Maximum and minimum shared WriteBooster size in 4 MiB allocation units.
+  PCI defaults to 0x400 and 0x100, SysBus to 8 and 2. The functional
+  link profile limits the advertised units to the attached media capacity.
   ``wb-min-size`` must not exceed ``wb-max-size``.
 
 Logical Unit Properties
@@ -73,19 +93,46 @@ Logical Unit Properties
   Logical unit number, 0 to 31. A host controller accepts up to 32
   logical units.
 
+Boot LU provisioning
+====================
+
+Attach the ordinary LU images before starting the guest. Read Configuration
+Descriptor 1, index 0, set ``bBootEnable`` and set ``bBootLunID`` to 1 (A)
+or 2 (B) on the desired enabled units. Use the Device Descriptor's
+``bUD0BaseOffset`` and ``bUDConfigPLength`` to locate each unit entry.
+Keep the other bytes from the read descriptor. Write the configuration
+with WRITE DESCRIPTOR, then use WRITE ATTRIBUTE ``bBootLunEn`` (IDN 0)
+to select A or B. Value 0 disables the alias. READ(6/10/16) on Boot
+W-LU 0xb0 reads the selected ordinary LU. Populate it through that
+ordinary LU. The boot alias is read-only.
+
+Each descriptor index covers eight LUs. For an update spanning indexes,
+start at index 0, set ``bConfDescContinue`` on every non-final page and
+send consecutive indexes. The final page commits the change. A duplicate
+boot ID or an enabled LU without an attached image is rejected. Media
+capacity and block size come from the backing image. Writing 1 to
+``bConfigDescrLock`` (IDN 0x0b) locks subsequent descriptor writes.
+``bBootLunEn`` can still switch between the configured images.
+
 Limitations
 ===========
 
 * By default the controller returns fixed UniPro attributes and completes
   UIC link startup, power-mode and hibernation commands immediately.
-  A board can enable the functional link on a legacy-queue
-  ``sysbus-ufs`` controller with ``model-link=on``. This models local
-  and peer DME attributes, PHY readiness, Hibern8 and transfer gating.
+  A board can enable a functional ``sysbus-ufs`` link with ``model-link=on``.
+  The default ``unipro-version=0x200`` profile models one HS-G5 lane and
+  M-PHY 5.0. Select ``0x180`` for UniPro 1.8, M-PHY 4.1 and HS-G4.
+  Both model local and peer DME attributes, PHY readiness, Hibern8 and
+  transfer gating with legacy or MCQ submission.
   Electrical signalling and physical link throughput are outside its scope.
-* Only the ``QUERY TASK`` and ``ABORT TASK`` UTP task management
-  requests are supported; other task management functions such as
-  ``LOGICAL UNIT RESET`` return ``TASK MANAGEMENT FUNCTION NOT
-  SUPPORTED``.
-* The Boot and RPMB well-known logical units only answer basic SCSI
-  commands such as INQUIRY; boot and RPMB data access are not emulated.
+* The UTP task management functions include ``QUERY TASK``, ``ABORT TASK``
+  and ``LOGICAL UNIT RESET``. The Device W-LU supports the Active, Sleep
+  and PowerDown conditions of START STOP UNIT. HCE disable preserves the
+  device power mode. On Zena, the SCP AP reset signal resets both the
+  controller and the device, restoring the device's initial Active mode.
+  Boot configuration and lock, LU contents and provisioned RPMB state
+  survive this reset.
+* Normal RPMB supports key programming, counter retrieval, authenticated
+  reads and writes and result retrieval. Advanced RPMB and authenticated
+  vendor commands are outside this profile.
 * The device cannot be migrated.

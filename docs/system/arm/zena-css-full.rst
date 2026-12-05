@@ -58,10 +58,13 @@ Both boot profiles accept ``-M zena-css-full,ap-ufs=on``. The default is
 
 The AP decodes an 8 KiB UFSHCI aperture at ``0x09000000`` and receives
 level-high SPI 284 (INTID 316). These are development model assignments.
-The controller uses legacy transfer lists, a single modeled lane and coherent
-DMA to AP system memory. The device reports UFS 4.1, UniPro 1.8 and M-PHY
-4.1. UIC commands operate on local and peer attributes, power modes and
-Hibern8. This is a functional model for driver development.
+The controller defaults to legacy transfer lists. Select MCQ with
+``-global sysbus-ufs.mcq=on``. Both use coherent AP system memory and
+the shared SPI. The device reports UFS 4.1, UniPro 2.0 and M-PHY 5.0.
+Its single modeled lane negotiates up to HS-G5. The UniPro 1.8 / HS-G4
+profile is available with ``-global sysbus-ufs.unipro-version=0x180``.
+For LU provisioning, Boot A/B and optional RPMB media see
+:doc:`../devices/ufs`.
 
 Direct boot advertises ``qemu,ufs-hci`` in the AP device tree. ROM deployments
 need a matching authenticated ``HW_CONFIG`` and an SCP image assigning INTID
