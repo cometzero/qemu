@@ -1648,11 +1648,7 @@ static void *ufs_blk_test_setup(GString *cmd_line, void *arg)
     return arg;
 }
 
-/*
- * Helper to read a single HID attribute value.
- * Returns the host-endian attribute value; asserts OCS success.
- */
-static uint32_t ufs_hid_read_attr(QUfs *ufs, uint8_t idn)
+static uint32_t ufs_test_read_attr(QUfs *ufs, uint8_t idn)
 {
     enum UtpOcsCodes ocs;
     UtpUpiuRsp rsp;
@@ -1664,20 +1660,136 @@ static uint32_t ufs_hid_read_attr(QUfs *ufs, uint8_t idn)
     return be32_to_cpu(rsp.qr.value);
 }
 
-/*
- * Helper to write a single HID attribute value.
- * Asserts OCS success.
- */
-static void ufs_hid_write_attr(QUfs *ufs, uint8_t idn, uint32_t value)
+static void ufs_test_write_query(QUfs *ufs, uint8_t op, uint8_t idn,
+                                 uint32_t value, QueryRespCode response)
 {
-    enum UtpOcsCodes ocs;
     UtpUpiuRsp rsp;
+    enum UtpOcsCodes ocs = ufs_send_query(ufs,
+        UFS_UPIU_QUERY_FUNC_STANDARD_WRITE_REQUEST, op, idn, 0, 0, value, &rsp);
 
-    ocs = ufs_send_query(ufs, UFS_UPIU_QUERY_FUNC_STANDARD_WRITE_REQUEST,
-                         UFS_UPIU_QUERY_OPCODE_WRITE_ATTR, idn, 0, 0, value,
-                         &rsp);
-    g_assert_cmpuint(ocs, ==, UFS_OCS_SUCCESS);
-    g_assert_cmpuint(rsp.header.response, ==, UFS_COMMAND_RESULT_SUCCESS);
+    g_assert_cmpuint(ocs, ==, response ? UFS_OCS_INVALID_CMD_TABLE_ATTR :
+                                         UFS_OCS_SUCCESS);
+    g_assert_cmphex(rsp.header.response, ==, response);
+}
+
+static void ufs_test_write_attr(QUfs *ufs, uint8_t idn, uint32_t value)
+{
+    ufs_test_write_query(ufs, UFS_UPIU_QUERY_OPCODE_WRITE_ATTR, idn, value,
+                         UFS_QUERY_RESULT_SUCCESS);
+}
+
+/* One device maintenance interval with the request queue idle. */
+static void ufs_test_idle_tick(QUfs *ufs)
+{
+    qtest_clock_step(ufs->dev.bus->qts, 100 * 1000 * 1000);
+}
+
+static void ufs_test_wb_resize(QUfs *ufs, unsigned op, unsigned expected)
+{
+    const uint8_t status = UFS_QUERY_ATTR_IDN_WB_BUFF_RESIZE_STATUS;
+
+    ufs_test_write_attr(ufs, UFS_QUERY_ATTR_IDN_WB_BUFF_RESIZE_EN, op);
+    g_assert_cmpint(ufs_test_read_attr(ufs, status),
+                    ==, UFS_WB_RESIZE_IN_PROGRESS);
+    ufs_test_idle_tick(ufs);
+    g_assert_cmpint(ufs_test_read_attr(ufs, status),
+                    ==, expected);
+    g_assert_cmpint(ufs_test_read_attr(ufs, status),
+                    ==, UFS_WB_RESIZE_IDLE);
+}
+
+static void ufs_test_wb_controls(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QUfs *ufs = obj;
+    UtpUpiuRsp rsp;
+    uint8_t payload[4096] = { 0x5b };
+    uint8_t write[UFS_CDB_SIZE] = { WRITE_10, [8] = 1 };
+    const uint8_t tur[UFS_CDB_SIZE] = { TEST_UNIT_READY };
+    const uint8_t mode = UFS_QUERY_ATTR_IDN_WB_BUFF_PARTIAL_FLUSH_MODE;
+    const uint8_t fifo = UFS_QUERY_ATTR_IDN_MAX_FIFO_WB_PARTIAL_FLUSH_MODE;
+    const uint8_t pin_max = UFS_QUERY_ATTR_IDN_PINNED_WB_NUM_ALLOC_UNITS;
+    const uint8_t pin_cur = UFS_QUERY_ATTR_IDN_PINNED_WB_BUFF_CURR_ALLOC_UNITS;
+    const uint8_t normal_min =
+        UFS_QUERY_ATTR_IDN_NON_PINNED_WB_MIN_NUM_ALLOC_UNITS;
+    const uint8_t available = UFS_QUERY_ATTR_IDN_AVAIL_WB_BUFF_SIZE;
+    const uint8_t pin_free = UFS_QUERY_ATTR_IDN_PINNED_WB_BUFF_AVAIL_PERCENT;
+    const uint8_t current = UFS_QUERY_ATTR_IDN_CURR_WB_BUFF_SIZE;
+    const uint8_t flush_status = UFS_QUERY_ATTR_IDN_WB_FLUSH_STATUS;
+
+    ufs_init(ufs, alloc);
+    g_assert_cmpint(ufs_send_scsi_command(ufs, 1, tur, NULL, 0, NULL, 0, &rsp),
+                    ==, UFS_OCS_SUCCESS);
+    ufs_test_write_query(ufs, UFS_UPIU_QUERY_OPCODE_SET_FLAG,
+                         UFS_QUERY_FLAG_IDN_WB_EN, 0, UFS_QUERY_RESULT_SUCCESS);
+    g_assert_cmpint(ufs_test_read_attr(ufs, current), ==, 4);
+
+    /* FIFO keeps the configured amount, even while flushing is enabled. */
+    ufs_test_write_attr(ufs, mode, UFS_WB_FLUSH_FIFO);
+    ufs_test_write_attr(ufs, fifo, 1);
+    ufs_test_write_query(ufs, UFS_UPIU_QUERY_OPCODE_WRITE_ATTR, fifo, 5,
+                         UFS_QUERY_RESULT_INVALID_VALUE);
+    g_assert_cmpint(ufs_send_scsi_command(ufs, 1, write, payload,
+                    sizeof(payload), NULL, 0, &rsp), ==, UFS_OCS_SUCCESS);
+    g_assert_cmpint(rsp.header.scsi_status, ==, GOOD);
+    ufs_test_write_query(ufs, UFS_UPIU_QUERY_OPCODE_SET_FLAG,
+                         UFS_QUERY_FLAG_IDN_WB_BUFF_FLUSH_EN, 0,
+                         UFS_QUERY_RESULT_SUCCESS);
+    ufs_test_idle_tick(ufs);
+    g_assert_cmpint(ufs_test_read_attr(ufs, available), ==, 9);
+    g_assert_cmpint(ufs_test_read_attr(ufs, flush_status), ==,
+                    UFS_WB_FLUSH_IDLE);
+    ufs_test_write_attr(ufs, fifo, 0);
+    ufs_test_idle_tick(ufs);
+    g_assert_cmpint(ufs_test_read_attr(ufs, flush_status), ==,
+                    UFS_WB_FLUSH_COMPLETED);
+    g_assert_cmpint(ufs_test_read_attr(ufs, available), ==, 10);
+
+    /* Group 18h writes stay pinned. Ordinary data flushes on the next tick. */
+    ufs_test_write_attr(ufs, pin_max, 2);
+    ufs_test_write_attr(ufs, normal_min, 2);
+    ufs_test_write_query(ufs, UFS_UPIU_QUERY_OPCODE_WRITE_ATTR, normal_min, 3,
+                         UFS_QUERY_RESULT_INVALID_VALUE);
+    ufs_test_write_attr(ufs, mode, UFS_WB_FLUSH_PINNED);
+    g_assert_cmpint(ufs_test_read_attr(ufs, pin_cur), ==, 2);
+    g_assert_cmpint(ufs_test_read_attr(ufs, current), ==, 2);
+    g_assert_cmpint(ufs_send_scsi_command(ufs, 1, write, payload,
+                    sizeof(payload), NULL, 0, &rsp), ==, UFS_OCS_SUCCESS);
+    g_assert_cmpint(rsp.header.scsi_status, ==, GOOD);
+    write[6] = 0x18;
+    g_assert_cmpint(ufs_send_scsi_command(ufs, 1, write, payload,
+                    sizeof(payload), NULL, 0, &rsp), ==, UFS_OCS_SUCCESS);
+    g_assert_cmpint(rsp.header.scsi_status, ==, GOOD);
+    g_assert_cmpint(ufs_test_read_attr(ufs, available), ==, 9);
+    g_assert_cmpint(ufs_test_read_attr(ufs, pin_free), ==, 9);
+    ufs_test_idle_tick(ufs);
+    g_assert_cmpint(ufs_test_read_attr(ufs, available), ==, 10);
+    g_assert_cmpint(ufs_test_read_attr(ufs, pin_free), ==, 9);
+    g_assert_cmpint(ufs_test_read_attr(ufs, flush_status), ==,
+                    UFS_WB_FLUSH_COMPLETED);
+    ufs_test_write_query(ufs, UFS_UPIU_QUERY_OPCODE_WRITE_ATTR, pin_max, 0,
+                         UFS_QUERY_RESULT_INVALID_VALUE);
+
+    /* Keep two non-pinned AUs and the outstanding pinned data across shrink. */
+    ufs_test_wb_resize(ufs, UFS_WB_DECREASE, UFS_WB_RESIZE_COMPLETED);
+    g_assert_cmpint(ufs_test_read_attr(ufs, current), ==, 2);
+    g_assert_cmpint(ufs_test_read_attr(ufs, pin_cur), ==, 1);
+    ufs_test_wb_resize(ufs, UFS_WB_DECREASE, UFS_WB_RESIZE_FAILED);
+    ufs_test_write_query(ufs, UFS_UPIU_QUERY_OPCODE_SET_FLAG,
+                         UFS_QUERY_FLAG_IDN_UNPIN_EN, 0,
+                         UFS_QUERY_RESULT_SUCCESS);
+    ufs_test_idle_tick(ufs);
+    g_assert_cmpint(ufs_test_read_attr(ufs, pin_free), ==, 10);
+    ufs_test_wb_resize(ufs, UFS_WB_DECREASE, UFS_WB_RESIZE_COMPLETED);
+    g_assert_cmpint(ufs_test_read_attr(ufs, pin_cur), ==, 0);
+    ufs_test_wb_resize(ufs, UFS_WB_DECREASE, UFS_WB_RESIZE_FAILED);
+    ufs_test_wb_resize(ufs, UFS_WB_INCREASE, UFS_WB_RESIZE_COMPLETED);
+    ufs_test_wb_resize(ufs, UFS_WB_INCREASE, UFS_WB_RESIZE_COMPLETED);
+    ufs_test_wb_resize(ufs, UFS_WB_INCREASE, UFS_WB_RESIZE_FAILED);
+    g_assert_cmpint(ufs_test_read_attr(ufs, pin_cur), ==, 2);
+    ufs_test_write_query(ufs, UFS_UPIU_QUERY_OPCODE_WRITE_ATTR,
+                         UFS_QUERY_ATTR_IDN_WB_BUFF_RESIZE_EN,
+                         UFS_WB_RESIZE_OP_MAX, UFS_QUERY_RESULT_INVALID_VALUE);
+    ufs_exit(ufs, alloc);
 }
 
 static uint32_t ufs_hid_wait_leave_state(QUfs *ufs, uint32_t from)
@@ -1687,8 +1799,8 @@ static uint32_t ufs_hid_wait_leave_state(QUfs *ufs, uint32_t from)
     uint32_t state;
 
     do {
-        qtest_clock_step(ufs->dev.bus->qts, 100);
-        state = ufs_hid_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_STATE);
+        ufs_test_idle_tick(ufs);
+        state = ufs_test_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_STATE);
     } while (state == from && g_get_monotonic_time() < end_time);
 
     return state;
@@ -1701,8 +1813,8 @@ static uint32_t ufs_hid_wait_state(QUfs *ufs, uint32_t expected)
     uint32_t state;
 
     do {
-        qtest_clock_step(ufs->dev.bus->qts, 100);
-        state = ufs_hid_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_STATE);
+        ufs_test_idle_tick(ufs);
+        state = ufs_test_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_STATE);
     } while (state != expected && g_get_monotonic_time() < end_time);
 
     g_assert_cmpuint(state, ==, expected);
@@ -1716,8 +1828,8 @@ static void ufs_hid_wait_progress_complete(QUfs *ufs)
     uint32_t val;
 
     do {
-        qtest_clock_step(ufs->dev.bus->qts, 100);
-        val = ufs_hid_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_PROG_RATIO);
+        ufs_test_idle_tick(ufs);
+        val = ufs_test_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_PROG_RATIO);
     } while (val != 100 && g_get_monotonic_time() < end_time);
 
     g_assert_cmpuint(val, ==, 100);
@@ -1751,19 +1863,19 @@ static void ufstest_hid(void *obj, void *data, QGuestAllocator *alloc)
     /*
      * 1. Verify HID default attribute values
      */
-    val = ufs_hid_read_attr(ufs, UFS_QUERY_ATTR_IDN_DEFRAG_OP);
+    val = ufs_test_read_attr(ufs, UFS_QUERY_ATTR_IDN_DEFRAG_OP);
     g_assert_cmpuint(val, ==, UFS_HID_OP_DISABLE);
 
-    val = ufs_hid_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_AVAIL_SIZE);
+    val = ufs_test_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_AVAIL_SIZE);
     g_assert_cmpuint(val, ==, 0xFFFFFFFF);
 
-    val = ufs_hid_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_SIZE);
+    val = ufs_test_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_SIZE);
     g_assert_cmpuint(val, ==, 0xFFFFFFFF);
 
-    val = ufs_hid_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_PROG_RATIO);
+    val = ufs_test_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_PROG_RATIO);
     g_assert_cmpuint(val, ==, 0);
 
-    val = ufs_hid_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_STATE);
+    val = ufs_test_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_STATE);
     g_assert_cmpuint(val, ==, UFS_HID_STATE_IDLE);
 
     /*
@@ -1799,20 +1911,20 @@ static void ufstest_hid(void *obj, void *data, QGuestAllocator *alloc)
     /*
      * 4. dHIDSize is writable and readable
      */
-    ufs_hid_write_attr(ufs, UFS_QUERY_ATTR_IDN_HID_SIZE, 0x100);
-    val = ufs_hid_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_SIZE);
+    ufs_test_write_attr(ufs, UFS_QUERY_ATTR_IDN_HID_SIZE, 0x100);
+    val = ufs_test_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_SIZE);
     g_assert_cmpuint(val, ==, 0x100);
 
     /* Restore default */
-    ufs_hid_write_attr(ufs, UFS_QUERY_ATTR_IDN_HID_SIZE, 0xFFFFFFFF);
+    ufs_test_write_attr(ufs, UFS_QUERY_ATTR_IDN_HID_SIZE, 0xFFFFFFFF);
 
     /*
      * 5. Analysis with no fragments -> Defrag Not Required, then reading
      *    bHIDState in a terminal state auto-resets HID to Idle.
      */
-    ufs_hid_write_attr(ufs, UFS_QUERY_ATTR_IDN_DEFRAG_OP, UFS_HID_OP_ANALYSIS);
+    ufs_test_write_attr(ufs, UFS_QUERY_ATTR_IDN_DEFRAG_OP, UFS_HID_OP_ANALYSIS);
 
-    val = ufs_hid_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_STATE);
+    val = ufs_test_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_STATE);
     g_assert_cmpuint(val, ==, UFS_HID_STATE_ANALYSIS_IN_PROGRESS);
 
     /* Idle handler advances analysis; first non-analysis read is decisive */
@@ -1820,10 +1932,10 @@ static void ufstest_hid(void *obj, void *data, QGuestAllocator *alloc)
     g_assert_cmpuint(val, ==, UFS_HID_STATE_DEFRAG_NOT_REQUIRED);
 
     /* Reading Not Required auto-reset to Idle */
-    val = ufs_hid_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_STATE);
+    val = ufs_test_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_STATE);
     g_assert_cmpuint(val, ==, UFS_HID_STATE_IDLE);
 
-    val = ufs_hid_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_AVAIL_SIZE);
+    val = ufs_test_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_AVAIL_SIZE);
     g_assert_cmpuint(val, ==, 0xFFFFFFFF);
 
     /*
@@ -1837,26 +1949,26 @@ static void ufstest_hid(void *obj, void *data, QGuestAllocator *alloc)
         g_assert_cmpuint(ocs, ==, UFS_OCS_SUCCESS);
     }
 
-    ufs_hid_write_attr(ufs, UFS_QUERY_ATTR_IDN_DEFRAG_OP, UFS_HID_OP_ANALYSIS);
+    ufs_test_write_attr(ufs, UFS_QUERY_ATTR_IDN_DEFRAG_OP, UFS_HID_OP_ANALYSIS);
 
-    val = ufs_hid_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_STATE);
+    val = ufs_test_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_STATE);
     g_assert_cmpuint(val, ==, UFS_HID_STATE_ANALYSIS_IN_PROGRESS);
 
     val = ufs_hid_wait_leave_state(ufs, UFS_HID_STATE_ANALYSIS_IN_PROGRESS);
     g_assert_cmpuint(val, ==, UFS_HID_STATE_DEFRAG_REQUIRED);
 
-    val = ufs_hid_read_attr(ufs, UFS_QUERY_ATTR_IDN_DEFRAG_OP);
+    val = ufs_test_read_attr(ufs, UFS_QUERY_ATTR_IDN_DEFRAG_OP);
     g_assert_cmpuint(val, ==, UFS_HID_OP_DISABLE);
 
-    val = ufs_hid_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_AVAIL_SIZE);
+    val = ufs_test_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_AVAIL_SIZE);
     g_assert_cmpuint(val, >, 0);
 
     /*
      * 7. Disable resets to Idle from any state
      */
-    ufs_hid_write_attr(ufs, UFS_QUERY_ATTR_IDN_DEFRAG_OP, UFS_HID_OP_DISABLE);
+    ufs_test_write_attr(ufs, UFS_QUERY_ATTR_IDN_DEFRAG_OP, UFS_HID_OP_DISABLE);
 
-    val = ufs_hid_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_STATE);
+    val = ufs_test_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_STATE);
     g_assert_cmpuint(val, ==, UFS_HID_STATE_IDLE);
 
     /*
@@ -1869,55 +1981,55 @@ static void ufstest_hid(void *obj, void *data, QGuestAllocator *alloc)
         g_assert_cmpuint(ocs, ==, UFS_OCS_SUCCESS);
     }
 
-    ufs_hid_write_attr(ufs, UFS_QUERY_ATTR_IDN_HID_SIZE, 2);
-    ufs_hid_write_attr(ufs, UFS_QUERY_ATTR_IDN_DEFRAG_OP, UFS_HID_OP_DEFRAG);
+    ufs_test_write_attr(ufs, UFS_QUERY_ATTR_IDN_HID_SIZE, 2);
+    ufs_test_write_attr(ufs, UFS_QUERY_ATTR_IDN_DEFRAG_OP, UFS_HID_OP_DEFRAG);
 
     /* Should start in Analysis In Progress */
-    val = ufs_hid_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_STATE);
+    val = ufs_test_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_STATE);
     g_assert_cmpuint(val, ==, UFS_HID_STATE_ANALYSIS_IN_PROGRESS);
 
     ufs_hid_wait_progress_complete(ufs);
 
-    val = ufs_hid_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_AVAIL_SIZE);
+    val = ufs_test_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_AVAIL_SIZE);
     g_assert_cmpuint(val, ==, 0xFFFFFFFF);
 
-    val = ufs_hid_read_attr(ufs, UFS_QUERY_ATTR_IDN_DEFRAG_OP);
+    val = ufs_test_read_attr(ufs, UFS_QUERY_ATTR_IDN_DEFRAG_OP);
     g_assert_cmpuint(val, ==, UFS_HID_OP_DISABLE);
 
-    val = ufs_hid_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_PROG_RATIO);
+    val = ufs_test_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_PROG_RATIO);
     g_assert_cmpuint(val, ==, 0);
 
     /*
      * Re-analyze after the partial defrag. There were 8 fragments before
      * defrag, and dHIDSize limited the completed operation to 2.
      */
-    ufs_hid_write_attr(ufs, UFS_QUERY_ATTR_IDN_DEFRAG_OP, UFS_HID_OP_ANALYSIS);
+    ufs_test_write_attr(ufs, UFS_QUERY_ATTR_IDN_DEFRAG_OP, UFS_HID_OP_ANALYSIS);
 
     val = ufs_hid_wait_leave_state(ufs, UFS_HID_STATE_ANALYSIS_IN_PROGRESS);
     g_assert_cmpuint(val, ==, UFS_HID_STATE_DEFRAG_REQUIRED);
 
-    val = ufs_hid_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_AVAIL_SIZE);
+    val = ufs_test_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_AVAIL_SIZE);
     g_assert_cmpuint(val, ==, 6);
 
-    ufs_hid_write_attr(ufs, UFS_QUERY_ATTR_IDN_DEFRAG_OP, UFS_HID_OP_DISABLE);
-    ufs_hid_write_attr(ufs, UFS_QUERY_ATTR_IDN_HID_SIZE, 0xFFFFFFFF);
+    ufs_test_write_attr(ufs, UFS_QUERY_ATTR_IDN_DEFRAG_OP, UFS_HID_OP_DISABLE);
+    ufs_test_write_attr(ufs, UFS_QUERY_ATTR_IDN_HID_SIZE, 0xFFFFFFFF);
 
     /*
      * 9. Full defrag cycle: reading bHIDState in Completed state returns
      *    Completed once and resets HID attributes to Idle/default values.
      */
-    ufs_hid_write_attr(ufs, UFS_QUERY_ATTR_IDN_DEFRAG_OP, UFS_HID_OP_DEFRAG);
+    ufs_test_write_attr(ufs, UFS_QUERY_ATTR_IDN_DEFRAG_OP, UFS_HID_OP_DEFRAG);
 
     val = ufs_hid_wait_state(ufs, UFS_HID_STATE_DEFRAG_COMPLETED);
     g_assert_cmpuint(val, ==, UFS_HID_STATE_DEFRAG_COMPLETED);
 
-    val = ufs_hid_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_STATE);
+    val = ufs_test_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_STATE);
     g_assert_cmpuint(val, ==, UFS_HID_STATE_IDLE);
 
-    val = ufs_hid_read_attr(ufs, UFS_QUERY_ATTR_IDN_DEFRAG_OP);
+    val = ufs_test_read_attr(ufs, UFS_QUERY_ATTR_IDN_DEFRAG_OP);
     g_assert_cmpuint(val, ==, UFS_HID_OP_DISABLE);
 
-    val = ufs_hid_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_AVAIL_SIZE);
+    val = ufs_test_read_attr(ufs, UFS_QUERY_ATTR_IDN_HID_AVAIL_SIZE);
     g_assert_cmpuint(val, ==, 0xFFFFFFFF);
 
     ufs_exit(ufs, alloc);
@@ -3108,6 +3220,10 @@ static void ufs_register_nodes(void)
                                              "mcq=false,nutrs=32,nutmrs=8,"
                                              "wb-max-size=1024,"
                                              "wb-min-size=256" };
+    QOSGraphTestOptions wb_controls = {
+        .before = ufs_blk_test_setup,
+        .edge.extra_device_opts = "wb-max-size=4,wb-min-size=2",
+    };
     QOSGraphTestOptions acpi_eject_test_opts = { .subprocess = true };
 
     add_qpci_address(&edge_opts, &(QPCIAddress){ .devfn = QPCI_DEVFN(4, 0) });
@@ -3157,6 +3273,8 @@ static void ufs_register_nodes(void)
                  ufs_test_fault_injection_abort, &mcq_test_opts);
     qos_add_test("fault-injection-legacy", "ufs",
                  ufs_test_fault_injection_legacy, &io_test_opts);
+    qos_add_test("writebooster-controls", "ufs", ufs_test_wb_controls,
+                 &wb_controls);
     qos_add_test("wb-init", "ufs", ufstest_wb_init, &wb_test_opts);
     qos_add_test("wb-read-write", "ufs", ufstest_wb_read_write, &wb_test_opts);
     qos_add_test("hid", "ufs", ufstest_hid, &io_test_opts);

@@ -696,6 +696,9 @@ static void ufs_lu_realize(DeviceState *dev, Error **errp)
     sectors = be64_to_cpu(u->geometry_desc.total_raw_device_capacity);
     u->geometry_desc.total_raw_device_capacity =
         cpu_to_be64(sectors + lu->raw_sectors);
+    if (u->params.model_link && !dev->hotplugged) {
+        ufs_wb_init(u);
+    }
 }
 
 static void ufs_lu_unrealize(DeviceState *dev)

@@ -1811,8 +1811,9 @@ static const int flag_permission[UFS_QUERY_FLAG_IDN_COUNT] = {
     [UFS_QUERY_FLAG_IDN_WB_BUFF_FLUSH_EN] =
         UFS_QUERY_FLAG_READ | UFS_QUERY_FLAG_SET | UFS_QUERY_FLAG_CLEAR |
         UFS_QUERY_FLAG_TOGGLE,
-    /* TODO: Revisit after PM implementation */
-    [UFS_QUERY_FLAG_IDN_WB_BUFF_FLUSH_DURING_HIBERN8] = UFS_QUERY_FLAG_READ,
+    [UFS_QUERY_FLAG_IDN_WB_BUFF_FLUSH_DURING_HIBERN8] =
+        UFS_QUERY_FLAG_READ | UFS_QUERY_FLAG_SET | UFS_QUERY_FLAG_CLEAR |
+        UFS_QUERY_FLAG_TOGGLE,
     [UFS_QUERY_FLAG_IDN_UNPIN_EN] = UFS_QUERY_FLAG_READ | UFS_QUERY_FLAG_SET |
                                     UFS_QUERY_FLAG_CLEAR |
                                     UFS_QUERY_FLAG_TOGGLE,
@@ -1908,6 +1909,9 @@ static QueryRespCode ufs_write_flag_value(UfsHc *u, uint8_t idn, uint8_t value)
         break;
     case UFS_QUERY_FLAG_IDN_WB_BUFF_FLUSH_EN:
         u->flags.wb_buffer_flush_en = value;
+        break;
+    case UFS_QUERY_FLAG_IDN_WB_BUFF_FLUSH_DURING_HIBERN8:
+        u->flags.wb_buffer_flush_during_hibernate = value;
         break;
     case UFS_QUERY_FLAG_IDN_UNPIN_EN:
         u->flags.unpin_en = value;
@@ -2270,27 +2274,20 @@ void ufs_wb_update_avail_buffer(UfsHc *u)
 static void ufs_wb_sync_buffer_size(UfsHc *u)
 {
     UfsWb *wb = &u->wb;
-    uint64_t avail_bytes;
+    uint64_t normal, unit_size = ufs_unit_to_byte(u, 1);
 
     wb->fifo_curr_bytes = MIN(wb->curr_bytes, wb->fifo_max_bytes);
-    avail_bytes = wb->curr_bytes - wb->used_bytes + wb->pinned_used_bytes;
-
-    if ((u->attributes.wb_buffer_partial_flush_mode != UFS_WB_FLUSH_PINNED) ||
-        (wb->curr_bytes <= wb->non_pinned_min_bytes)) {
+    if (u->attributes.wb_buffer_partial_flush_mode == UFS_WB_FLUSH_PINNED) {
+        normal = MAX(wb->used_bytes - wb->pinned_used_bytes,
+                     wb->non_pinned_min_bytes);
+        normal = MIN(ROUND_UP(normal, unit_size), wb->curr_bytes);
+        wb->pinned_curr_bytes = MIN(wb->pinned_max_bytes,
+                                    wb->curr_bytes - normal);
+        assert(wb->pinned_curr_bytes >= wb->pinned_used_bytes);
+    } else {
         wb->pinned_curr_bytes = 0;
         wb->pinned_used_bytes = 0;
-
-    } else if (avail_bytes <= wb->pinned_max_bytes) {
-        wb->pinned_curr_bytes = avail_bytes;
-        wb->pinned_used_bytes =
-            MIN(wb->pinned_curr_bytes, wb->pinned_used_bytes);
-
-    } else {
-        wb->pinned_curr_bytes = wb->pinned_max_bytes;
-        wb->pinned_used_bytes =
-            MIN(wb->pinned_curr_bytes, wb->pinned_used_bytes);
     }
-
     ufs_wb_update_avail_buffer(u);
 }
 
@@ -2315,7 +2312,8 @@ static bool ufs_wb_pinned_max_size(UfsHc *u, uint32_t value)
     UfsWb *wb = &u->wb;
     uint64_t pinned_max_bytes = ufs_unit_to_byte(u, value);
 
-    if (wb->max_bytes < wb->non_pinned_min_bytes + pinned_max_bytes) {
+    if (pinned_max_bytes > wb->max_bytes - wb->non_pinned_min_bytes ||
+        pinned_max_bytes < wb->pinned_used_bytes) {
         return false;
     }
 
@@ -2331,7 +2329,9 @@ static bool ufs_wb_pinned_min_size(UfsHc *u, uint32_t value)
     UfsWb *wb = &u->wb;
     uint64_t non_pinned_min_bytes = ufs_unit_to_byte(u, value);
 
-    if (wb->max_bytes < non_pinned_min_bytes + wb->pinned_max_bytes) {
+    if (non_pinned_min_bytes > wb->max_bytes - wb->pinned_max_bytes ||
+        (wb->pinned_used_bytes &&
+         non_pinned_min_bytes > wb->curr_bytes - wb->pinned_used_bytes)) {
         return false;
     }
 
@@ -2931,18 +2931,21 @@ static void ufs_wb_process_flush(UfsHc *u)
 {
     UfsWb *wb = &u->wb;
     uint64_t flush_bytes, total_flush_bytes;
+    bool enabled = u->link_state == UFS_LINK_HIBERN8 ?
+                   u->flags.wb_buffer_flush_during_hibernate :
+                   u->flags.wb_buffer_flush_en;
 
     switch (u->attributes.wb_buffer_flush_status) {
     case UFS_WB_FLUSH_IDLE:
     case UFS_WB_FLUSH_SUSPENDED:
-        if (!u->flags.wb_buffer_flush_en || !ufs_wb_total_flush_bytes(u)) {
+        if (!enabled || !ufs_wb_total_flush_bytes(u)) {
             break;
         }
 
         u->attributes.wb_buffer_flush_status = UFS_WB_FLUSH_IN_PROGRESS;
         /* fallthrough */
     case UFS_WB_FLUSH_IN_PROGRESS:
-        if (!u->flags.wb_buffer_flush_en) {
+        if (!enabled) {
             u->attributes.wb_buffer_flush_status = UFS_WB_FLUSH_SUSPENDED;
             break;
         }
@@ -2968,8 +2971,7 @@ static void ufs_wb_process_flush(UfsHc *u)
     case UFS_WB_FLUSH_COMPLETED:
         if (ufs_wb_total_flush_bytes(u)) {
             u->attributes.wb_buffer_flush_status =
-                (u->flags.wb_buffer_flush_en) ? UFS_WB_FLUSH_IN_PROGRESS :
-                                                UFS_WB_FLUSH_IDLE;
+                enabled ? UFS_WB_FLUSH_IN_PROGRESS : UFS_WB_FLUSH_IDLE;
         }
     }
 }
@@ -2977,6 +2979,7 @@ static void ufs_wb_process_flush(UfsHc *u)
 static void ufs_wb_process_resize(UfsHc *u)
 {
     UfsWb *wb = &u->wb;
+    uint64_t minimum, normal, unit_size = ufs_unit_to_byte(u, 1);
 
     if (u->attributes.wb_buffer_resize_status != UFS_WB_RESIZE_IN_PROGRESS) {
         return;
@@ -2987,22 +2990,20 @@ static void ufs_wb_process_resize(UfsHc *u)
         /* Do nothing. Complete resize directly. */
         break;
     case UFS_WB_DECREASE:
-        if (wb->curr_bytes <= wb->min_bytes ||
-            wb->curr_bytes <= wb->used_bytes) {
+        /* Preserve dirty data and the active non-pinned reservation in AUs. */
+        minimum = ROUND_UP(wb->used_bytes, unit_size);
+        if (u->attributes.wb_buffer_partial_flush_mode == UFS_WB_FLUSH_PINNED) {
+            normal = MAX(wb->used_bytes - wb->pinned_used_bytes,
+                         wb->non_pinned_min_bytes);
+            minimum = ROUND_UP(normal, unit_size) +
+                      ROUND_UP(wb->pinned_used_bytes, unit_size);
+        }
+        minimum = MAX(minimum, wb->min_bytes);
+        if (wb->curr_bytes <= minimum) {
             u->attributes.wb_buffer_resize_status = UFS_WB_RESIZE_FAILED;
             return;
         }
-
-        if (wb->curr_bytes - wb->used_bytes >= wb->resize_bytes) {
-            wb->curr_bytes -= wb->resize_bytes;
-        } else {
-            wb->curr_bytes = wb->used_bytes;
-        }
-
-        if (wb->curr_bytes < wb->min_bytes) {
-            wb->curr_bytes = wb->min_bytes;
-        }
-
+        wb->curr_bytes -= MIN(wb->resize_bytes, wb->curr_bytes - minimum);
         break;
     case UFS_WB_INCREASE:
         if (wb->curr_bytes >= wb->max_bytes) {
@@ -3106,10 +3107,7 @@ static void ufs_hid_process(UfsHc *u)
 
 static void ufs_process_idle(UfsHc *u)
 {
-    if (!u->params.model_link || u->link_state != UFS_LINK_HIBERN8 ||
-        u->flags.wb_buffer_flush_during_hibernate) {
-        ufs_wb_process_flush(u);
-    }
+    ufs_wb_process_flush(u);
     ufs_wb_process_resize(u);
     ufs_wb_sync_buffer_size(u);
     ufs_hid_process(u);
@@ -3165,7 +3163,7 @@ static inline bool ufs_mcq_check_idle(UfsHc *u)
 static void ufs_idle_timer_cb(void *opaque)
 {
     UfsHc *u = opaque;
-    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL_RT);
+    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
 
     if (ufs_check_idle(u) && ufs_mcq_check_idle(u)) {
         ufs_process_idle(u);
@@ -3250,18 +3248,40 @@ static void ufs_init_state(UfsHc *u)
     }
 }
 
-static void ufs_wb_init(UfsHc *u)
+void ufs_wb_init(UfsHc *u)
 {
     UfsWb *wb = &u->wb;
     uint32_t max_units = u->params.wb_max_size;
     uint32_t min_units = u->params.wb_min_size;
 
+    if (u->params.model_link) {
+        uint64_t sectors =
+            be64_to_cpu(u->geometry_desc.total_raw_device_capacity);
+        uint64_t unit_sectors = ufs_unit_to_byte(u, 1) >> BDRV_SECTOR_BITS;
+
+        max_units = MIN(max_units, sectors / unit_sectors);
+        min_units = MIN(min_units, max_units);
+    }
+    u->device_desc.num_shared_write_booster_buffer_alloc_units =
+        cpu_to_be32(max_units);
+    u->geometry_desc.write_booster_buffer_max_n_alloc_units =
+        cpu_to_be32(max_units);
+    u->device_desc.extended_wb_support =
+        cpu_to_be16(max_units ? WB_RESIZE | WB_FIFO | WB_PINNED : 0);
+    if (max_units) {
+        u->device_desc.extended_ufs_features_support |=
+            cpu_to_be32(UFS_DEV_WB_SUPPORT);
+    } else {
+        u->device_desc.extended_ufs_features_support &=
+            ~cpu_to_be32(UFS_DEV_WB_SUPPORT);
+    }
     wb->max_bytes = ufs_unit_to_byte(u, max_units);
     wb->min_bytes = ufs_unit_to_byte(u, min_units);
 
     wb->curr_bytes = wb->max_bytes;
     wb->used_bytes = 0;
-    wb->resize_bytes = (wb->max_bytes - wb->min_bytes) / 10;
+    wb->resize_bytes = ufs_unit_to_byte(u, DIV_ROUND_UP(max_units - min_units,
+                                                        10ULL));
 
     u->attributes.wb_buffer_flush_status = UFS_WB_FLUSH_IDLE;
     u->attributes.available_wb_buffer_size = 0xA;
@@ -3294,10 +3314,9 @@ static void ufs_init_hc(UfsHc *u)
     uint32_t cap = 0;
     uint32_t mcqconfig = 0;
     uint32_t mcqcap = 0;
-    uint32_t ext_wb_sup = WB_RESIZE | WB_FIFO | WB_PINNED;
-    uint32_t ext_ufs_feat_sup = UFS_DEV_WB_SUPPORT | UFS_DEV_HIGH_TEMP_NOTIF |
+    uint32_t ext_ufs_feat_sup = UFS_DEV_HIGH_TEMP_NOTIF |
                                 UFS_DEV_LOW_TEMP_NOTIF | UFS_DEV_HID_SUPPORT;
-    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL_RT);
+    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
 
     u->reg_size = pow2ceil(ufs_reg_size(u));
 
@@ -3358,13 +3377,10 @@ static void ufs_init_hc(UfsHc *u)
         UFS_DEV_LOW_TEMP_NOTIF;
     u->device_desc.queue_depth = u->params.nutrs;
     u->device_desc.product_revision_level = 0x04;
-    u->device_desc.extended_wb_support |= cpu_to_be16(ext_wb_sup);
     u->device_desc.extended_ufs_features_support =
         cpu_to_be32((ext_ufs_feat_sup));
     u->device_desc.write_booster_buffer_preserve_user_space_en = 0x01;
     u->device_desc.write_booster_buffer_type = 0x01;
-    u->device_desc.num_shared_write_booster_buffer_alloc_units =
-        cpu_to_be32(u->params.wb_max_size);
 
     memset(&u->geometry_desc, 0, sizeof(GeometryDescriptor));
     u->geometry_desc.length = sizeof(GeometryDescriptor);
@@ -3380,8 +3396,6 @@ static void ufs_init_hc(UfsHc *u)
         0x0; /* out-of-order data transfer is not supported */
     u->geometry_desc.max_context_id_number = 0x5;
     u->geometry_desc.supported_memory_types = cpu_to_be16(0x8001);
-    u->geometry_desc.write_booster_buffer_max_n_alloc_units =
-        cpu_to_be32(u->params.wb_max_size);
     u->geometry_desc.device_max_write_booster_l_us = 0x1;
     u->geometry_desc.write_booster_buffer_cap_adj_fac = 0x3;
     u->geometry_desc.supported_write_booster_buffer_user_space_reduction_types =
@@ -3411,7 +3425,7 @@ static void ufs_init_hc(UfsHc *u)
      */
     u->temperature = UFS_TEMPERATURE;
 
-    timer_init_ms(&u->idle_timer, QEMU_CLOCK_VIRTUAL_RT, ufs_idle_timer_cb, u);
+    timer_init_ms(&u->idle_timer, QEMU_CLOCK_VIRTUAL, ufs_idle_timer_cb, u);
     timer_mod(&u->idle_timer, now + UFS_IDLE_TIMER_TICK);
 
     ufs_fault_inject_init(u);
