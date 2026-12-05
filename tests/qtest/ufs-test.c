@@ -1240,7 +1240,7 @@ static void ufstest_query_attr_request(void *obj, void *data,
                          UFS_QUERY_ATTR_IDN_POWER_MODE, 0, 0, 0, &rsp_upiu);
     g_assert_cmpuint(ocs, ==, UFS_OCS_SUCCESS);
     g_assert_cmpuint(rsp_upiu.header.response, ==, UFS_COMMAND_RESULT_SUCCESS);
-    g_assert_cmpuint(rsp_upiu.qr.value, ==, cpu_to_be32(0x00));
+    g_assert_cmpuint(rsp_upiu.qr.value, ==, cpu_to_be32(0x11));
 
     /* A QWORD timestamp uses OSF3 onward, including the legacy length field. */
     ocs = ufs_send_query(ufs, UFS_UPIU_QUERY_FUNC_STANDARD_WRITE_REQUEST,
@@ -2882,6 +2882,91 @@ static void ufs_test_fault_injection_legacy(void *obj, void *data,
     ufs_exit(ufs, alloc);
 }
 
+static void ufs_check_unit_ready(QUfs *ufs, uint8_t lun, uint8_t status)
+{
+    const uint8_t cdb[UFS_CDB_SIZE] = { TEST_UNIT_READY };
+    UtpUpiuRsp rsp;
+
+    g_assert_cmpuint(ufs_send_scsi_command(ufs, lun, cdb, NULL, 0, NULL, 0,
+                                           &rsp), ==, UFS_OCS_SUCCESS);
+    g_assert_cmpuint(rsp.header.scsi_status, ==, status);
+}
+
+static void ufs_test_ssu(QUfs *ufs, uint8_t condition, uint8_t status,
+                         uint8_t current)
+{
+    uint8_t cdb[UFS_CDB_SIZE] = { START_STOP, [4] = condition << 4 };
+    UtpUpiuRsp rsp;
+
+    g_assert_cmpuint(ufs_send_scsi_command(ufs, UFS_UPIU_UFS_DEVICE_WLUN,
+                                           cdb, NULL, 0, NULL, 0, &rsp), ==,
+                     UFS_OCS_SUCCESS);
+    g_assert_cmpuint(rsp.header.scsi_status, ==, status);
+    if (status == CHECK_CONDITION) {
+        g_assert_cmphex(rsp.sr.sense_data[2], ==, ILLEGAL_REQUEST);
+        g_assert_cmphex(rsp.sr.sense_data[12], ==, 0x24);
+    }
+    g_assert_cmpuint(ufs_send_query(ufs,
+                     UFS_UPIU_QUERY_FUNC_STANDARD_READ_REQUEST,
+                     UFS_UPIU_QUERY_OPCODE_READ_ATTR,
+                     UFS_QUERY_ATTR_IDN_POWER_MODE, 0, 0, 0, &rsp),
+                     ==, UFS_OCS_SUCCESS);
+    g_assert_cmpuint(be32_to_cpu(rsp.qr.value), ==, current);
+}
+
+static void ufs_test_device_power(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QUfs *ufs = obj;
+    const uint8_t write[UFS_CDB_SIZE] = { WRITE_10, [8] = 1 };
+    const uint8_t read[UFS_CDB_SIZE] = { READ_10, [8] = 1 };
+    const uint8_t sense_cdb[UFS_CDB_SIZE] = { REQUEST_SENSE, [4] = 18 };
+    uint8_t expected[4096], actual[4096], sense[18];
+    UtpUpiuRsp rsp;
+
+    ufs_init(ufs, alloc);
+    ufs_check_unit_ready(ufs, 1, CHECK_CONDITION);
+    memset(expected, 0x3c, sizeof(expected));
+    g_assert_cmpuint(ufs_send_scsi_command(ufs, 1, write, expected,
+                                           sizeof(expected), NULL, 0, &rsp),
+                     ==, UFS_OCS_SUCCESS);
+    g_assert_cmpuint(rsp.header.scsi_status, ==, GOOD);
+
+    ufs_test_ssu(ufs, UFS_SLEEP_PWR_MODE, GOOD, 0x22);
+    memset(actual, 0x91, sizeof(actual));
+    g_assert_cmpuint(ufs_send_scsi_command(ufs, 1, write, actual,
+                                           sizeof(actual), NULL, 0, &rsp),
+                     ==, UFS_OCS_SUCCESS);
+    g_assert_cmpuint(rsp.header.scsi_status, ==, CHECK_CONDITION);
+    g_assert_cmpuint(rsp.sr.sense_data[2], ==, NOT_READY);
+    g_assert_cmpuint(rsp.sr.sense_data[12], ==, 0x04);
+    g_assert_cmpuint(rsp.sr.sense_data[13], ==, 0x02);
+    g_assert_cmpuint(ufs_send_scsi_command(ufs, UFS_UPIU_UFS_DEVICE_WLUN,
+                                           sense_cdb, NULL, 0, sense,
+                                           sizeof(sense), &rsp), ==,
+                     UFS_OCS_SUCCESS);
+    g_assert_cmpuint(rsp.header.scsi_status, ==, GOOD);
+    g_assert_cmpuint(sense[2], ==, NOT_READY);
+    g_assert_cmpuint(sense[12], ==, 0x04);
+    g_assert_cmpuint(sense[13], ==, 0x02);
+
+    ufs_test_ssu(ufs, UFS_POWERDOWN_PWR_MODE, GOOD, 0x33);
+    ufs_test_ssu(ufs, UFS_SLEEP_PWR_MODE, CHECK_CONDITION, 0x33);
+    ufs_test_ssu(ufs, UFS_DEEPSLEEP_PWR_MODE, CHECK_CONDITION, 0x33);
+    /* HCE resets the host. The device still needs SSU Active. */
+    ufs_wreg(ufs, A_HCE, 0);
+    ufs_exit(ufs, alloc);
+    ufs_init(ufs, alloc);
+    ufs_test_ssu(ufs, UFS_SLEEP_PWR_MODE, CHECK_CONDITION, 0x33);
+    ufs_test_ssu(ufs, UFS_ACTIVE_PWR_MODE, GOOD, 0x11);
+    ufs_check_unit_ready(ufs, 1, CHECK_CONDITION);
+    g_assert_cmpuint(ufs_send_scsi_command(ufs, 1, read, NULL, 0, actual,
+                                           sizeof(actual), &rsp), ==,
+                     UFS_OCS_SUCCESS);
+    g_assert_cmpuint(rsp.header.scsi_status, ==, GOOD);
+    g_assert_cmpmem(actual, sizeof(actual), expected, sizeof(expected));
+    ufs_exit(ufs, alloc);
+}
+
 static void ufs_register_nodes(void)
 {
     const char *arch;
@@ -2944,6 +3029,7 @@ static void ufs_register_nodes(void)
                  &io_test_opts);
     qos_add_test("hce-reset", "ufs", ufs_test_hce_reset, &mcq_test_opts);
     qos_add_test("tmr-handling", "ufs", ufs_test_tmr_handling, &mcq_test_opts);
+    qos_add_test("device-power", "ufs", ufs_test_device_power, &io_test_opts);
     qos_add_test("fault-injection-abort", "ufs",
                  ufs_test_fault_injection_abort, &mcq_test_opts);
     qos_add_test("fault-injection-legacy", "ufs",

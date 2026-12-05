@@ -1028,11 +1028,18 @@ static void ufs_hce_reset(UfsHc *u)
     ufs_irq_check(u);
 }
 
-void ufs_reset_host(UfsHc *u)
+void ufs_reset_host_and_device(UfsHc *u)
 {
     ufs_hce_reset(u);
     /* CAP and VER are read-only. The media and LU descriptors are retained. */
     u->reg = (UfsReg) { .cap = u->reg.cap, .ver = u->reg.ver };
+    /*
+     * The platform reset is wired to both the host and the UFS device.
+     * Device reset restores bInitPowerMode after an orderly PowerDown.
+     */
+    u->attributes.current_power_mode =
+        u->device_desc.init_power_mode == UFS_ACTIVE_PWR_MODE ?
+        UFS_CURRENT_ACTIVE : UFS_CURRENT_SLEEP;
 }
 
 static UfsRequest *ufs_find_req_by_tag(UfsHc *u, uint8_t lun, uint32_t task_tag)
@@ -1671,7 +1678,7 @@ static UfsReqResult ufs_exec_scsi_cmd(UfsRequest *req)
         lu = u->lus[lun];
     }
 
-    return lu->scsi_op(lu, req);
+    return ufs_lu_execute(lu, req);
 }
 
 static UfsReqResult ufs_exec_nop_cmd(UfsRequest *req)
@@ -3213,8 +3220,7 @@ static void ufs_init_hc(UfsHc *u)
     u->device_desc.device_sub_class = 0x01;
     u->device_desc.number_lu = 0x00;
     u->device_desc.number_wlu = 0x04;
-    /* TODO: Revisit it when Power Management is implemented */
-    u->device_desc.init_power_mode = 0x01; /* Active Mode */
+    u->device_desc.init_power_mode = UFS_ACTIVE_PWR_MODE;
     u->device_desc.high_priority_lun = 0x7F; /* Same Priority */
     u->device_desc.spec_version = cpu_to_be16(UFS_SPEC_VER);
     u->device_desc.manufacturer_name = 0x00;
@@ -3260,6 +3266,7 @@ static void ufs_init_hc(UfsHc *u)
         0x1; /* lu-dedicated buffer type is not supported */
 
     memset(&u->attributes, 0, sizeof(u->attributes));
+    u->attributes.current_power_mode = UFS_CURRENT_ACTIVE;
     u->attributes.max_data_in_size = 0x08;
     u->attributes.max_data_out_size = 0x08;
     u->attributes.ref_clk_freq = 0x01; /* 26 MHz */

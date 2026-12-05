@@ -1289,6 +1289,13 @@ enum ufs_dev_pwr_mode {
     UFS_DEEPSLEEP_PWR_MODE = 4,
 };
 
+/* bCurrentPowerMode encodes the completed transition in both nibbles. */
+enum ufs_current_power_mode {
+    UFS_CURRENT_ACTIVE = 0x11,
+    UFS_CURRENT_SLEEP = 0x22,
+    UFS_CURRENT_POWERDOWN = 0x33,
+};
+
 /* UFS Write Booster */
 enum ufs_wb_flush_status {
     UFS_WB_FLUSH_IDLE = 0,

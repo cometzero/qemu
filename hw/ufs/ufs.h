@@ -201,6 +201,7 @@ typedef struct UfsHc {
     UfsLu *lus[UFS_MAX_LUS];
     UfsLu report_wlu;
     UfsLu dev_wlu;
+    bool power_busy;
     UfsLu boot_wlu;
     UfsLu rpmb_wlu;
     DeviceDescriptor device_desc;
@@ -352,6 +353,10 @@ static inline bool is_wlun(uint8_t lun)
 void ufs_build_upiu_header(UfsRequest *req, uint8_t trans_type, uint8_t flags,
                            uint8_t response, uint8_t scsi_status,
                            uint16_t data_segment_length);
+void ufs_build_scsi_response_upiu(UfsRequest *req, uint8_t *sense,
+                                  uint32_t sense_len, uint32_t transfered_len,
+                                  int16_t status);
+UfsReqResult ufs_lu_execute(UfsLu *lu, UfsRequest *req);
 void ufs_build_query_response(UfsRequest *req);
 void ufs_complete_req(UfsRequest *req, UfsReqResult req_result);
 bool ufs_fit_data_buffer(UfsRequest *req, uint64_t len);
@@ -360,7 +365,7 @@ void ufs_init_wlu(UfsLu *wlu, uint8_t wlun);
 bool ufs_realize(UfsHc *u, DeviceState *dev, AddressSpace *dma_as,
                  Error **errp);
 void ufs_unrealize(UfsHc *u);
-void ufs_reset_host(UfsHc *u);
+void ufs_reset_host_and_device(UfsHc *u);
 void ufs_link_reset(UfsHc *u);
 uint32_t ufs_link_uic(UfsHc *u, uint32_t cmd);
 

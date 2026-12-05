@@ -16,6 +16,7 @@
 #include "scsi/constants.h"
 #include "system/block-backend.h"
 #include "qemu/cutils.h"
+#include "qemu/lockable.h"
 #include "trace.h"
 #include "ufs.h"
 
@@ -29,10 +30,9 @@ static void ufs_build_upiu_sense_data(UfsRequest *req, uint8_t *sense,
     memcpy(req->rsp_upiu.sr.sense_data, sense, sense_len);
 }
 
-static void ufs_build_scsi_response_upiu(UfsRequest *req, uint8_t *sense,
-                                         uint32_t sense_len,
-                                         uint32_t transfered_len,
-                                         int16_t status)
+void ufs_build_scsi_response_upiu(UfsRequest *req, uint8_t *sense,
+                                  uint32_t sense_len, uint32_t transfered_len,
+                                  int16_t status)
 {
     uint32_t expected_len = be32_to_cpu(req->req_upiu.sc.exp_data_transfer_len);
     uint8_t flags = 0, response = UFS_COMMAND_RESULT_SUCCESS;
@@ -49,7 +49,9 @@ static void ufs_build_scsi_response_upiu(UfsRequest *req, uint8_t *sense,
     }
 
     if (status != 0) {
-        ufs_build_upiu_sense_data(req, sense, sense_len);
+        if (sense_len) {
+            ufs_build_upiu_sense_data(req, sense, sense_len);
+        }
         response = UFS_COMMAND_RESULT_FAIL;
     }
 
@@ -346,6 +348,89 @@ static int ufs_emulate_wlun_inquiry(UfsRequest *req, uint8_t *outbuf,
     return SCSI_INQUIRY_LEN;
 }
 
+/* LOGICAL UNIT NOT READY, INITIALIZING COMMAND REQUIRED */
+static const SCSISense ufs_requires_active = {
+    .key = NOT_READY, .asc = 0x04, .ascq = 0x02,
+};
+
+UfsReqResult ufs_lu_execute(UfsLu *lu, UfsRequest *req)
+{
+    uint8_t op = req->req_upiu.sc.cdb[0];
+
+    if (req->hc->power_busy) {
+        ufs_build_scsi_response_upiu(req, NULL, 0, 0, BUSY);
+        return UFS_REQUEST_SUCCESS;
+    }
+    if (req->hc->attributes.current_power_mode != UFS_CURRENT_ACTIVE &&
+        !(lu->lun == UFS_UPIU_UFS_DEVICE_WLUN &&
+          (op == START_STOP || op == REQUEST_SENSE))) {
+        uint8_t sense[UFS_SENSE_SIZE];
+        int n = scsi_build_sense(sense, ufs_requires_active);
+
+        ufs_build_scsi_response_upiu(req, sense, n, 0, CHECK_CONDITION);
+        return UFS_REQUEST_SUCCESS;
+    }
+    return lu->scsi_op(lu, req);
+}
+
+static uint8_t ufs_prepare_low_power(UfsHc *u, bool no_flush, uint8_t *sense)
+{
+    if (u->held_req) {
+        return BUSY;
+    }
+    for (int i = 0; i < UFS_MAX_LUS; i++) {
+        SCSIDevice *dev;
+
+        if (!u->lus[i]) {
+            continue;
+        }
+        dev = u->lus[i]->scsi_dev;
+        WITH_QEMU_LOCK_GUARD(&dev->requests_lock) {
+            if (!QTAILQ_EMPTY(&dev->requests)) {
+                return BUSY;
+            }
+        }
+        if (!no_flush && blk_flush(dev->conf.blk) < 0) {
+            scsi_build_sense(sense, SENSE_CODE(TARGET_FAILURE));
+            return CHECK_CONDITION;
+        }
+    }
+    return GOOD;
+}
+
+static uint8_t ufs_set_device_power(UfsRequest *req, uint8_t *sense)
+{
+    UfsHc *u = req->hc;
+    const uint8_t *cdb = req->req_upiu.sc.cdb;
+    uint8_t current = u->attributes.current_power_mode;
+    uint8_t condition = cdb[4] >> 4;
+    uint8_t mode;
+
+    /* Implement synchronous SSU. START is ignored for nonzero PC. */
+    if (cdb[1] || cdb[2] || cdb[3] || (cdb[4] & 0x0a) || cdb[5] ||
+        condition < UFS_ACTIVE_PWR_MODE || condition > UFS_POWERDOWN_PWR_MODE ||
+        (current == UFS_CURRENT_POWERDOWN && condition == UFS_SLEEP_PWR_MODE)) {
+        scsi_build_sense(sense, SENSE_CODE(INVALID_FIELD));
+        return CHECK_CONDITION;
+    }
+    mode = condition << 4 | condition;
+    if (current == mode) {
+        return GOOD;
+    }
+    if (mode != UFS_CURRENT_ACTIVE) {
+        uint8_t status;
+
+        u->power_busy = true;
+        status = ufs_prepare_low_power(u, cdb[4] & 0x04, sense);
+        u->power_busy = false;
+        if (status != GOOD) {
+            return status;
+        }
+    }
+    u->attributes.current_power_mode = mode;
+    return GOOD;
+}
+
 static UfsReqResult ufs_emulate_scsi_cmd(UfsLu *lu, UfsRequest *req)
 {
     uint8_t lun = lu->lun;
@@ -373,16 +458,19 @@ static UfsReqResult ufs_emulate_scsi_cmd(UfsLu *lu, UfsRequest *req)
             scsi_status = GOOD;
         }
         break;
-    case REQUEST_SENSE:
-        /* Just return no sense data */
-        len = scsi_build_sense_buf(outbuf, sizeof(outbuf), SENSE_CODE(NO_SENSE),
-                                   true);
+    case REQUEST_SENSE: {
+        SCSISense sense = req->hc->attributes.current_power_mode ==
+                          UFS_CURRENT_ACTIVE ? SENSE_CODE(NO_SENSE) :
+                                               ufs_requires_active;
+
+        len = scsi_build_sense_buf(outbuf, req->req_upiu.sc.cdb[4], sense,
+                                   !(req->req_upiu.sc.cdb[1] & 1));
         scsi_status = GOOD;
         break;
+    }
     case START_STOP:
-        /* TODO: Revisit it when Power Management is implemented */
         if (lun == UFS_UPIU_UFS_DEVICE_WLUN) {
-            scsi_status = GOOD;
+            scsi_status = ufs_set_device_power(req, sense_buf);
             break;
         }
         /* fallthrough */
@@ -398,8 +486,9 @@ static UfsReqResult ufs_emulate_scsi_cmd(UfsLu *lu, UfsRequest *req)
         return UFS_REQUEST_FAIL;
     }
 
-    ufs_build_scsi_response_upiu(req, sense_buf, sizeof(sense_buf), len,
-                                 scsi_status);
+    ufs_build_scsi_response_upiu(req, sense_buf,
+                                 scsi_status == CHECK_CONDITION ?
+                                 sizeof(sense_buf) : 0, len, scsi_status);
     return UFS_REQUEST_SUCCESS;
 }
 

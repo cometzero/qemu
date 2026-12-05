@@ -42,7 +42,7 @@ static void ufs_sysbus_ap_reset(void *opaque, int n, int level)
     if (u->params.model_link && u->ap_reset != !!level) {
         u->ap_reset = level;
         if (level) {
-            ufs_reset_host(u);
+            ufs_reset_host_and_device(u);
         }
         trace_ufs_ap_reset(u->ap_reset);
     }
@@ -53,7 +53,7 @@ static void ufs_sysbus_reset_hold(Object *obj, ResetType type)
     UfsHc *u = &SYSBUS_UFS(obj)->ufs;
 
     if (u->params.model_link) {
-        ufs_reset_host(u);
+        ufs_reset_host_and_device(u);
     }
 }
 
