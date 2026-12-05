@@ -914,6 +914,40 @@ static void test_cfg2_gic_ras(void)
     qtest_quit(q);
 }
 
+static void test_cfg2_si_ras(void)
+{
+    QTestState *q = qtest_init("-M zena-css-full,boot-mode=rse-rom,"
+                               "cfg2-v2-3=on -smp 10 -nodefaults "
+                               "-device loader,addr=0x28020048,data=0xffffffff,"
+                               "data-len=4,cpu-num=4 "
+                               "-device loader,addr=0x28020088,data=0xffffffff,"
+                               "data-len=4,cpu-num=4 "
+                               "-device loader,addr=0x28920048,data=0x10d,"
+                               "data-len=4,cpu-num=4 "
+                               "-device loader,addr=0x28920850,data=1,"
+                               "data-len=4,cpu-num=4 "
+                               "-device loader,addr=0x28920848,data=0x80000020,"
+                               "data-len=4,cpu-num=4 "
+                               "-device loader,addr=0x28820108,data=1,"
+                               "data-len=4,cpu-num=4");
+    const unsigned fmu3_node = 0xa0;
+
+    g_assert_cmphex(si_read(q, 0x28020040), ==, 0x9229a2);
+    g_assert_cmphex(si_read(q, 0x28020048), ==, 0x250d);
+    g_assert_cmphex(si_read(q, 0x28020088), ==, 0);
+    g_assert_cmphex(si_read(q, 0x28820048), ==, 0);
+    g_assert_cmphex(si_read(q, 0x28920108), ==, 1); /* Cluster-shared node. */
+    g_assert_cmphex(si_read(q, 0x28920840), ==, 0x40000062);
+    g_assert_cmphex(si_read(q, 0x28920880), ==, 0);
+    qtest_clock_step(q, 1000);
+    g_assert_cmphex(si_read(q, 0x28920050), ==, 0x40800012);
+    g_assert_cmphex(si_read(q, 0x28920e00), ==, 2);
+    g_assert_cmphex(si_read(q, 0x28820e00), ==, 0); /* Other core. */
+    g_assert_cmphex(si_read(q, 0x2a540010 + 64 * fmu3_node) & (1U << 30),
+                    ==, 1U << 30);
+    qtest_quit(q);
+}
+
 static void test_cfg2_ap_ni(void)
 {
     g_autoptr(GString) args = g_string_new("-M zena-css-full,boot-mode=rse-rom,"
@@ -1151,6 +1185,7 @@ int main(int argc, char **argv)
                         test_cfg2_v2_3);
     qtest_add_data_func("zena-css-full/cfg2-v2-3/ap16", GUINT_TO_POINTER(22),
                         test_cfg2_v2_3);
+    qtest_add_func("zena-css-full/cfg2-v2-3/si-ras", test_cfg2_si_ras);
     qtest_add_func("zena-css-full/cfg2-v2-3/gic-ras", test_cfg2_gic_ras);
     qtest_add_func("zena-css-full/rom-watchdog", test_rom_watchdog);
     qtest_add_func("zena-css-full/ap-gic-fmu", test_ap_gic_fmu);

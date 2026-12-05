@@ -71,6 +71,12 @@ typedef struct SIRegion {
     unsigned index;
 } SIRegion;
 
+typedef struct SIRASRecord {
+    uint32_t ctl, status, pfgctl, cdn;
+    uint8_t cec;
+    int64_t deadline;
+} SIRASRecord;
+
 typedef struct SIIdle {
     ZenaSIDomain *s;
     unsigned cpu;
@@ -116,6 +122,9 @@ struct ZenaSIDomain {
     bool ppu_key[2];
     bool cfg2_v23;
     GIC720AERAS ras_gic;
+    SIRegion ras[SI_CPUS];
+    SIRASRecord ras_records[SI_CPUS][10];
+    QEMUTimer ras_timer;
     uint32_t rvbar_lo[SI_CPUS], rvbar_hi[SI_CPUS];
     bool released[SI_CPUS];
     unsigned power_generation[SI_CPUS];
@@ -1101,6 +1110,10 @@ static void si_reset_hold(Object *obj, ResetType type)
         s->ppu_policy[0] = s->ppu_policy[6] = 0x70000;
     }
     memset(s->ppu_key, 0, sizeof(s->ppu_key));
+    if (s->cfg2_v23) {
+        timer_del(&s->ras_timer);
+        memset(s->ras_records, 0, sizeof(s->ras_records));
+    }
     memset(s->irq_enable, 0, sizeof(s->irq_enable));
     memset(s->irq_view, 1, sizeof(s->irq_view));
     s->irq_view[39] = 2;
@@ -1158,12 +1171,240 @@ static void si_region(ZenaSIDomain *s, SIRegion *r, unsigned index,
     memory_region_add_subregion(s->root, base, &r->mr);
 }
 
+/* R82AE external error records and runtime PFG capabilities on the Cfg2 FVP. */
+static const uint32_t si_ras_features[] = {
+    0x8209a2, 0x9229a2, 0, 0, 0x9229a2, 0, 0, 0x9209a2, 0x9209a2, 0,
+};
+static const uint8_t si_ras_pfg[] = {
+    [1] = 0x62, [4] = 0x66, [7] = 0x0a, [8] = 0x02,
+};
+
+static bool si_ras_shared(unsigned n)
+{
+    return n == 0 || (n >= 4 && n <= 6) || n >= 8;
+}
+
+static SIRASRecord *si_ras_record(SIRegion *r, unsigned n)
+{
+    unsigned core = r->index && si_ras_shared(n) ? 1 : r->index;
+
+    return &r->s->ras_records[core][n];
+}
+
+/* FMU3 receives one group of level signals per complex and per core. */
+static void si_ras_irq(ZenaSIDomain *s, unsigned core, bool shared)
+{
+    unsigned node = shared ? (core ? 128 : 0) :
+                    (core ? 154 + (core - 1) * 6 : 23);
+    bool fhi = false, eri = false, cri = false;
+
+    for (unsigned n = 0; n < 10; n++) {
+        SIRASRecord *r = &s->ras_records[core][n];
+
+        if (si_ras_shared(n) != shared || !(r->status & BIT(30)) ||
+            !(r->ctl & 1)) {
+            continue;
+        }
+        if (r->status & BIT(29)) {
+            if (shared && (r->ctl & BIT(13)) && (r->status & BIT(19))) {
+                cri = true;
+            } else {
+                eri |= !!(r->ctl & BIT(2));
+            }
+        } else if (r->status & BIT(23)) {
+            fhi |= !!(r->ctl & BIT(3));
+        } else {
+            fhi |= (r->ctl & BIT(8)) && (r->cec & 0x80);
+        }
+    }
+    qemu_set_irq(zena_si_get_fmu_record(s, 3, node), fhi);
+    qemu_set_irq(zena_si_get_fmu_record(s, 3, node + 1), eri);
+    if (shared) {
+        qemu_set_irq(zena_si_get_fmu_record(s, 3, node + 2), cri);
+    }
+}
+
+static void si_ras_generate(SIRASRecord *r)
+{
+    unsigned types = r->pfgctl & 0x6e;
+
+    r->pfgctl &= ~BIT(31);
+    r->cdn = 0;
+    if (!(r->ctl & 1) || !types) {
+        return;
+    }
+    if (r->status & BIT(30)) {
+        r->status |= BIT(27);
+    }
+    r->status |= BIT(30) | 0x12;
+    if (types & (BIT(1) | BIT(2) | BIT(3))) {
+        r->status |= BIT(29);
+        r->status &= ~MAKE_64BIT_MASK(20, 2);
+        if (!(types & BIT(1))) {
+            r->status |= (types & BIT(2) ? 1U : 3U) << 20;
+        }
+    } else if (types & BIT(5)) {
+        r->status |= BIT(23);
+    } else {
+        r->cec = (r->cec & 0x80) | ((r->cec & 0x7f) + 1);
+        r->status |= BIT(25) | BIT(26);
+        if (r->cec & 0x80) {
+            r->status |= BIT(27);
+        }
+    }
+}
+
+static void si_ras_tick(void *opaque)
+{
+    ZenaSIDomain *s = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), next = INT64_MAX;
+
+    for (unsigned core = 0; core < SI_CPUS; core++) {
+        for (unsigned n = 0; n < ARRAY_SIZE(si_ras_features); n++) {
+            SIRASRecord *r = &s->ras_records[core][n];
+
+            if (!r->deadline) {
+                continue;
+            }
+            if (r->deadline > now) {
+                next = MIN(next, r->deadline);
+                continue;
+            }
+            r->deadline = 0;
+            si_ras_generate(r);
+            si_ras_irq(s, core, si_ras_shared(n));
+        }
+    }
+    if (next != INT64_MAX) {
+        timer_mod(&s->ras_timer, next);
+    }
+}
+
+static uint64_t si_ras_read(void *opaque, hwaddr addr, unsigned size)
+{
+    SIRegion *v = opaque;
+    unsigned n = (addr & 0x7ff) / 64;
+    uint64_t value = 0;
+    unsigned pfg = n < ARRAY_SIZE(si_ras_pfg) ? si_ras_pfg[n] : 0;
+    SIRASRecord *r;
+
+    if (addr == 0xe00) {
+        for (n = 0; n < ARRAY_SIZE(si_ras_features); n++) {
+            if (si_ras_record(v, n)->status & BIT(30)) {
+                value |= BIT(n);
+            }
+        }
+        return value;
+    }
+    if (n >= ARRAY_SIZE(si_ras_features) || !si_ras_features[n]) {
+        return 0;
+    }
+    r = si_ras_record(v, n);
+
+    switch (addr & 0xfc38) {
+    case 0:
+        value = si_ras_features[n];
+        break;
+    case 8:
+        value = r->ctl;
+        break;
+    case 0x10:
+        value = r->status;
+        break;
+    case 0x20:
+        value = (uint64_t)r->cec << 32;
+        break;
+    case 0x800:
+        value = pfg ? BIT(30) | pfg : 0;
+        break;
+    case 0x808:
+        value = pfg ? BIT(12) | r->pfgctl : 0;
+        break;
+    case 0x810:
+        value = r->cdn;
+        break;
+    }
+    return value >> (8 * (addr & 4));
+}
+
+static void si_ras_write(void *opaque, hwaddr addr, uint64_t value,
+                         unsigned size)
+{
+    SIRegion *v = opaque;
+    unsigned n = (addr & 0x7ff) / 64;
+    unsigned pfg = n < ARRAY_SIZE(si_ras_pfg) ? si_ras_pfg[n] : 0;
+    SIRASRecord *r;
+
+    if (n >= ARRAY_SIZE(si_ras_features) || !si_ras_features[n]) {
+        return;
+    }
+    r = si_ras_record(v, n);
+    if ((addr & 0xfc38) == 0x20) {
+        if ((si_ras_features[n] & BIT(13)) && (size == 8 || (addr & 4))) {
+            r->cec = size == 8 ? value >> 32 : value;
+        }
+        return;
+    }
+    if (addr & 4) {
+        return;
+    }
+    switch (addr & 0xfc38) {
+    case 8:
+        r->ctl = value & 0x250d;
+        break;
+    case 0x10: {
+        uint32_t pending = r->status & 0x6b800000;
+
+        if ((value & pending) == pending) {
+            r->status &= ~(value & 0xfff80000);
+        }
+        break;
+    }
+    case 0x808:
+        if (!pfg) {
+            return;
+        }
+        r->pfgctl = value & (BIT(31) | pfg);
+        r->deadline = 0;
+        if (r->pfgctl & BIT(31)) {
+            r->deadline = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                (uint64_t)MAX(1U, r->cdn) * (NANOSECONDS_PER_SECOND / SI_HZ);
+            timer_mod_anticipate_ns(&v->s->ras_timer, r->deadline);
+        }
+        return;
+    case 0x810:
+        if (pfg) {
+            r->cdn = value;
+        }
+        return;
+    default:
+        return;
+    }
+    si_ras_irq(v->s, si_ras_shared(n) && v->index ? 1 : v->index,
+               si_ras_shared(n));
+}
+
+static const MemoryRegionOps si_ras_ops = {
+    .read = si_ras_read,
+    .write = si_ras_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 8,
+};
+
 void zena_si_set_cfg2_v23(ZenaSIDomain *s, bool enable)
 {
     s->cfg2_v23 = enable;
     if (enable) {
         s->ras_gic.fhi = zena_si_get_fmu_record(s, 4, 201);
         s->ras_gic.eri = zena_si_get_fmu_record(s, 4, 202);
+        timer_init_ns(&s->ras_timer, QEMU_CLOCK_VIRTUAL, si_ras_tick, s);
+        for (unsigned i = 0; i < SI_CPUS; i++) {
+            hwaddr base = i ? 0x28820000 + (i - 1) * MiB : 0x28020000;
+
+            si_region(s, &s->ras[i], i, &si_ras_ops, "si-core-ras",
+                      base, 0x1000);
+        }
     }
 }
 
@@ -1634,6 +1875,9 @@ static void si_domain_finalize(Object *obj)
     ZenaSIDomain *s = ZENA_SI_DOMAIN(obj);
 
     if (s->initialized) {
+        if (s->cfg2_v23) {
+            timer_del(&s->ras_timer);
+        }
         if (s->boot_hold) {
             for (unsigned i = s->first_slot; i < SI_CPUS; i++) {
                 arm_cpu_set_wfi_callback(s->cpu[i], NULL, NULL);
