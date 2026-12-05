@@ -119,6 +119,7 @@ typedef struct UfsParams {
     uint8_t nutmrs; /* Number of UTP Task Management Request Slots */
     bool mcq; /* Multiple Command Queue support */
     bool model_link;
+    uint16_t unipro_version;
     uint8_t mcq_qcfgptr; /* MCQ Queue Configuration Pointer in MCQCAP */
     uint8_t mcq_maxq; /* MCQ Maximum number of Queues */
     uint32_t wb_max_size; /* WB Maximum allocation units */
@@ -126,6 +127,9 @@ typedef struct UfsParams {
     uint32_t fault_inject_tag;
     UfsFaultInjectMode fault_inject_mode;
 } UfsParams;
+
+#define UFS_UNIPRO_1_8 0x0180
+#define UFS_UNIPRO_2_0 0x0200
 
 /*
  * MCQ Properties
@@ -178,7 +182,7 @@ typedef struct UfsPaDirection {
 
 typedef struct UfsPaEndpoint {
     UfsPaDirection tx, rx;
-    uint16_t hs_series, power_mode;
+    uint16_t hs_series, power_mode, tx_hs_adapt_type;
     uint16_t power_userdata[6], local_timeout[3];
 } UfsPaEndpoint;
 

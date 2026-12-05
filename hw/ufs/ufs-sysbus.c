@@ -76,6 +76,8 @@ static const Property ufs_sysbus_props[] = {
     DEFINE_PROP_BOOL("mcq", SysbusUfsState, ufs.params.mcq, false),
     DEFINE_PROP_BOOL("model-link", SysbusUfsState,
                      ufs.params.model_link, false),
+    DEFINE_PROP_UINT16("unipro-version", SysbusUfsState,
+                       ufs.params.unipro_version, UFS_UNIPRO_2_0),
     DEFINE_PROP_UINT8("mcq-maxq", SysbusUfsState, ufs.params.mcq_maxq, 2),
     DEFINE_PROP_UINT32("wb-max-size", SysbusUfsState, ufs.params.wb_max_size,
                        8),

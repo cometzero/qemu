@@ -837,6 +837,9 @@ static const InvalidArgs invalid_args[] = {
     { "ufs-mcq", "-global", "sysbus-ufs.mcq=on",
       "model-link requires the legacy transfer request list",
       "zena-css-full,ap-ufs=on" },
+    { "ufs-unipro-version", "-global", "sysbus-ufs.unipro-version=0x300",
+      "unipro-version must be 0x180 or 0x200",
+      "zena-css-full,ap-ufs=on" },
     { "otp-same-file", "-M",
       "zena-css-full,boot-mode=rse-rom,rse-otp=/tmp/zena-same-otp,"
       "rse-otp-output=/tmp/zena-same-otp",

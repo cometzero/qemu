@@ -91,6 +91,60 @@ static void test_dme(void)
     qtest_quit(q);
 }
 
+static void test_link_profile(gconstpointer data)
+{
+    unsigned gear = GPOINTER_TO_UINT(data);
+    QTestState *q = start(gear == 5 ?
+        "-blockdev driver=null-co,node-name=test-lu" :
+        "-global sysbus-ufs.unipro-version=0x180 "
+        "-blockdev driver=null-co,node-name=test-lu");
+    InterconnectDescriptor desc;
+    const unsigned get[] = { UFS_UIC_CMD_DME_GET, UFS_UIC_CMD_DME_PEER_GET };
+
+    zena_ufs_enable(q, TEST_UFS_TABLE);
+    zena_ufs_descriptor(q, TEST_UFS_TABLE, UFS_QUERY_DESC_IDN_INTERCONNECT,
+                        &desc, sizeof(desc));
+    g_assert_cmphex(be16_to_cpu(desc.bcd_unipro_version), ==,
+                    gear == 5 ? 0x200 : 0x180);
+    g_assert_cmphex(be16_to_cpu(desc.bcd_mphy_version), ==,
+                    gear == 5 ? 0x500 : 0x410);
+    for (size_t i = 0; i < ARRAY_SIZE(get); i++) {
+        g_assert_cmpuint(zena_ufs_uic(q, get[i], UFS_ATTR_PA_MAXRXHSGEAR, 0),
+                         ==, 0);
+        g_assert_cmpuint(qtest_readl(q, TEST_UFS_HC + A_UCMDARG3), ==, gear);
+        g_assert_cmpuint(zena_ufs_uic(q, get[i], UFS_ATTR_PA_MAXRXPWMGEAR, 0),
+                         ==, 0);
+        g_assert_cmpuint(qtest_readl(q, TEST_UFS_HC + A_UCMDARG3), ==, 4);
+    }
+    g_assert_cmpuint(zena_ufs_uic(q, UFS_UIC_CMD_DME_SET, UFS_ATTR_PA_TXGEAR,
+                                  gear + 1), ==,
+                     UFS_UIC_CMD_RESULT_INVALID_ATTR_VALUE);
+    g_assert_cmpuint(zena_ufs_uic(q, UFS_UIC_CMD_DME_SET, UFS_ATTR_PA_TXGEAR,
+                                  gear), ==, 0);
+    if (gear == 5) {
+        g_assert_cmpuint(zena_ufs_uic(q, UFS_UIC_CMD_DME_SET,
+                                      UFS_ATTR_PA_PWRMODE, 0x22), ==,
+                         UFS_UIC_CMD_RESULT_INVALID_ATTR_VALUE);
+        g_assert_cmpuint(zena_ufs_uic(q, UFS_UIC_CMD_DME_SET,
+                                      UFS_ATTR_PA_TXHSADAPTTYPE, 2), ==,
+                         UFS_UIC_CMD_RESULT_INVALID_ATTR_VALUE);
+        g_assert_cmpuint(zena_ufs_uic(q, UFS_UIC_CMD_DME_SET,
+                                      UFS_ATTR_PA_TXHSADAPTTYPE, 1), ==, 0);
+    }
+    g_assert_cmpuint(zena_ufs_uic(q, UFS_UIC_CMD_DME_SET, UFS_ATTR_PA_RXGEAR,
+                                  gear), ==, 0);
+    g_assert_cmpuint(zena_ufs_uic(q, UFS_UIC_CMD_DME_SET,
+                                  UFS_ATTR_PA_TXTERMINATION, 1), ==, 0);
+    g_assert_cmpuint(zena_ufs_uic(q, UFS_UIC_CMD_DME_SET,
+                                  UFS_ATTR_PA_RXTERMINATION, 1), ==, 0);
+    g_assert_cmpuint(zena_ufs_uic(q, UFS_UIC_CMD_DME_SET, UFS_ATTR_PA_PWRMODE,
+                                  0x11), ==, 0);
+    g_assert_cmpuint(zena_ufs_uic(q, UFS_UIC_CMD_DME_PEER_GET,
+                                  UFS_ATTR_PA_RXGEAR, 0), ==, 0);
+    g_assert_cmpuint(qtest_readl(q, TEST_UFS_HC + A_UCMDARG3), ==, gear);
+    qtest_quit(q);
+}
+
 static void check_media(QTestState *q, uint32_t table)
 {
     DeviceDescriptor dev;
@@ -353,6 +407,10 @@ int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("/zena-ufs/dme-power-mode", test_dme);
+    qtest_add_data_func("/zena-ufs/unipro20-g5", GUINT_TO_POINTER(5),
+                        test_link_profile);
+    qtest_add_data_func("/zena-ufs/unipro18-g4", GUINT_TO_POINTER(4),
+                        test_link_profile);
     qtest_add_func("/zena-ufs/hibern8-data-reset", test_data);
     qtest_add_func("/zena-ufs/utrlclr", test_utrlclr);
     qtest_add_func("/zena-ufs/system-bus-error", test_system_bus_error);

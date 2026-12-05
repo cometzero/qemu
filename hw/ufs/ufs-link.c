@@ -11,8 +11,15 @@ enum {
     PA_SLOW = 2,
     PA_FASTAUTO = 4,
     PA_SLOWAUTO = 5,
-    PA_MAX_GEAR = 4,
+    PA_MAX_PWM_GEAR = 4,
+    PA_INITIAL_ADAPT = 1,
+    PA_NO_ADAPT = 3,
 };
+
+static unsigned pa_max_hs_gear(const UfsHc *u)
+{
+    return u->params.unipro_version == UFS_UNIPRO_2_0 ? 5 : 4;
+}
 
 void ufs_link_reset(UfsHc *u)
 {
@@ -21,23 +28,25 @@ void ufs_link_reset(UfsHc *u)
         .tx = { .lanes = 1, .gear = 1 },
         .rx = { .lanes = 1, .gear = 1 },
         .hs_series = 1,
+        .tx_hs_adapt_type = PA_NO_ADAPT,
         .power_mode = PA_SLOWAUTO << 4 | PA_SLOWAUTO,
     };
     u->peer = u->local;
 }
 
-static bool pa_direction_valid(const UfsPaDirection *d, unsigned mode)
+static bool pa_direction_valid(const UfsHc *u, const UfsPaDirection *d,
+                               unsigned mode)
 {
-    if (d->lanes != 1 || d->gear < 1 || d->gear > PA_MAX_GEAR) {
+    if (d->lanes != 1 || !d->gear) {
         return false;
     }
     switch (mode) {
     case PA_FAST:
     case PA_FASTAUTO:
-        return d->termination;
+        return d->termination && d->gear <= pa_max_hs_gear(u);
     case PA_SLOW:
     case PA_SLOWAUTO:
-        return !d->termination;
+        return !d->termination && d->gear <= PA_MAX_PWM_GEAR;
     default:
         return false;
     }
@@ -46,8 +55,8 @@ static bool pa_direction_valid(const UfsPaDirection *d, unsigned mode)
 static uint32_t pa_change_power(UfsHc *u, uint32_t value)
 {
     if (value > UINT8_MAX ||
-        !pa_direction_valid(&u->local.tx, value & 15) ||
-        !pa_direction_valid(&u->local.rx, value >> 4)) {
+        !pa_direction_valid(u, &u->local.tx, value & 15) ||
+        !pa_direction_valid(u, &u->local.rx, value >> 4)) {
         return UFS_UIC_CMD_RESULT_INVALID_ATTR_VALUE;
     }
     u->local.power_mode = value;
@@ -84,12 +93,14 @@ static uint32_t pa_attribute(UfsHc *u, uint32_t cmd)
         value = u->link_state != UFS_LINK_DOWN;
         break;
     case UFS_ATTR_PA_MAXRXPWMGEAR:
+        value = PA_MAX_PWM_GEAR;
+        break;
     case UFS_ATTR_PA_MAXRXHSGEAR:
-        value = PA_MAX_GEAR;
+        value = pa_max_hs_gear(u);
         break;
     case UFS_ATTR_PA_LOCALVERINFO:
     case UFS_ATTR_PA_REMOTEVERINFO:
-        value = 5; /* PA version encoding for UniPro 1.8 */
+        value = u->params.unipro_version == UFS_UNIPRO_2_0 ? 6 : 5;
         break;
     case UFS_ATTR_PA_ACTIVETXDATALANES:
     case UFS_ATTR_PA_ACTIVERXDATALANES:
@@ -102,7 +113,14 @@ static uint32_t pa_attribute(UfsHc *u, uint32_t cmd)
         field = id == UFS_ATTR_PA_TXGEAR ? &endpoint->tx.gear :
                                            &endpoint->rx.gear;
         min = 1;
-        max = PA_MAX_GEAR;
+        max = pa_max_hs_gear(u);
+        break;
+    case UFS_ATTR_PA_TXHSADAPTTYPE:
+        field = &endpoint->tx_hs_adapt_type;
+        if (write && u->reg.ucmdarg3 != PA_NO_ADAPT &&
+            u->reg.ucmdarg3 > PA_INITIAL_ADAPT) {
+            return UFS_UIC_CMD_RESULT_INVALID_ATTR_VALUE;
+        }
         break;
     case UFS_ATTR_PA_TXTERMINATION:
     case UFS_ATTR_PA_RXTERMINATION:

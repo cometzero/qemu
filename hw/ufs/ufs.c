@@ -2577,14 +2577,17 @@ static QueryRespCode ufs_read_string_desc(UfsRequest *req)
     return UFS_QUERY_RESULT_SUCCESS;
 }
 
-static inline InterconnectDescriptor interconnect_desc(void)
+static InterconnectDescriptor interconnect_desc(UfsHc *u)
 {
+    bool g5 = u->params.model_link &&
+              u->params.unipro_version == UFS_UNIPRO_2_0;
     InterconnectDescriptor desc = {
         .length = sizeof(InterconnectDescriptor),
         .descriptor_idn = UFS_QUERY_DESC_IDN_INTERCONNECT,
     };
-    desc.bcd_unipro_version = cpu_to_be16(0x180);
-    desc.bcd_mphy_version = cpu_to_be16(0x410);
+    desc.bcd_unipro_version = cpu_to_be16(g5 ? UFS_UNIPRO_2_0 :
+                                             UFS_UNIPRO_1_8);
+    desc.bcd_mphy_version = cpu_to_be16(g5 ? 0x0500 : 0x0410);
     return desc;
 }
 
@@ -2616,7 +2619,7 @@ static QueryRespCode ufs_read_desc(UfsRequest *req)
         status = UFS_QUERY_RESULT_SUCCESS;
         break;
     case UFS_QUERY_DESC_IDN_INTERCONNECT: {
-        desc = interconnect_desc();
+        desc = interconnect_desc(u);
         memcpy(&req->rsp_upiu.qr.data, &desc, sizeof(InterconnectDescriptor));
         status = UFS_QUERY_RESULT_SUCCESS;
         break;
@@ -3199,6 +3202,12 @@ static bool ufs_check_constraints(UfsHc *u, Error **errp)
     if (u->params.model_link && u->params.mcq) {
         error_setg(errp,
                    "model-link requires the legacy transfer request list");
+        return false;
+    }
+
+    if (u->params.model_link && u->params.unipro_version != UFS_UNIPRO_1_8 &&
+        u->params.unipro_version != UFS_UNIPRO_2_0) {
+        error_setg(errp, "unipro-version must be 0x180 or 0x200");
         return false;
     }
     if (u->params.nutrs > UFS_MAX_NUTRS) {
