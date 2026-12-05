@@ -23,6 +23,9 @@ ZenaSIDomain *zena_si_create(Object *parent, MemoryRegion *root,
                             unsigned serial_base, const char *scp,
                             const char *zephyr, bool direct, bool boot_hold);
 
+/* Cfg2 v2.3 RSE BL2 programs SI power controls using Secure user access. */
+void zena_si_set_cfg2_v23(ZenaSIDomain *s, bool enable);
+
 /* Get a shared peripheral input by architectural interrupt ID (32..991). */
 qemu_irq zena_si_get_irq(ZenaSIDomain *s, unsigned intid);
 

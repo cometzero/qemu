@@ -167,7 +167,8 @@ static MemTxResult zena_smd_pik_read(void *opaque, hwaddr addr, uint64_t *value,
     *value = 0;
     /* SI firmware forces AxPROT[0]=0 for its Secure PPU window. */
     if (!attrs.unspecified &&
-        (!attrs.secure || (addr >= 0xa00 && addr <= 0xa08 && attrs.user))) {
+        (!attrs.secure || (addr >= 0xa00 && addr <= 0xa08 &&
+                           attrs.user && !s->cfg2_v2_3))) {
         return MEMTX_ERROR;
     }
     if (addr >= 0x1fd0) {
@@ -212,7 +213,7 @@ static MemTxResult zena_smd_pik_write(void *opaque, hwaddr addr, uint64_t value,
 
     /* SI firmware forces AxPROT[0]=0 for its Secure PPU window. */
     if (!attrs.unspecified &&
-        (!attrs.secure || (addr < 0x1000 && attrs.user))) {
+        (!attrs.secure || (addr < 0x1000 && attrs.user && !s->cfg2_v2_3))) {
         return MEMTX_ERROR;
     }
     switch (addr) {
@@ -641,6 +642,7 @@ static void zena_full_init(MachineState *ms)
     s->si = zena_si_create(OBJECT(s), &s->si_root, nap, nap / 4, 1,
                            s->scp_firmware, s->zephyr_firmware,
                            false, s->rom_boot);
+    zena_si_set_cfg2_v23(s->si, s->cfg2_v2_3);
     for (unsigned i = 0; i < nap; i++) {
         hwaddr base = 0x140100000ULL + (i / 4) * 0x4000000 +
                       (i % 4) * 0x10000;
@@ -838,13 +840,13 @@ static void zena_full_init(MachineState *ms)
         zena_host_atu_create(OBJECT(s), "ap-atu", get_system_memory(),
                               0x40000000, 256 * MiB, s->fabric,
                               0x20000d0080000ULL,
-                              zena_rse_get_irq(s->rse, 146));
+                              zena_rse_get_irq(s->rse, 146), s->cfg2_v2_3);
         address_space_init(&s->ap_dma_as, get_system_memory(), "ap-smcf-dma");
         memory_region_init(&s->smd_dma_root, OBJECT(s), "smd-expansion-dma",
                            1ULL << 32);
         zena_host_atu_create(OBJECT(s), "smd-expansion-atu", &s->smd_dma_root,
                               0, 1ULL << 32, s->fabric, 0x20000d0070000ULL,
-                              zena_rse_get_irq(s->rse, 145));
+                              zena_rse_get_irq(s->rse, 145), s->cfg2_v2_3);
         address_space_init(&s->smd_dma_as, &s->smd_dma_root, "smd-smcf-dma");
         for (unsigned i = 0; i < 5; i++) {
             hwaddr base = i ? 0x140200000ULL + (i - 1) * 0x4000000 :
@@ -957,7 +959,8 @@ static void zena_full_init(MachineState *ms)
         zena_full_create_rse_mailboxes(s);
         zena_rom_mhu_create(OBJECT(s), &s->si_root, s->ap, s->si,
                              s->rse, s->fabric);
-        zena_si_atu_create(OBJECT(s->si), &s->si_root, s->fabric);
+        zena_si_atu_create(OBJECT(s->si), &s->si_root, s->fabric,
+                           s->cfg2_v2_3);
         zena_fabric_export(s->fabric, "ap-cmn-config", 0x100000000ULL,
                            get_system_memory(), 0x100000000ULL, GiB,
                            ZENA_FABRIC_SECURE);

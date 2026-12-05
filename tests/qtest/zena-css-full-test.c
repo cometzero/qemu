@@ -552,6 +552,50 @@ static void test_rom_mhu(void)
     }
 }
 
+static void test_rom_systop_ppu(void)
+{
+    const uint32_t window = 0x70000000, regs = 0x50150000;
+    const uint64_t delta = (0x400002a600000ULL - window) >> 13;
+    /* Stock RSE BL2 programs region 10 before touching the SI SYSTOP PPU. */
+    const struct {
+        uint32_t address;
+        uint32_t value;
+    } stores[] = {
+        { regs + 0x048, window >> 13 },
+        { regs + 0x0c8, (window + 0xffff) >> 13 },
+        { regs + 0x148, (uint32_t)delta },
+        { regs + 0x1c8, delta >> 32 },
+        { regs + 0x248, 0xaaaa }, /* Secure unprivileged output */
+        { regs + 4, 1U << 10 },
+        { window, 5 },            /* FULL_RET for SI LBIST */
+        { regs + 0x248, 0xaaae }, /* Non-secure unprivileged output */
+        { window, 8 },            /* Must not change the power policy */
+        { regs + 0x248, 0xaaaa },
+    };
+    g_autoptr(GString) args = g_string_new(
+        "-M zena-css-full,boot-mode=rse-rom,cfg2-v2-3=on -smp 10 -nodefaults");
+    QTestState *q;
+
+    for (unsigned i = 0; i < ARRAY_SIZE(stores); i++) {
+        g_string_append_printf(args, " -device loader,id=ppu%u,cpu-num=9,"
+                               "addr=0x%x,data=0x%x,data-len=4", i,
+                               stores[i].address, stores[i].value);
+    }
+    q = qtest_init(args->str);
+    for (unsigned i = 0; i < ARRAY_SIZE(stores); i++) {
+        g_autofree char *path = g_strdup_printf("/machine/peripheral/ppu%u", i);
+
+        qtest_qom_set_bool(q, path, "realized", false);
+        qtest_qom_set_bool(q, path, "realized", true);
+    }
+    qtest_system_reset(q);
+    g_assert_cmphex(cpu_read(q, 9, regs + 0x248), ==, 0xaaaa);
+    g_assert_cmphex(cpu_read(q, 9, window), ==, 5);
+    g_assert_cmphex(cpu_read(q, 9, window + 8), ==, 5);
+    g_assert_cmphex(si_read(q, 0x2a600000), ==, 5);
+    qtest_quit(q);
+}
+
 /* RSE M55 is CPU9 in this four-AP/five-SI topology. */
 static void test_rom_rse_mhu(void)
 {
@@ -943,6 +987,7 @@ int main(int argc, char **argv)
     qtest_add_func("zena-css-full/rom-watchdog", test_rom_watchdog);
     qtest_add_func("zena-css-full/ap-gic-fmu", test_ap_gic_fmu);
     qtest_add_func("zena-css-full/rom-mhu", test_rom_mhu);
+    qtest_add_func("zena-css-full/cfg2-v2-3/systop-ppu", test_rom_systop_ppu);
     qtest_add_func("zena-css-full/rom-rse-mhu", test_rom_rse_mhu);
     qtest_add_data_func("zena-css-full/ap4", GUINT_TO_POINTER(10),
                         test_topology);

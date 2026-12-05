@@ -33,6 +33,7 @@ struct ZenaRSEATU {
     AddressSpace regs_as;
     AddressSpace *downstream[ATU_VIEWS];
     qemu_irq irq;
+    bool secure_user_config;
     uint32_t enable, status, irq_enable, mismatch;
     uint32_t start[ATU_REGIONS], end[ATU_REGIONS];
     uint32_t add_lo[ATU_REGIONS], add_hi[ATU_REGIONS];
@@ -95,7 +96,8 @@ static MemTxResult atu_reg_read(void *opaque, hwaddr addr, uint64_t *value,
     uint32_t *reg;
 
     *value = 0;
-    if (!attrs.unspecified && (!attrs.secure || attrs.user)) {
+    if (!attrs.unspecified &&
+        (!attrs.secure || (attrs.user && !s->secure_user_config))) {
         return MEMTX_ACCESS_ERROR;
     }
     reg = atu_region_reg(s, addr);
@@ -137,7 +139,8 @@ static MemTxResult atu_reg_write(void *opaque, hwaddr addr, uint64_t value,
     ZenaRSEATU *s = opaque;
     uint32_t *reg;
 
-    if (!attrs.unspecified && (!attrs.secure || attrs.user)) {
+    if (!attrs.unspecified &&
+        (!attrs.secure || (attrs.user && !s->secure_user_config))) {
         return MEMTX_ACCESS_ERROR;
     }
     reg = atu_region_reg(s, addr);
@@ -394,10 +397,11 @@ ZenaRSEATU *zena_rse_atu_create(Object *parent, MemoryRegion *rse_root,
 }
 
 void zena_si_atu_create(Object *parent, MemoryRegion *si_root,
-                        ZenaFabric *fabric)
+                        ZenaFabric *fabric, bool secure_user_config)
 {
     ZenaRSEATU *s = atu_create(parent, "si-atu", fabric, NULL);
 
+    s->secure_user_config = secure_user_config;
     /* PCMA uses the same register protocol as TF-M's RSE ATU driver. */
     memory_region_add_subregion(si_root, 0x31000000, &s->regs);
     memory_region_init_alias(&s->windows[0], OBJECT(s), "si-pcma-window",
@@ -408,10 +412,12 @@ void zena_si_atu_create(Object *parent, MemoryRegion *si_root,
 
 void zena_host_atu_create(Object *parent, const char *name, MemoryRegion *root,
                           hwaddr base, uint64_t size, ZenaFabric *fabric,
-                          hwaddr config_phys, qemu_irq irq)
+                          hwaddr config_phys, qemu_irq irq,
+                          bool secure_user_config)
 {
     ZenaRSEATU *s = atu_create(parent, name, fabric, irq);
 
+    s->secure_user_config = secure_user_config;
     memory_region_init_alias(&s->windows[0], OBJECT(s), name,
                              MEMORY_REGION(&s->upstream), base, size);
     memory_region_add_subregion(root, base, &s->windows[0]);

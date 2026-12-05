@@ -113,6 +113,7 @@ struct ZenaSIDomain {
     uint32_t ppu_state[8], safectlr, memprotctlr, cpuhalt;
     uint32_t ppu_policy[8], ppu_imr[8], ppu_isr[8], ppu_iesr[8];
     bool ppu_key[2];
+    bool cfg2_v23;
     uint32_t rvbar_lo[SI_CPUS], rvbar_hi[SI_CPUS];
     bool released[SI_CPUS];
     unsigned power_generation[SI_CPUS];
@@ -860,7 +861,7 @@ static MemTxResult si_control_read(void *opaque, hwaddr addr, uint64_t *value,
     ZenaSIDomain *s = r->s;
 
     if (r->index == 5 && !attrs.unspecified &&
-        (!attrs.secure || attrs.user)) {
+        (!attrs.secure || (attrs.user && !s->cfg2_v23))) {
         return MEMTX_ERROR;
     }
     *value = 0;
@@ -962,7 +963,8 @@ static MemTxResult si_control_write(void *opaque, hwaddr addr, uint64_t value,
     SIRegion *r = opaque;
     ZenaSIDomain *s = r->s;
 
-    if (!attrs.unspecified && (!attrs.secure || attrs.user)) {
+    if (!attrs.unspecified &&
+        (!attrs.secure || (attrs.user && !s->cfg2_v23))) {
         return MEMTX_ERROR;
     }
     if (r->index >= 100) {
@@ -1143,6 +1145,11 @@ static void si_region(ZenaSIDomain *s, SIRegion *r, unsigned index,
     r->index = index;
     memory_region_init_io(&r->mr, OBJECT(s), ops, r, name, size);
     memory_region_add_subregion(s->root, base, &r->mr);
+}
+
+void zena_si_set_cfg2_v23(ZenaSIDomain *s, bool enable)
+{
+    s->cfg2_v23 = enable;
 }
 
 static void si_create_fmu(ZenaSIDomain *s)
