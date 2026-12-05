@@ -22,7 +22,7 @@
 #define HW_ARM_SMMUV3_INTERNAL_H
 
 #include "hw/core/registerfields.h"
-#include "hw/arm/smmu-common.h"
+#include "hw/arm/smmuv3.h"
 #include "hw/arm/smmuv3-common.h"
 
 typedef enum SMMUTranslationStatus {
@@ -270,6 +270,7 @@ typedef struct SMMUEventInfo {
     uint32_t sid;
     bool recorded;
     bool inval_ste_allowed;
+    SMMUPMUEvents pmu;
     union {
         struct {
             uint32_t ssid;

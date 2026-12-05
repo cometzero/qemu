@@ -813,6 +813,8 @@ static void zena_full_init(MachineState *ms)
             arm_cmn_s3_enable_dtc(cmn, zena_ap_irq(s->ap, 17));
             zena_ap_enable_cfg2_gict(s->ap, zena_si_get_irq(s->si, 348),
                                      zena_si_get_irq(s->si, 349));
+            zena_cfg2_pmcg_create(s->ap_root, get_system_memory(),
+                                  zena_ap_irq(s->ap, 64));
             object_register_sugar_prop(TYPE_ZENA_RSE_BOOTCTRL, "dma-boot",
                                        "on", false);
             object_register_sugar_prop(TYPE_ZENA_RSE_BOOTCTRL,

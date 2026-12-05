@@ -358,6 +358,7 @@ static int smmu_get_ste(SMMUv3State *s, dma_addr_t addr, STE *buf,
 
     trace_smmuv3_get_ste(addr);
     /* TODO: guarantee 64-bit single-copy atomicity */
+    event->pmu.count[SMMU_PMU_CONFIG_ACCESS]++;
     ret = dma_memory_read(&s->smmu_state.memory_as, addr, buf, sizeof(*buf),
                           MEMTXATTRS_UNSPECIFIED);
     if (ret != MEMTX_OK) {
@@ -405,6 +406,7 @@ static int smmu_get_cd(SMMUv3State *s, STE *ste, SMMUTransCfg *cfg,
     }
 
     /* TODO: guarantee 64-bit single-copy atomicity */
+    event->pmu.count[SMMU_PMU_CONFIG_ACCESS]++;
     ret = dma_memory_read(&s->smmu_state.memory_as, addr, buf, sizeof(*buf),
                           MEMTXATTRS_UNSPECIFIED);
     if (ret != MEMTX_OK) {
@@ -699,6 +701,7 @@ int smmu_find_ste(SMMUv3State *s, uint32_t sid, STE *ste, SMMUEventInfo *event)
         l2_ste_offset = sid & ((1 << s->sid_split) - 1);
         l1ptr = (dma_addr_t)(strtab_base + l1_ste_offset * sizeof(l1std));
         /* TODO: guarantee 64-bit single-copy atomicity */
+        event->pmu.count[SMMU_PMU_CONFIG_ACCESS]++;
         ret = dma_memory_read(&s->smmu_state.memory_as, l1ptr, &l1std,
                               sizeof(l1std), MEMTXATTRS_UNSPECIFIED);
         if (ret != MEMTX_OK) {
@@ -933,6 +936,7 @@ static SMMUTransCfg *smmuv3_get_config(SMMUDevice *sdev, SMMUEventInfo *event)
                             (sdev->cfg_cache_hits + sdev->cfg_cache_misses));
     } else {
         sdev->cfg_cache_misses++;
+        event->pmu.count[SMMU_PMU_CONFIG_CACHE_MISS]++;
         trace_smmuv3_config_cache_miss(smmu_get_sid(sdev),
                             sdev->cfg_cache_hits, sdev->cfg_cache_misses,
                             100 * sdev->cfg_cache_hits /
@@ -993,6 +997,11 @@ static SMMUTranslationStatus smmuv3_do_translate(SMMUv3State *s, hwaddr addr,
     }
 
     cached_entry = smmu_translate(bs, cfg, addr, flag, &ptw_info);
+    if (class == SMMU_CLASS_IN) {
+        event->pmu.input_tlb_miss = ptw_info.tlb_misses != 0;
+    }
+    event->pmu.count[SMMU_PMU_TLB_MISS] += ptw_info.tlb_misses;
+    event->pmu.count[SMMU_PMU_TABLE_ACCESS] += ptw_info.table_accesses;
 
     if (desc_s2_translation) {
         cfg->asid = asid;
@@ -1193,6 +1202,13 @@ epilogue:
         break;
     }
 
+    /* Debug translations do not issue a device transaction. */
+    if (s->pmu_observer && flag != IOMMU_NONE) {
+        event.pmu.sid = sid;
+        event.pmu.pci = !sdev->platform_stream;
+        event.pmu.count[SMMU_PMU_TRANSACTION] = 1;
+        s->pmu_observer->notify(s->pmu_observer, &event.pmu);
+    }
     return entry;
 }
 

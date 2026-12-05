@@ -342,6 +342,7 @@ static int get_pte(SMMUState *s, dma_addr_t baseaddr, uint32_t index,
     dma_addr_t addr = baseaddr + index * sizeof(*pte);
 
     /* TODO: guarantee 64-bit single-copy atomicity */
+    info->table_accesses++;
     ret = ldq_le_dma(&s->memory_as, addr, pte, MEMTXATTRS_UNSPECIFIED);
 
     if (ret != MEMTX_OK) {
@@ -814,6 +815,7 @@ SMMUTLBEntry *smmu_translate(SMMUState *bs, SMMUTransCfg *cfg, dma_addr_t addr,
         return cached_entry;
     }
 
+    info->tlb_misses++;
     cached_entry = g_new0(SMMUTLBEntry, 1);
     status = smmu_ptw(bs, cfg, addr, flag, cached_entry, info);
     if (status) {

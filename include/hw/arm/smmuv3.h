@@ -34,6 +34,23 @@ typedef struct SMMUQueue {
      uint8_t log2size;
 } SMMUQueue;
 
+/* Architected PMCG events produced by the software translation path. */
+enum {
+    SMMU_PMU_TRANSACTION = 1,
+    SMMU_PMU_TLB_MISS,
+    SMMU_PMU_CONFIG_CACHE_MISS,
+    SMMU_PMU_TABLE_ACCESS,
+    SMMU_PMU_CONFIG_ACCESS,
+    SMMU_PMU_NUM_EVENTS,
+};
+
+typedef struct SMMUPMUEvents {
+    uint32_t sid;
+    bool pci;
+    bool input_tlb_miss;
+    unsigned count[SMMU_PMU_NUM_EVENTS];
+} SMMUPMUEvents;
+
 struct SMMUv3State {
     SMMUState     smmu_state;
 
@@ -80,6 +97,7 @@ struct SMMUv3State {
     OnOffAuto cmdqv;
 
     Notifier machine_done;
+    Notifier *pmu_observer;
 };
 
 typedef enum {

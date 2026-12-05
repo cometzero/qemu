@@ -29,10 +29,10 @@ typedef struct ZenaSMMUTest {
     uint32_t prod;
 } ZenaSMMUTest;
 
-static void setup(ZenaSMMUTest *s)
+static void setup_machine(ZenaSMMUTest *s, const char *machine)
 {
-    s->qts = qtest_init("-M zena-css -nodefaults "
-                        "-device iommu-testdev,addr=1");
+    s->qts = qtest_initf("-M %s -nodefaults -device iommu-testdev,addr=1",
+                         machine);
     qpci_init_generic(&s->bus, s->qts, NULL, false);
     s->bus.ecam_alloc_ptr = ECAM_BASE;
     s->bus.bus.mmio_alloc_ptr = 0x60000000;
@@ -48,6 +48,11 @@ static void setup(ZenaSMMUTest *s)
     qtest_writeq(s->qts, SMMU_BASE + A_EVENTQ_BASE, EVENTQ | 4);
     qtest_writel(s->qts, SMMU_BASE + A_CR0, 0xd);
     g_assert_cmphex(qtest_readl(s->qts, SMMU_BASE + A_CR0ACK), ==, 0xd);
+}
+
+static void setup(ZenaSMMUTest *s)
+{
+    setup_machine(s, "zena-css");
 }
 
 static void cleanup(ZenaSMMUTest *s)
@@ -382,9 +387,111 @@ static void test_cmn_requester_isolation(void)
     cleanup(&s);
 }
 
+static void test_cfg2_pmcg(void)
+{
+    static const uint64_t bases[] = {
+        0x1c0030000, 0x1c0120000, 0x1c01a0000, 0x1c0220000,
+        0x1c02a0000, 0x1c0320000,
+    };
+    QTestState *q = qtest_init("-M zena-css-full,boot-mode=rse-rom,"
+                               "cfg2-v2-3=on -smp 10 -nodefaults");
+
+    static const uint32_t ceid[] = {0x3e, 0x6, 0, 0, 0, 0};
+
+    qtest_irq_intercept_in(q, "/machine/ap/gic");
+    for (unsigned i = 0; i < ARRAY_SIZE(bases); i++) {
+        uint64_t cfg = bases[i], ctr = cfg + 0x10000;
+
+        g_assert_cmphex(qtest_readl(q, cfg + 0xe00), ==, 0x901f1f);
+        g_assert_cmphex(qtest_readq(q, cfg + 0xe20), ==, ceid[i]);
+        qtest_writeq(q, cfg + 0xc00, UINT64_MAX);
+        g_assert_cmphex(qtest_readq(q, cfg + 0xc20), ==, UINT32_MAX);
+        qtest_writeq(q, cfg + 0xc20, UINT64_MAX);
+        g_assert_cmphex(qtest_readq(q, cfg + 0xc00), ==, 0);
+        qtest_writel(q, ctr + 31 * 4, 0x12340000 + i);
+        g_assert_cmphex(qtest_readl(q, ctr + 31 * 4), ==, 0x12340000 + i);
+        qtest_writeq(q, cfg + 0xc40, 1);
+        qtest_writel(q, cfg + 0xe50, 1);
+        qtest_writeq(q, ctr + 0xcc0, 1);
+        g_assert_true(qtest_get_irq(q, 64));
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(bases); i++) {
+        qtest_writeq(q, bases[i] + 0x10c80, 1);
+        g_assert_cmpint(qtest_get_irq(q, 64), ==, i + 1 < ARRAY_SIZE(bases));
+    }
+    qtest_system_reset(q);
+    g_assert_cmphex(qtest_readl(q, bases[0] + 0x10000 + 31 * 4), ==, 0);
+    qtest_quit(q);
+}
+
+static void test_cfg2_pmcg_dma(void)
+{
+    ZenaSMMUTest s = {};
+    uint64_t cfg = 0x1c0030000, ctr = cfg + 0x10000;
+    uint64_t rn = RN344_STATUS - 0x1100;
+    uint64_t tbu = 0x1c0120000;
+
+    setup_machine(&s, "zena-css-full,boot-mode=rse-rom,cfg2-v2-3=on -smp 10");
+    /* ROM-mode RN SAM reset stalls DMA until firmware programs a route. */
+    qtest_writeq(s.qts, rn + 0xe00, 1);
+    qtest_writeq(s.qts, rn + 0x3100, UINT64_C(0xffffffc00000));
+    qtest_writeq(s.qts, rn + 0xea0, 1);
+    qtest_writeq(s.qts, rn + 0xf00, 76);
+    qtest_writeq(s.qts, RN344_STATUS, 2);
+
+    qtest_writeq(s.qts, PGTABLE, UINT64_C(0x800007fd));
+    stream(&s, 6);
+    for (unsigned i = 0; i < 5; i++) {
+        qtest_writel(s.qts, cfg + 0x400 + i * 4, i + 1);
+    }
+    qtest_writel(s.qts, cfg + 0xa00, s.dev->devfn + 1);
+    qtest_writel(s.qts, cfg + 0xc00, 0x1f);
+    qtest_writel(s.qts, cfg + 0xe04, 1);
+    g_assert_cmphex(dma(&s, IOVA), ==, 0);
+    g_assert_cmphex(qtest_readl(s.qts, ctr), ==, 0);
+
+    stream(&s, 6);
+    qtest_writel(s.qts, tbu + 0xa00, s.dev->devfn);
+    qtest_writel(s.qts, tbu + 0x400, 1);
+    qtest_writel(s.qts, tbu + 0x404, 2);
+    qtest_writel(s.qts, tbu + 0xc00, 3);
+    qtest_writel(s.qts, tbu + 0xe04, 1);
+    qtest_writel(s.qts, cfg + 0xa00, s.dev->devfn);
+    qtest_writel(s.qts, ctr, UINT32_MAX);
+    qtest_writel(s.qts, cfg + 0xc40, 1);
+    qtest_writel(s.qts, cfg + 0xe50, 1);
+    qtest_irq_intercept_in(s.qts, "/machine/ap/gic");
+    g_assert_cmphex(dma(&s, IOVA), ==, 0);
+    g_assert_cmphex(qtest_readl(s.qts, ctr), ==, 0); /* DMA write wraps */
+    for (unsigned i = 1; i < 5; i++) {
+        g_assert_cmphex(qtest_readl(s.qts, ctr + i * 4), ==, 1);
+    }
+    g_assert_true(qtest_get_irq(s.qts, 64));
+    qtest_writel(s.qts, ctr + 0xc80, 1);
+    g_assert_false(qtest_get_irq(s.qts, 64));
+
+    /* A cache hit adds transactions but no fetch or miss. */
+    qtest_writel(s.qts, cfg + 0x400, (1U << 29) | 1);
+    qtest_writel(s.qts, cfg + 0xa00, UINT32_MAX);
+    g_assert_cmphex(dma(&s, IOVA), ==, 0);
+    g_assert_cmphex(qtest_readl(s.qts, ctr), ==, 1);
+    for (unsigned i = 1; i < 5; i++) {
+        g_assert_cmphex(qtest_readl(s.qts, ctr + i * 4), ==, 1);
+    }
+    g_assert_cmphex(qtest_readl(s.qts, tbu + 0x10000), ==, 2);
+    g_assert_cmphex(qtest_readl(s.qts, tbu + 0x10004), ==, 1);
+    qtest_writel(s.qts, cfg + 0xe04, 0);
+    g_assert_cmphex(dma(&s, IOVA), ==, 0);
+    g_assert_cmphex(qtest_readl(s.qts, ctr), ==, 1);
+    g_assert_cmphex(qtest_readl(s.qts, tbu + 0x10000), ==, 3);
+    cleanup(&s);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
+    qtest_add_func("/zena/smmu/cfg2-pmcg", test_cfg2_pmcg);
+    qtest_add_func("/zena/smmu/cfg2-pmcg-dma", test_cfg2_pmcg_dma);
     qtest_add_data_func("/zena/smmu/cmn-boundary/non-hash",
                         GINT_TO_POINTER(0), test_cmn_boundary);
     qtest_add_data_func("/zena/smmu/cmn-boundary/hash",
