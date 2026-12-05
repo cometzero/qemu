@@ -1149,13 +1149,14 @@ static void test_atu_fault_routing(void)
     qtest_quit(q);
 }
 
-static void test_persistent_flash(void)
+static void test_persistent_flash(gconstpointer profile)
 {
     g_autofree char *dir = g_dir_make_tmp("zena-full-flash-XXXXXX", NULL);
     g_autofree char *path = g_build_filename(dir, "flash.bin", NULL);
     g_autofree char *args = g_strdup_printf(
-        "-M zena-css-full,boot-mode=rse-rom,ap-flash-drive=flash "
-        "-smp 10 -nodefaults -drive if=none,id=flash,format=raw,file=%s", path);
+        "-M zena-css-full,boot-mode=rse-rom,ap-flash-drive=flash%s "
+        "-smp 10 -nodefaults -drive if=none,id=flash,format=raw,file=%s",
+        (const char *)profile, path);
     uint8_t value = 0xff;
     int fd = open(path, O_CREAT | O_RDWR, 0600);
     QTestState *q;
@@ -1168,6 +1169,7 @@ static void test_persistent_flash(void)
     g_assert_cmphex(qtest_readb(q, 0x38001234), ==, 0xff);
     qtest_writeb(q, 0x38001234, 0x40);
     qtest_writeb(q, 0x38001234, 0x5a);
+    g_assert_cmphex(qtest_readb(q, 0x38001234), ==, 0x80);
     qtest_writeb(q, 0x38001234, 0xff);
     g_assert_cmphex(qtest_readb(q, 0x38001234), ==, 0x5a);
     qtest_system_reset(q);
@@ -1289,7 +1291,10 @@ int main(int argc, char **argv)
                         GINT_TO_POINTER(true), test_factory_flash_image);
     qtest_add_data_func("zena-css-full/rse-factory-flash",
                         GINT_TO_POINTER(false), test_factory_flash_image);
-    qtest_add_func("zena-css-full/persistent-flash", test_persistent_flash);
+    qtest_add_data_func("zena-css-full/persistent-flash", "",
+                        test_persistent_flash);
+    qtest_add_data_func("zena-css-full/cfg2-persistent-flash", ",cfg2-v2-3=on",
+                        test_persistent_flash);
     qtest_add_func("zena-css-full/rom-topology", test_rom_topology);
     qtest_add_data_func("zena-css-full/cfg2-v2-3/ap4", GUINT_TO_POINTER(10),
                         test_cfg2_v2_3);

@@ -897,6 +897,11 @@ static void zena_full_init(MachineState *ms)
         qdev_prop_set_uint16(flash, "id0", 0x89);
         qdev_prop_set_uint16(flash, "id1", 0x18);
         qdev_prop_set_string(flash, "name", "zena-ap.flash");
+        /*
+         * Cfg2 exposes the flash through many NI address spaces. Switching
+         * ROMD for every CFI program command would rebuild all their maps.
+         */
+        qdev_prop_set_bit(flash, "direct-reads", !s->cfg2_v2_3);
         if (s->ap_flash_drive) {
             object_property_set_str(OBJECT(flash), "drive", s->ap_flash_drive,
                                     &error_fatal);

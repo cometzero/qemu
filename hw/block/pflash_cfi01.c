@@ -72,6 +72,7 @@ struct PFlashCFI01 {
     uint32_t features;
     uint8_t wcycle; /* if 0, the flash is read normally */
     bool ro;
+    bool direct_reads;
     uint8_t cmd;
     uint8_t status;
     uint16_t ident0;
@@ -253,7 +254,7 @@ static void pflash_set_to_read_array_mode(PFlashCFI01 *pfl)
      */
     pfl->wcycle = 0;
     pfl->cmd = 0x00;
-    memory_region_rom_device_set_romd(&pfl->mem, true);
+    memory_region_rom_device_set_romd(&pfl->mem, pfl->direct_reads);
 }
 
 static uint32_t pflash_data_read(PFlashCFI01 *pfl, hwaddr offset,
@@ -830,6 +831,7 @@ static void pflash_cfi01_realize(DeviceState *dev, Error **errp)
         return;
     }
 
+    memory_region_rom_device_set_romd(&pfl->mem, pfl->direct_reads);
     pfl->storage = memory_region_get_ram_ptr(&pfl->mem);
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &pfl->mem);
 
@@ -891,6 +893,7 @@ static void pflash_cfi01_system_reset(DeviceState *dev)
 
 static const Property pflash_cfi01_properties[] = {
     DEFINE_PROP_DRIVE("drive", PFlashCFI01, blk),
+    DEFINE_PROP_BOOL("direct-reads", PFlashCFI01, direct_reads, true),
     /* num-blocks is the number of blocks actually visible to the guest,
      * ie the total size of the device divided by the sector length.
      * If we're emulating flash devices wired in parallel the actual
@@ -1054,11 +1057,8 @@ static int pflash_post_load(void *opaque, int version_id)
      * ROMD mode is not in the VMState; derive it from the migrated
      * cmd and wcycle.  Only (wcycle == 0, cmd == 0x00) is read-array.
      */
-    if (pfl->wcycle == 0 && pfl->cmd == 0x00) {
-        memory_region_rom_device_set_romd(&pfl->mem, true);
-    } else {
-        memory_region_rom_device_set_romd(&pfl->mem, false);
-    }
+    memory_region_rom_device_set_romd(&pfl->mem, pfl->direct_reads &&
+                                      pfl->wcycle == 0 && pfl->cmd == 0x00);
 
     if (!pfl->ro) {
         pfl->vmstate = qemu_add_vm_change_state_handler(postload_update_cb,
