@@ -625,6 +625,13 @@ void cpu_thread_signal_created(CPUState *cpu)
 void cpu_thread_signal_destroyed(CPUState *cpu)
 {
     cpu->created = false;
+#ifdef CONFIG_LIBQEMU
+    /* An unplugged vCPU can leave the loop before servicing its stop request.
+     * libqemu joins the vCPUs before qemu_cleanup() waits for them to pause.
+     */
+    cpu->stopped = true;
+    qemu_cond_broadcast(&qemu_pause_cond);
+#endif
     qemu_cond_signal(&qemu_cpu_cond);
 }
 
