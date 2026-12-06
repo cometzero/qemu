@@ -108,10 +108,7 @@ enum {
      * from an instruction: use translation fp_access_check().
      */
     ARM_CP_FPU                   = 1 << 13,
-    /*
-     * Flag: Access check for this sysreg is identical to accessing SVE state
-     * from an instruction: use translation sve_access_check().
-     */
+    /* Flag: Access to this sysreg is subject to SVE access traps. */
     ARM_CP_SVE                   = 1 << 14,
     /* Flag: Do not expose in gdb sysreg xml. */
     ARM_CP_NO_GDB                = 1 << 15,
