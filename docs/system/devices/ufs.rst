@@ -132,6 +132,7 @@ Limitations
   M-PHY 5.0. Select ``0x180`` for UniPro 1.8, M-PHY 4.1 and HS-G4.
   Both start in single-lane PWM-G1 SLOWAUTO. The UniPro 2.0 profile
   supports PWM-G1 and the UniPro 1.8 profile supports PWM-G1 through G4.
+  With UniPro 2.0, set ``hs-lss=on`` to start both ends in HS-G1 Rate A.
   DME SET stages the PA gear, lane, termination, HS series and Adapt.
   DME GET reports active settings. A successful PA_PWRMODE request
   raises UCCS, then commits the settings and raises UPMS after one

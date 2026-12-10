@@ -28,12 +28,13 @@ static unsigned pa_max_pwm_gear(const UfsHc *u)
 
 void ufs_link_reset(UfsHc *u)
 {
+    unsigned mode = u->params.hs_lss ? PA_FAST : PA_SLOWAUTO;
     UfsPaPower start = {
-        .tx = { .lanes = 1, .gear = 1 },
-        .rx = { .lanes = 1, .gear = 1 },
+        .tx = { .lanes = 1, .gear = 1, .termination = u->params.hs_lss },
+        .rx = { .lanes = 1, .gear = 1, .termination = u->params.hs_lss },
         .hs_series = 1,
         .tx_hs_adapt_type = PA_NO_ADAPT,
-        .power_mode = PA_SLOWAUTO << 4 | PA_SLOWAUTO,
+        .power_mode = mode << 4 | mode,
     };
 
     timer_del(&u->power_mode_timer);

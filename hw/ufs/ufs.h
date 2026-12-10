@@ -121,6 +121,7 @@ typedef struct UfsParams {
     bool model_link;
     uint16_t spec_version; /* UFS device and UFSHCI version */
     uint16_t unipro_version;
+    bool hs_lss;
     uint8_t mcq_qcfgptr; /* MCQ Queue Configuration Pointer in MCQCAP */
     uint8_t mcq_maxq; /* MCQ Maximum number of Queues */
     uint32_t wb_max_size; /* WB Maximum allocation units */

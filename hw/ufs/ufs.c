@@ -3221,6 +3221,11 @@ static bool ufs_check_constraints(UfsHc *u, Error **errp)
         error_setg(errp, "spec-version must be 0x400 or 0x410");
         return false;
     }
+    if (u->params.hs_lss &&
+        (!u->params.model_link || u->params.unipro_version != UFS_UNIPRO_2_0)) {
+        error_setg(errp, "hs-lss requires model-link and UniPro 2.0");
+        return false;
+    }
     if (u->params.model_link && u->params.unipro_version != UFS_UNIPRO_1_8 &&
         u->params.unipro_version != UFS_UNIPRO_2_0) {
         error_setg(errp, "unipro-version must be 0x180 or 0x200");

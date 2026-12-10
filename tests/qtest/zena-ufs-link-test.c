@@ -123,23 +123,23 @@ static void test_dme(void)
     qtest_quit(q);
 }
 
-static void test_link_profile(gconstpointer data)
+static void check_link_profile(unsigned gear, bool hs_start)
 {
-    unsigned gear = GPOINTER_TO_UINT(data);
-    QTestState *q = start(gear == 5 ?
-        "-blockdev driver=null-co,node-name=test-lu" :
-        "-global sysbus-ufs.unipro-version=0x180 "
-        "-blockdev driver=null-co,node-name=test-lu");
+    const char *opts = hs_start ? "-global sysbus-ufs.hs-lss=on" :
+        gear == 4 ? "-global sysbus-ufs.unipro-version=0x180" : "";
+    g_autofree char *args =
+        g_strdup_printf("%s -blockdev driver=null-co,node-name=test-lu", opts);
+    QTestState *q = start(args);
     InterconnectDescriptor desc;
     const unsigned get[] = { UFS_UIC_CMD_DME_GET, UFS_UIC_CMD_DME_PEER_GET };
 
     zena_ufs_enable(q, TEST_UFS_TABLE);
     g_assert_cmphex(pa_get(q, UFS_UIC_CMD_DME_GET, UFS_ATTR_PA_PWRMODE), ==,
-                    0x55);
+                    hs_start ? 0x11 : 0x55);
     g_assert_cmpuint(pa_get(q, UFS_UIC_CMD_DME_GET, UFS_ATTR_PA_TXGEAR), ==, 1);
     g_assert_cmpuint(pa_get(q, UFS_UIC_CMD_DME_GET, UFS_ATTR_PA_HSSERIES), ==, 1);
     g_assert_cmpuint(pa_get(q, UFS_UIC_CMD_DME_PEER_GET,
-                            UFS_ATTR_PA_RXTERMINATION), ==, 0);
+                            UFS_ATTR_PA_RXTERMINATION), ==, hs_start);
     zena_ufs_descriptor(q, TEST_UFS_TABLE, UFS_QUERY_DESC_IDN_INTERCONNECT,
                         &desc, sizeof(desc));
     g_assert_cmphex(be16_to_cpu(desc.bcd_unipro_version), ==,
@@ -187,6 +187,16 @@ static void test_link_profile(gconstpointer data)
                                   UFS_ATTR_PA_RXGEAR, 0), ==, 0);
     g_assert_cmpuint(qtest_readl(q, TEST_UFS_HC + A_UCMDARG3), ==, gear);
     qtest_quit(q);
+}
+
+static void test_link_profile(gconstpointer data)
+{
+    check_link_profile(GPOINTER_TO_UINT(data), false);
+}
+
+static void test_hs_start(void)
+{
+    check_link_profile(5, true);
 }
 
 static void check_media(QTestState *q, uint32_t table, unsigned version)
@@ -612,6 +622,7 @@ int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("/zena-ufs/dme-power-mode", test_dme);
+    qtest_add_func("/zena-ufs/unipro20-hs-lss", test_hs_start);
     qtest_add_data_func("/zena-ufs/unipro20-g5", GUINT_TO_POINTER(5),
                         test_link_profile);
     qtest_add_data_func("/zena-ufs/unipro18-g4", GUINT_TO_POINTER(4),
