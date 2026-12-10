@@ -473,7 +473,7 @@ qtests = {
   'virtio-net-failover': test_migration_files,
   'vmgenid-test': files('boot-sector.c', 'acpi-utils.c'),
   'zena-css-full-test': [fdt, files('zena-ufs-test-utils.c')],
-  'zena-ufs-boot-test': files('zena-ufs-test-utils.c'),
+  'zena-ufs-boot-test': files('zena-ufs-test-utils.c', 'zena-ufs-boot-utils.c'),
   'zena-ufs-link-test': files('zena-ufs-test-utils.c'),
   'zena-ufs-rpmb-test': files('zena-ufs-test-utils.c'),
   'netdev-socket': files('netdev-socket.c', '../unit/socket-helpers.c'),
@@ -498,6 +498,13 @@ endif
 
 if dbus_display
   qtests += {'dbus-display-test': [dbus_display1, gio]}
+endif
+
+if config_all_devices.has_key('CONFIG_ZENA_CSS_FULL')
+  executable('zena-ufs-provision',
+             files('zena-ufs-provision.c', 'zena-ufs-test-utils.c',
+                   'zena-ufs-boot-utils.c'),
+             dependencies: [qemuutil, qos], build_by_default: false)
 endif
 
 qtest_executables = {}

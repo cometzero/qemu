@@ -30,9 +30,11 @@ static void submit_upiu(QTestState *q, uint32_t table, const UtpUpiuReq *req,
                         uint32_t direction, uint32_t data)
 {
     UtpTransferReqDesc tr = {0};
+    uint32_t len = direction == UFS_UTP_NO_DATA_TRANSFER ? 0 :
+                   be32_to_cpu(req->sc.exp_data_transfer_len);
     UfshcdSgEntry prd = {
         .addr = cpu_to_le64(data),
-        .size = cpu_to_le32(TEST_UFS_BLOCK - 1),
+        .size = cpu_to_le32(MAX(TEST_UFS_BLOCK, len) - 1),
     };
     tr.prd_table_length = cpu_to_le16(direction != UFS_UTP_NO_DATA_TRANSFER);
     tr.header.dword_0 =

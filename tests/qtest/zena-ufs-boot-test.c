@@ -3,7 +3,7 @@
 #include "qemu/bswap.h"
 #include "qobject/qdict.h"
 #include "scsi/constants.h"
-#include "zena-ufs-test-utils.h"
+#include "zena-ufs-boot-utils.h"
 
 static char *make_image(size_t size, uint8_t marker)
 {
@@ -34,82 +34,6 @@ static QTestState *start(const char *a, const char *b, const char *nv)
 
     zena_ufs_enable(q, TEST_UFS_TABLE);
     return q;
-}
-
-static UtpUpiuRsp descriptor(QTestState *q, bool write, uint8_t id,
-                             uint8_t index, uint8_t selector, uint16_t len,
-                             const UfsConfigDescriptor *config)
-{
-    UtpUpiuReq req = {};
-    UtpUpiuRsp rsp;
-
-    req.header.trans_type = UFS_UPIU_TRANSACTION_QUERY_REQ;
-    req.header.query_func = write ? UFS_UPIU_QUERY_FUNC_STANDARD_WRITE_REQUEST :
-                                    UFS_UPIU_QUERY_FUNC_STANDARD_READ_REQUEST;
-    req.qr.opcode = write ? UFS_UPIU_QUERY_OPCODE_WRITE_DESC :
-                            UFS_UPIU_QUERY_OPCODE_READ_DESC;
-    req.qr.idn = id;
-    req.qr.index = index;
-    req.qr.selector = selector;
-    req.qr.length = cpu_to_be16(len);
-    if (write) {
-        req.header.data_segment_length = cpu_to_be16(sizeof(*config));
-        memcpy(req.qr.data, config, sizeof(*config));
-    }
-    rsp = zena_ufs_xfer(q, TEST_UFS_TABLE, &req, UFS_UTP_NO_DATA_TRANSFER, 0);
-    g_assert_cmphex(rsp.header.trans_type, ==, UFS_UPIU_TRANSACTION_QUERY_RSP);
-    if (write || rsp.header.response) {
-        g_assert_cmpuint(rsp.header.data_segment_length, ==, 0);
-    }
-    return rsp;
-}
-
-static UfsConfigDescriptor read_page(QTestState *q, uint8_t index)
-{
-    UfsConfigDescriptor config;
-    UtpUpiuRsp rsp = descriptor(q, false, UFS_QUERY_DESC_IDN_CONFIGURATION,
-                                index, 0, sizeof(config), NULL);
-
-    g_assert_cmphex(rsp.header.response, ==, UFS_QUERY_RESULT_SUCCESS);
-    g_assert_cmpuint(be16_to_cpu(rsp.header.data_segment_length), ==,
-                     sizeof(config));
-    g_assert_cmpuint(be16_to_cpu(rsp.qr.length), ==, sizeof(config));
-    memcpy(&config, rsp.qr.data, sizeof(config));
-    return config;
-}
-
-static unsigned write_page(QTestState *q, unsigned index,
-                           const UfsConfigDescriptor *config)
-{
-    return descriptor(q, true, UFS_QUERY_DESC_IDN_CONFIGURATION, index, 0,
-                      sizeof(*config), config).header.response;
-}
-
-static unsigned attribute(QTestState *q, bool write, uint8_t id,
-                          uint32_t value, unsigned expected)
-{
-    UtpUpiuReq req = {};
-    UtpUpiuRsp rsp;
-
-    req.header.trans_type = UFS_UPIU_TRANSACTION_QUERY_REQ;
-    req.header.query_func = write ? UFS_UPIU_QUERY_FUNC_STANDARD_WRITE_REQUEST :
-                                    UFS_UPIU_QUERY_FUNC_STANDARD_READ_REQUEST;
-    req.qr.opcode = write ? UFS_UPIU_QUERY_OPCODE_WRITE_ATTR :
-                            UFS_UPIU_QUERY_OPCODE_READ_ATTR;
-    req.qr.idn = id;
-    req.qr.value = cpu_to_be32(value);
-    rsp = zena_ufs_xfer(q, TEST_UFS_TABLE, &req, UFS_UTP_NO_DATA_TRANSFER, 0);
-    g_assert_cmphex(rsp.header.response, ==, expected);
-    g_assert_cmpuint(rsp.header.data_segment_length, ==, 0);
-    return be32_to_cpu(rsp.qr.value);
-}
-
-static void select_boot(QTestState *q, unsigned id)
-{
-    attribute(q, true, UFS_QUERY_ATTR_IDN_BOOT_LU_EN, id,
-              UFS_QUERY_RESULT_SUCCESS);
-    g_assert_cmpuint(attribute(q, false, UFS_QUERY_ATTR_IDN_BOOT_LU_EN, 0,
-                               UFS_QUERY_RESULT_SUCCESS), ==, id);
 }
 
 static unsigned command(QTestState *q, uint8_t lun, uint8_t op)
@@ -187,7 +111,8 @@ static void test_boot(void)
     g_autofree char *b = make_image(4 << 20, 0xb2);
     g_autofree char *nv = make_image(4096, 0);
     QTestState *q = start(a, b, nv);
-    UfsConfigDescriptor first = read_page(q, 0), next = read_page(q, 1), bad;
+    UfsConfigDescriptor first = zena_ufs_read_config(q, 0),
+                        next = zena_ufs_read_config(q, 1), bad;
     UtpUpiuRsp rsp;
 
     g_assert_cmpint(first.boot_enable, ==, 0);
@@ -197,8 +122,8 @@ static void test_boot(void)
     g_assert_cmpint(next.units[0].lu_enable, ==, 1);
     g_assert_cmpint(command(q, UFS_UPIU_BOOT_WLUN, TEST_UNIT_READY), ==,
                     CHECK_CONDITION);
-    attribute(q, true, UFS_QUERY_ATTR_IDN_BOOT_LU_EN, 1,
-              UFS_QUERY_RESULT_INVALID_VALUE);
+    zena_ufs_attr(q, true, UFS_QUERY_ATTR_IDN_BOOT_LU_EN, 1,
+                  UFS_QUERY_RESULT_INVALID_VALUE);
     first.boot_enable = 1;
     first.units[0].boot_lun_id = 1;
     first.units[1].boot_lun_id = 2;
@@ -206,37 +131,41 @@ static void test_boot(void)
     /* Duplicate ID, unbacked LU, geometry change and malformed envelopes. */
     bad = first;
     bad.units[1].boot_lun_id = 1;
-    g_assert_cmpint(write_page(q, 0, &bad), ==, UFS_QUERY_RESULT_INVALID_VALUE);
+    g_assert_cmpint(zena_ufs_write_config(q, 0, &bad), ==,
+                    UFS_QUERY_RESULT_INVALID_VALUE);
     bad = first;
     bad.units[2].lu_enable = 1;
-    g_assert_cmpint(write_page(q, 0, &bad), ==, UFS_QUERY_RESULT_INVALID_VALUE);
+    g_assert_cmpint(zena_ufs_write_config(q, 0, &bad), ==,
+                    UFS_QUERY_RESULT_INVALID_VALUE);
     bad = first;
     bad.units[0].num_alloc_units = cpu_to_be32(8);
-    g_assert_cmpint(write_page(q, 0, &bad), ==, UFS_QUERY_RESULT_INVALID_VALUE);
-    rsp = descriptor(q, true, UFS_QUERY_DESC_IDN_CONFIGURATION, 0, 0,
-                     sizeof(first) - 1, &first);
+    g_assert_cmpint(zena_ufs_write_config(q, 0, &bad), ==,
+                    UFS_QUERY_RESULT_INVALID_VALUE);
+    rsp = zena_ufs_query_desc(q, true, UFS_QUERY_DESC_IDN_CONFIGURATION, 0, 0,
+                              sizeof(first) - 1, &first);
     g_assert_cmpint(rsp.header.response, ==, UFS_QUERY_RESULT_INVALID_LENGTH);
-    rsp = descriptor(q, true, UFS_QUERY_DESC_IDN_CONFIGURATION, 0, 1,
-                     sizeof(first), &first);
+    rsp = zena_ufs_query_desc(q, true, UFS_QUERY_DESC_IDN_CONFIGURATION, 0, 1,
+                              sizeof(first), &first);
     g_assert_cmpint(rsp.header.response, ==, UFS_QUERY_RESULT_INVALID_SELECTOR);
-    g_assert_cmpint(write_page(q, 4, &first), ==,
+    g_assert_cmpint(zena_ufs_write_config(q, 4, &first), ==,
                     UFS_QUERY_RESULT_INVALID_INDEX);
-    g_assert_cmpint(read_page(q, 0).boot_enable, ==, 0);
+    g_assert_cmpint(zena_ufs_read_config(q, 0).boot_enable, ==, 0);
 
     /* A complete page provisions two boot LUs immediately. */
-    g_assert_cmpint(write_page(q, 0, &first), ==, UFS_QUERY_RESULT_SUCCESS);
-    rsp = descriptor(q, false, UFS_QUERY_DESC_IDN_UNIT, 1, 0,
-                     sizeof(UnitDescriptor), NULL);
+    g_assert_cmpint(zena_ufs_write_config(q, 0, &first), ==,
+                    UFS_QUERY_RESULT_SUCCESS);
+    rsp = zena_ufs_query_desc(q, false, UFS_QUERY_DESC_IDN_UNIT, 1, 0,
+                              sizeof(UnitDescriptor), NULL);
     g_assert_cmpint(rsp.qr.data[offsetof(UnitDescriptor, boot_lun_id)], ==, 2);
-    select_boot(q, 1);
+    zena_ufs_select_boot(q, 1);
     expect_boot(q, READ_6, 0xa1);
-    select_boot(q, 2);
+    zena_ufs_select_boot(q, 2);
     expect_boot(q, READ_16, 0xb2);
     qtest_memset(q, TEST_UFS_DST, 0x5a, TEST_UFS_BLOCK);
     g_assert_cmpint(command(q, UFS_UPIU_BOOT_WLUN, WRITE_10), ==,
                     CHECK_CONDITION);
     expect_boot(q, READ_10, 0xb2);
-    select_boot(q, 0);
+    zena_ufs_select_boot(q, 0);
     g_assert_cmpint(command(q, UFS_UPIU_BOOT_WLUN, READ_10), ==,
                     CHECK_CONDITION);
 
@@ -245,63 +174,73 @@ static void test_boot(void)
     first.units[0].lu_enable = 0;
     first.units[0].boot_lun_id = 0;
     next.units[0].boot_lun_id = 1;
-    g_assert_cmpint(write_page(q, 0, &first), ==, UFS_QUERY_RESULT_SUCCESS);
-    g_assert_cmpint(write_page(q, 2, &next), ==,
+    g_assert_cmpint(zena_ufs_write_config(q, 0, &first), ==,
+                    UFS_QUERY_RESULT_SUCCESS);
+    g_assert_cmpint(zena_ufs_write_config(q, 2, &next), ==,
                     UFS_QUERY_RESULT_INVALID_INDEX);
-    g_assert_cmpint(write_page(q, 1, &next), ==,
+    g_assert_cmpint(zena_ufs_write_config(q, 1, &next), ==,
                     UFS_QUERY_RESULT_INVALID_INDEX);
-    g_assert_cmpint(write_page(q, 0, &first), ==, UFS_QUERY_RESULT_SUCCESS);
-    g_assert_cmpint(read_page(q, 0).units[0].lu_enable, ==, 1);
-    attribute(q, true, UFS_QUERY_ATTR_IDN_CONF_DESC_LOCK, 1,
-              UFS_QUERY_RESULT_GENERAL_FAILURE);
+    g_assert_cmpint(zena_ufs_write_config(q, 0, &first), ==,
+                    UFS_QUERY_RESULT_SUCCESS);
+    g_assert_cmpint(zena_ufs_read_config(q, 0).units[0].lu_enable, ==, 1);
+    zena_ufs_attr(q, true, UFS_QUERY_ATTR_IDN_CONF_DESC_LOCK, 1,
+                  UFS_QUERY_RESULT_GENERAL_FAILURE);
     qtest_writel(q, TEST_UFS_HC + A_HCE, 0);
     zena_ufs_enable(q, TEST_UFS_TABLE);
-    g_assert_cmpint(write_page(q, 1, &next), ==,
+    g_assert_cmpint(zena_ufs_write_config(q, 1, &next), ==,
                     UFS_QUERY_RESULT_INVALID_INDEX);
-    g_assert_cmpint(write_page(q, 0, &first), ==, UFS_QUERY_RESULT_SUCCESS);
-    g_assert_cmpint(write_page(q, 1, &next), ==, UFS_QUERY_RESULT_SUCCESS);
+    g_assert_cmpint(zena_ufs_write_config(q, 0, &first), ==,
+                    UFS_QUERY_RESULT_SUCCESS);
+    g_assert_cmpint(zena_ufs_write_config(q, 1, &next), ==,
+                    UFS_QUERY_RESULT_SUCCESS);
     g_assert_cmpint(command(q, 0, TEST_UNIT_READY), ==, CHECK_CONDITION);
-    rsp = descriptor(q, false, UFS_QUERY_DESC_IDN_DEVICE, 0, 0,
-                     sizeof(DeviceDescriptor), NULL);
+    rsp = zena_ufs_query_desc(q, false, UFS_QUERY_DESC_IDN_DEVICE, 0, 0,
+                              sizeof(DeviceDescriptor), NULL);
     g_assert_cmpint(rsp.qr.data[offsetof(DeviceDescriptor, device_sub_class)],
                     ==, 0);
     g_assert_cmpint(rsp.qr.data[offsetof(DeviceDescriptor, number_lu)], ==, 2);
-    select_boot(q, 1);
+    zena_ufs_select_boot(q, 1);
     expect_boot(q, READ_10, 0);
-    select_boot(q, 2);
-    attribute(q, true, UFS_QUERY_ATTR_IDN_CONF_DESC_LOCK, 1,
-              UFS_QUERY_RESULT_SUCCESS);
+    zena_ufs_select_boot(q, 2);
+    zena_ufs_attr(q, true, UFS_QUERY_ATTR_IDN_CONF_DESC_LOCK, 1,
+                  UFS_QUERY_RESULT_SUCCESS);
     zena_ufs_powerdown(q);
     qtest_writel(q, TEST_UFS_HC + A_HCE, 0);
     zena_ufs_enable(q, TEST_UFS_TABLE);
-    g_assert_cmphex(attribute(q, false, UFS_QUERY_ATTR_IDN_POWER_MODE, 0,
-                              UFS_QUERY_RESULT_SUCCESS), ==, 0x33);
+    g_assert_cmphex(zena_ufs_attr(q, false, UFS_QUERY_ATTR_IDN_POWER_MODE, 0,
+                                  UFS_QUERY_RESULT_SUCCESS),
+                    ==, 0x33);
     qtest_set_irq_in(q, TEST_UFS_HOST, "ap-reset", 0, 1);
     qtest_set_irq_in(q, TEST_UFS_HOST, "ap-reset", 0, 0);
     zena_ufs_enable(q, TEST_UFS_TABLE);
-    g_assert_cmphex(attribute(q, false, UFS_QUERY_ATTR_IDN_POWER_MODE, 0,
-                              UFS_QUERY_RESULT_SUCCESS), ==, 0x11);
-    g_assert_cmpuint(attribute(q, false, UFS_QUERY_ATTR_IDN_CONF_DESC_LOCK, 0,
-                               UFS_QUERY_RESULT_SUCCESS), ==, 1);
-    g_assert_cmpuint(attribute(q, false, UFS_QUERY_ATTR_IDN_BOOT_LU_EN, 0,
-                               UFS_QUERY_RESULT_SUCCESS), ==, 2);
-    g_assert_cmpuint(read_page(q, 0).units[1].boot_lun_id, ==, 2);
+    g_assert_cmphex(zena_ufs_attr(q, false, UFS_QUERY_ATTR_IDN_POWER_MODE, 0,
+                                  UFS_QUERY_RESULT_SUCCESS),
+                    ==, 0x11);
+    g_assert_cmpuint(zena_ufs_attr(q, false, UFS_QUERY_ATTR_IDN_CONF_DESC_LOCK,
+                                   0, UFS_QUERY_RESULT_SUCCESS),
+                     ==, 1);
+    g_assert_cmpuint(zena_ufs_attr(q, false, UFS_QUERY_ATTR_IDN_BOOT_LU_EN, 0,
+                                   UFS_QUERY_RESULT_SUCCESS),
+                     ==, 2);
+    g_assert_cmpuint(zena_ufs_read_config(q, 0).units[1].boot_lun_id, ==, 2);
     expect_boot(q, READ_10, 0xb2);
     qtest_quit(q);
 
     /* Restart with the same data and independent metadata backends. */
     q = start(a, b, nv);
-    g_assert_cmpint(read_page(q, 1).units[0].boot_lun_id, ==, 1);
-    g_assert_cmpuint(attribute(q, false, UFS_QUERY_ATTR_IDN_CONF_DESC_LOCK, 0,
-                               UFS_QUERY_RESULT_SUCCESS), ==, 1);
-    g_assert_cmpuint(attribute(q, false, UFS_QUERY_ATTR_IDN_BOOT_LU_EN, 0,
-                               UFS_QUERY_RESULT_SUCCESS), ==, 2);
-    g_assert_cmpint(write_page(q, 0, &first), ==,
+    g_assert_cmpint(zena_ufs_read_config(q, 1).units[0].boot_lun_id, ==, 1);
+    g_assert_cmpuint(zena_ufs_attr(q, false, UFS_QUERY_ATTR_IDN_CONF_DESC_LOCK,
+                                   0, UFS_QUERY_RESULT_SUCCESS),
+                     ==, 1);
+    g_assert_cmpuint(zena_ufs_attr(q, false, UFS_QUERY_ATTR_IDN_BOOT_LU_EN, 0,
+                                   UFS_QUERY_RESULT_SUCCESS),
+                     ==, 2);
+    g_assert_cmpint(zena_ufs_write_config(q, 0, &first), ==,
                     UFS_QUERY_RESULT_NOT_WRITEABLE);
-    attribute(q, true, UFS_QUERY_ATTR_IDN_CONF_DESC_LOCK, 0,
-              UFS_QUERY_RESULT_INVALID_VALUE);
+    zena_ufs_attr(q, true, UFS_QUERY_ATTR_IDN_CONF_DESC_LOCK, 0,
+                  UFS_QUERY_RESULT_INVALID_VALUE);
     expect_boot(q, READ_10, 0xb2);
-    select_boot(q, 1);
+    zena_ufs_select_boot(q, 1);
     expect_boot(q, READ_10, 0);
     qtest_quit(q);
     expect_bad_launch(nv, "ufs-lu,bus=ufs0,drive=data,lun=8",
