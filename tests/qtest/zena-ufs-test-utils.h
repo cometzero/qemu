@@ -15,6 +15,17 @@
 #define TEST_UFS_PRD(t) (TEST_UFS_CMD(t) + 0x800)
 #define TEST_UFS_HOST "/machine/ap/ufs0"
 
+typedef struct TestUfsQueue {
+    uint32_t cfg, sq, cq, irq;
+    uint32_t sq_addr, cq_addr, cmd_addr;
+} TestUfsQueue;
+
+#define ZENA_MCQ_ENTRIES 4
+
+TestUfsQueue zena_ufs_mcq_init(QTestState *q, unsigned id);
+UtpUpiuRsp zena_ufs_xfer_ocs(QTestState *q, const TestUfsQueue *queue,
+                             const UtpUpiuReq *req, uint32_t direction,
+                             uint32_t data, unsigned *ocs);
 uint32_t zena_ufs_uic(QTestState *q, uint32_t command, uint32_t attr,
                       uint32_t value);
 void zena_ufs_enable(QTestState *q, uint32_t table);

@@ -51,6 +51,19 @@ Host Controller Properties
   descriptor address. Host-initiated defragmentation and extended
   WriteBooster queries (resize, pinning and partial flush) require 4.1.
 
+``device-init-delay-ms`` (SysBus only, default 0)
+  A positive delay enables staged initialization. After a device reset the
+  host can send NOP and read a configured Boot W-LU. An early Device
+  Descriptor read requires ``bDescrAccessEn=1``. The Configuration Descriptor
+  and ordinary LUs become available when initialization completes.
+  SET FLAG on ``fDeviceInit`` starts a virtual-clock timer. READ FLAG returns
+  one until the timer expires. Repeating SET during initialization preserves
+  its deadline. Reprobing a ready device leaves it ready. Completion applies
+  ``bInitPowerMode`` (0 for Sleep, 1 for Active). HCE disable, LU reset and
+  Hibern8 preserve the initialization phase; the Zena AP reset starts over.
+  At zero, initialization completes immediately and early accesses retain
+  their previous behavior. The delay is a simulation parameter.
+
 ``serial``
   UTF-8 serial number returned in the UTF-16BE String Descriptor.
   Set a distinct serial for each device used with the Linux RPMB framework.
@@ -120,7 +133,10 @@ send consecutive indexes. The final page commits the change. A duplicate
 boot ID or an enabled LU without an attached image is rejected. Media
 capacity and block size come from the backing image. Writing 1 to
 ``bConfigDescrLock`` (IDN 0x0b) locks subsequent descriptor writes.
-``bBootLunEn`` can still switch between the configured images.
+``bBootLunEn`` can still switch between the configured images. Descriptor
+index 0 also configures ``bDescrAccessEn`` and ``bInitPowerMode``.
+Existing configuration backends retain their Boot selection and lock, and
+default to descriptor access disabled and Active initial power mode.
 
 Limitations
 ===========
@@ -143,7 +159,7 @@ Limitations
   and ``LOGICAL UNIT RESET``. The Device W-LU supports the Active, Sleep
   and PowerDown conditions of START STOP UNIT. HCE disable preserves the
   device power mode. On Zena, the SCP AP reset signal resets both the
-  controller and the device, restoring the device's initial Active mode.
+  controller and the device. The default initial power mode is Active.
   Boot configuration and lock, LU contents and provisioned RPMB state
   survive this reset.
 * Normal RPMB supports key programming, counter retrieval, authenticated

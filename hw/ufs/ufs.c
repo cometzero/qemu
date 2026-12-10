@@ -902,7 +902,9 @@ static bool ufs_fault_inject_exec_req(UfsRequest *req)
 
     if (likely(u->active_fault_inject_tag == UFS_FAULT_INJECT_TAG_NONE) ||
         u->held_req != NULL ||
-        req->req_upiu.header.trans_type != UFS_UPIU_TRANSACTION_COMMAND) {
+        req->req_upiu.header.trans_type != UFS_UPIU_TRANSACTION_COMMAND ||
+        (u->init_phase != UFS_INIT_COMPLETE &&
+         !is_wlun(req->req_upiu.header.lun))) {
         return false;
     }
 
@@ -1052,6 +1054,30 @@ static void ufs_hce_reset(UfsHc *u)
     ufs_irq_check(u);
 }
 
+static void ufs_device_init_complete(void *opaque)
+{
+    UfsHc *u = opaque;
+
+    u->init_phase = UFS_INIT_COMPLETE;
+    u->attributes.current_power_mode =
+        u->device_desc.init_power_mode == UFS_ACTIVE_PWR_MODE ?
+        UFS_CURRENT_ACTIVE : UFS_CURRENT_SLEEP;
+    trace_ufs_device_init(u->init_phase);
+}
+
+static void ufs_device_init_reset(UfsHc *u)
+{
+    timer_del(&u->device_init_timer);
+    if (u->params.device_init_delay_ms) {
+        u->init_phase = UFS_INIT_PARTIAL;
+        /* Power the Boot W-LU before applying bInitPowerMode. */
+        u->attributes.current_power_mode = UFS_CURRENT_ACTIVE;
+        trace_ufs_device_init(u->init_phase);
+    } else {
+        ufs_device_init_complete(u);
+    }
+}
+
 void ufs_reset_host_and_device(UfsHc *u)
 {
     ufs_hce_reset(u);
@@ -1063,13 +1089,7 @@ void ufs_reset_host_and_device(UfsHc *u)
         .mcqconfig = u->params.mcq ?
             FIELD_DP32(0, MCQCONFIG, MAC, UFS_MCQ_DEFAULT_MAC) : 0,
     };
-    /*
-     * The platform reset is wired to both the host and the UFS device.
-     * Device reset restores bInitPowerMode after an orderly PowerDown.
-     */
-    u->attributes.current_power_mode =
-        u->device_desc.init_power_mode == UFS_ACTIVE_PWR_MODE ?
-        UFS_CURRENT_ACTIVE : UFS_CURRENT_SLEEP;
+    ufs_device_init_reset(u);
 }
 
 static void ufs_cancel_scsi_req(UfsRequest *req)
@@ -1852,7 +1872,7 @@ static uint32_t ufs_read_flag_value(UfsHc *u, uint8_t idn)
 {
     switch (idn) {
     case UFS_QUERY_FLAG_IDN_FDEVICEINIT:
-        return u->flags.device_init;
+        return u->init_phase == UFS_INIT_IN_PROGRESS;
     case UFS_QUERY_FLAG_IDN_PERMANENT_WPE:
         return u->flags.permanent_wp_en;
     case UFS_QUERY_FLAG_IDN_PWR_ON_WPE:
@@ -1889,7 +1909,13 @@ static QueryRespCode ufs_write_flag_value(UfsHc *u, uint8_t idn, uint8_t value)
 {
     switch (idn) {
     case UFS_QUERY_FLAG_IDN_FDEVICEINIT:
-        u->flags.device_init = 0;
+        if (u->init_phase == UFS_INIT_PARTIAL) {
+            u->init_phase = UFS_INIT_IN_PROGRESS;
+            timer_mod(&u->device_init_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      (int64_t)u->params.device_init_delay_ms * SCALE_MS);
+            trace_ufs_device_init(u->init_phase);
+        }
         break;
     case UFS_QUERY_FLAG_IDN_PERMANENT_WPE:
         u->flags.permanent_wp_en = value;
@@ -2736,6 +2762,29 @@ static UfsReqResult ufs_exec_query_cmd(UfsRequest *req)
     QueryRespCode status;
 
     trace_ufs_exec_query_cmd(req->slot, req->req_upiu.qr.opcode);
+    if (req->hc->init_phase != UFS_INIT_COMPLETE) {
+        bool config = req->req_upiu.qr.idn == UFS_QUERY_DESC_IDN_CONFIGURATION;
+        bool device = req->req_upiu.qr.idn == UFS_QUERY_DESC_IDN_DEVICE;
+        uint8_t op = req->req_upiu.qr.opcode;
+
+        if (query_func == UFS_UPIU_QUERY_FUNC_STANDARD_READ_REQUEST &&
+            op == UFS_UPIU_QUERY_OPCODE_READ_DESC &&
+            (config || (device && !req->hc->config.descr_access_en))) {
+            status = UFS_QUERY_RESULT_NOT_READABLE;
+        } else if (query_func == UFS_UPIU_QUERY_FUNC_STANDARD_WRITE_REQUEST &&
+                   op == UFS_UPIU_QUERY_OPCODE_WRITE_DESC && config) {
+            status = UFS_QUERY_RESULT_NOT_WRITEABLE;
+        } else {
+            status = UFS_QUERY_RESULT_SUCCESS;
+        }
+        if (status != UFS_QUERY_RESULT_SUCCESS) {
+            /* The device rejected the Query; the UTP transfer succeeded. */
+            ufs_build_upiu_header(req, UFS_UPIU_TRANSACTION_QUERY_RSP, 0,
+                                  status, 0, 0);
+            ufs_build_query_response(req);
+            return UFS_REQUEST_SUCCESS;
+        }
+    }
     if (query_func == UFS_UPIU_QUERY_FUNC_STANDARD_READ_REQUEST) {
         status = ufs_exec_query_read(req);
     } else if (query_func == UFS_UPIU_QUERY_FUNC_STANDARD_WRITE_REQUEST) {
@@ -3456,6 +3505,8 @@ static void ufs_init_hc(UfsHc *u)
 
     ufs_wb_init(u);
 
+    timer_init_ns(&u->device_init_timer, QEMU_CLOCK_VIRTUAL,
+                  ufs_device_init_complete, u);
     timer_init_ms(&u->idle_timer, QEMU_CLOCK_VIRTUAL, ufs_idle_timer_cb, u);
     timer_mod(&u->idle_timer, now + UFS_IDLE_TIMER_TICK);
 
@@ -3574,6 +3625,7 @@ bool ufs_realize(UfsHc *u, DeviceState *dev, AddressSpace *dma_as, Error **errp)
     ufs_init_state(u);
     ufs_init_hc(u);
     ufs_config_apply(u);
+    ufs_device_init_reset(u);
     if (u->params.model_link) {
         ufs_link_init(u);
     }
@@ -3602,6 +3654,7 @@ void ufs_unrealize(UfsHc *u)
     if (u->params.model_link) {
         timer_del(&u->power_mode_timer);
     }
+    timer_del(&u->device_init_timer);
     timer_del(&u->idle_timer);
 
     qemu_bh_delete(u->doorbell_bh);

@@ -40,7 +40,8 @@ static void ufs_sysbus_ap_reset(void *opaque, int n, int level)
 {
     UfsHc *u = &SYSBUS_UFS(opaque)->ufs;
 
-    if (u->params.model_link && u->ap_reset != !!level) {
+    if ((u->params.model_link || u->params.device_init_delay_ms) &&
+        u->ap_reset != !!level) {
         u->ap_reset = level;
         if (level) {
             ufs_reset_host_and_device(u);
@@ -53,7 +54,7 @@ static void ufs_sysbus_reset_hold(Object *obj, ResetType type)
 {
     UfsHc *u = &SYSBUS_UFS(obj)->ufs;
 
-    if (u->params.model_link) {
+    if (u->params.model_link || u->params.device_init_delay_ms) {
         ufs_reset_host_and_device(u);
     }
 }
@@ -82,6 +83,8 @@ static const Property ufs_sysbus_props[] = {
     DEFINE_PROP_UINT16("unipro-version", SysbusUfsState,
                        ufs.params.unipro_version, UFS_UNIPRO_2_0),
     DEFINE_PROP_UINT8("mcq-maxq", SysbusUfsState, ufs.params.mcq_maxq, 2),
+    DEFINE_PROP_UINT32("device-init-delay-ms", SysbusUfsState,
+                       ufs.params.device_init_delay_ms, 0),
     DEFINE_PROP_UINT32("wb-max-size", SysbusUfsState, ufs.params.wb_max_size,
                        8),
     DEFINE_PROP_UINT32("wb-min-size", SysbusUfsState, ufs.params.wb_min_size,

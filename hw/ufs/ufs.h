@@ -124,6 +124,7 @@ typedef struct UfsParams {
     bool hs_lss;
     uint8_t mcq_qcfgptr; /* MCQ Queue Configuration Pointer in MCQCAP */
     uint8_t mcq_maxq; /* MCQ Maximum number of Queues */
+    uint32_t device_init_delay_ms;
     uint32_t wb_max_size; /* WB Maximum allocation units */
     uint32_t wb_min_size; /* WB Minimum allocation units */
     uint32_t fault_inject_tag;
@@ -209,7 +210,16 @@ typedef struct UfsLuConfig {
     uint8_t locked;
     uint8_t disabled[UFS_MAX_LUS];
     uint8_t boot_id[UFS_MAX_LUS];
+    /* These bytes were zero padding in the original UFSCFG01 record. */
+    uint8_t descr_access_en;
+    uint8_t init_sleep; /* Zero preserves the original Active default. */
 } UfsLuConfig;
+
+typedef enum UfsInitPhase {
+    UFS_INIT_PARTIAL,
+    UFS_INIT_IN_PROGRESS,
+    UFS_INIT_COMPLETE,
+} UfsInitPhase;
 
 typedef struct UfsHc {
     DeviceState *dev;
@@ -265,6 +275,8 @@ typedef struct UfsHc {
     uint8_t temperature;
 
     QEMUTimer idle_timer;
+    QEMUTimer device_init_timer;
+    UfsInitPhase init_phase;
 
     uint32_t hid_fragment_count; /* Remaining fragmented 4KB units */
     uint32_t hid_defrag_total; /* Requested units at defrag start */

@@ -461,40 +461,6 @@ static void test_reset_inflight(gconstpointer data)
     qtest_quit(q);
 }
 
-typedef struct TestUfsQueue {
-    uint32_t cfg, sq, cq, irq;
-    uint32_t sq_addr, cq_addr, cmd_addr;
-} TestUfsQueue;
-
-#define MCQ_ENTRIES 4
-
-static TestUfsQueue mcq_init(QTestState *q, unsigned id)
-{
-    uint32_t cap = qtest_readl(q, TEST_UFS_HC + A_MCQCAP);
-    uint32_t cfg = TEST_UFS_HC + FIELD_EX32(cap, MCQCAP, QCFGPTR) * 0x200 +
-                   id * sizeof(UfsMcqReg);
-    TestUfsQueue queue = {
-        .cfg = cfg,
-        .sq = TEST_UFS_HC + qtest_readl(q, cfg + A_SQDAO),
-        .cq = TEST_UFS_HC + qtest_readl(q, cfg + A_CQDAO),
-        .irq = TEST_UFS_HC + qtest_readl(q, cfg + A_CQISAO),
-        .sq_addr = TEST_UFS_TABLE + 0x20000 + id * 0x10000,
-    };
-
-    queue.cq_addr = queue.sq_addr + 0x1000;
-    queue.cmd_addr = queue.sq_addr + 0x2000;
-    g_assert_cmpuint(queue.irq + sizeof(UfsMcqCqIntReg), <=,
-                     TEST_UFS_HC + 0x2000);
-    qtest_writel(q, cfg + A_CQLBA, queue.cq_addr);
-    qtest_writel(q, cfg + A_CQATTR, R_CQATTR_CQEN_MASK |
-                 (MCQ_ENTRIES * sizeof(UfsCqEntry) / 4 - 1));
-    qtest_writel(q, cfg + A_SQLBA, queue.sq_addr);
-    qtest_writel(q, cfg + A_SQATTR, R_SQATTR_SQEN_MASK |
-                 (id << R_SQATTR_CQID_SHIFT) |
-                 (MCQ_ENTRIES * sizeof(UfsSqEntry) / 4 - 1));
-    return queue;
-}
-
 static void mcq_submit(QTestState *q, TestUfsQueue *queue, uint8_t type,
                        uint8_t tag)
 {
@@ -511,7 +477,7 @@ static void mcq_submit(QTestState *q, TestUfsQueue *queue, uint8_t type,
     qtest_memwrite(q, queue->cmd_addr, &req, sizeof(req));
     qtest_memset(q, queue->cmd_addr + 0x400, 0xcc, sizeof(UtpUpiuRsp));
     qtest_memwrite(q, queue->sq_addr + tail, &desc, sizeof(desc));
-    tail = (tail + sizeof(desc)) % (MCQ_ENTRIES * sizeof(desc));
+    tail = (tail + sizeof(desc)) % (ZENA_MCQ_ENTRIES * sizeof(desc));
     qtest_writel(q, queue->sq + offsetof(UfsMcqSqReg, tp), tail);
     qtest_clock_step(q, 1000);
 }
@@ -524,7 +490,7 @@ static void mcq_consume(QTestState *q, TestUfsQueue *queue, uint8_t tag,
     UfsCqEntry cqe;
 
     g_assert_cmpuint(tail, ==,
-                     (head + sizeof(cqe)) % (MCQ_ENTRIES * sizeof(cqe)));
+                     (head + sizeof(cqe)) % (ZENA_MCQ_ENTRIES * sizeof(cqe)));
     qtest_memread(q, queue->cq_addr + head, &cqe, sizeof(cqe));
     g_assert_cmpuint(cqe.task_tag, ==, tag);
     g_assert_cmpuint(cqe.lun, ==, 0);
@@ -545,8 +511,8 @@ static void test_mcq_link_reset(void)
     g_assert_true(qtest_readl(q, TEST_UFS_HC + A_CAP) & R_CAP_MCQS_MASK);
     cap = qtest_readl(q, TEST_UFS_HC + A_MCQCAP);
     g_assert_cmpuint(FIELD_EX32(cap, MCQCAP, MAXQ), ==, 1);
-    a = mcq_init(q, 0);
-    b = mcq_init(q, 1);
+    a = zena_ufs_mcq_init(q, 0);
+    b = zena_ufs_mcq_init(q, 1);
     qtest_writel(q, TEST_UFS_HC + A_CONFIG, R_CONFIG_QT_MASK);
     qtest_writel(q, TEST_UFS_HC + A_IE, R_IS_CQES_MASK);
     qtest_writel(q, a.irq + cqie, R_CQIS_TEPS_MASK);
@@ -595,7 +561,7 @@ static void test_mcq_link_reset(void)
     g_assert_cmphex(qtest_readl(q, b.cq + offsetof(UfsMcqCqReg, tp)), ==, 0);
     g_assert_cmphex(qtest_readb(q, b.cmd_addr + 0x400), ==, 0xcc);
     zena_ufs_enable(q, TEST_UFS_TABLE);
-    b = mcq_init(q, 1);
+    b = zena_ufs_mcq_init(q, 1);
     qtest_writel(q, TEST_UFS_HC + A_CONFIG, R_CONFIG_QT_MASK);
     mcq_submit(q, &b, UFS_UPIU_TRANSACTION_NOP_OUT, 0x34);
     mcq_consume(q, &b, 0x34, UFS_OCS_SUCCESS);

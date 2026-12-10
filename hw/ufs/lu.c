@@ -358,6 +358,18 @@ UfsReqResult ufs_lu_execute(UfsLu *lu, UfsRequest *req)
 {
     uint8_t op = req->req_upiu.sc.cdb[0];
 
+    if (req->hc->init_phase != UFS_INIT_COMPLETE && !is_wlun(lu->lun)) {
+        uint8_t sense[UFS_SENSE_SIZE];
+        SCSISense why = ufs_requires_active;
+        int len;
+
+        if (req->hc->init_phase == UFS_INIT_IN_PROGRESS) {
+            why.ascq = 0x01; /* Logical unit is becoming ready. */
+        }
+        len = scsi_build_sense(sense, why);
+        ufs_build_scsi_response_upiu(req, sense, len, 0, CHECK_CONDITION);
+        return UFS_REQUEST_SUCCESS;
+    }
     if (req->hc->power_busy) {
         ufs_build_scsi_response_upiu(req, NULL, 0, 0, BUSY);
         return UFS_REQUEST_SUCCESS;

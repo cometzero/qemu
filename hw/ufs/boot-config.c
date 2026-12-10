@@ -33,7 +33,8 @@ static bool config_valid(const UfsLuConfig *state)
 {
     unsigned used = 0;
 
-    if (state->boot_enable > 1 || state->selected > 2 || state->locked > 1) {
+    if (state->boot_enable > 1 || state->selected > 2 || state->locked > 1 ||
+        state->descr_access_en > 1 || state->init_sleep > 1) {
         return false;
     }
     for (int i = 0; i < UFS_MAX_LUS; i++) {
@@ -112,6 +113,8 @@ bool ufs_config_load(UfsHc *u, Error **errp)
 void ufs_config_apply(UfsHc *u)
 {
     u->device_desc.boot_enable = u->config.boot_enable;
+    u->device_desc.descr_access_en = u->config.descr_access_en;
+    u->device_desc.init_power_mode = !u->config.init_sleep;
     u->attributes.boot_lun_en = u->config.selected;
     u->attributes.config_descr_lock = u->config.locked;
     u->device_desc.number_lu = 0;
@@ -274,6 +277,13 @@ QueryRespCode ufs_config_write(UfsRequest *req)
     expected.conf_desc_continue = request.conf_desc_continue;
     if (index == 0) {
         expected.boot_enable = candidate.boot_enable = request.boot_enable;
+        expected.descr_access_en = candidate.descr_access_en =
+            request.descr_access_en;
+        if (request.init_power_mode > 1) {
+            return UFS_QUERY_RESULT_INVALID_VALUE;
+        }
+        expected.init_power_mode = request.init_power_mode;
+        candidate.init_sleep = !request.init_power_mode;
     }
     for (unsigned i = 0; i < ARRAY_SIZE(request.units); i++) {
         unsigned lun = index * UFS_CONFIG_LUS_PER_DESC + i;
@@ -293,7 +303,7 @@ QueryRespCode ufs_config_write(UfsRequest *req)
     }
     /* Images define the LU geometry; no descriptor write may resize them. */
     if (memcmp(&request, &expected, sizeof(request)) ||
-        candidate.boot_enable > 1) {
+        candidate.boot_enable > 1 || candidate.descr_access_en > 1) {
         return UFS_QUERY_RESULT_INVALID_VALUE;
     }
     if (request.conf_desc_continue) {
