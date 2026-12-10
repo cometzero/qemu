@@ -168,7 +168,7 @@ static void check_descriptors(QTestState *q)
     zena_ufs_descriptor(q, TEST_UFS_TABLE, UFS_QUERY_DESC_IDN_DEVICE,
                         &dev, sizeof(dev));
     zena_ufs_descriptor(q, TEST_UFS_TABLE, UFS_QUERY_DESC_IDN_GEOMETRY,
-                        &geo, sizeof(geo));
+                        &geo, endof(GeometryDescriptor, rpmb_read_write_size));
     g_assert_cmpuint(dev.security_lu, ==, 1);
     g_assert_cmpuint(geo.rpmb_read_write_size, ==, 64);
     req.header.trans_type = UFS_UPIU_TRANSACTION_QUERY_REQ;
@@ -323,7 +323,7 @@ static void test_disabled(void)
     zena_ufs_descriptor(q, TEST_UFS_TABLE, UFS_QUERY_DESC_IDN_DEVICE,
                         &dev, sizeof(dev));
     zena_ufs_descriptor(q, TEST_UFS_TABLE, UFS_QUERY_DESC_IDN_GEOMETRY,
-                        &geo, sizeof(geo));
+                        &geo, endof(GeometryDescriptor, rpmb_read_write_size));
     g_assert_cmpuint(dev.security_lu, ==, 0);
     g_assert_cmpuint(geo.rpmb_read_write_size, ==, 0);
     req.header.trans_type = UFS_UPIU_TRANSACTION_QUERY_REQ;

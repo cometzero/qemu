@@ -6,7 +6,7 @@ UFS Emulation
 
 QEMU emulates a Universal Flash Storage (UFS) host controller and the
 logical units behind it. The host controller follows the UFSHCI
-register interface and reports UFS version 4.1 to the guest.
+register interface. The host and device default to version 4.1.
 
 Two devices are involved:
 
@@ -42,6 +42,14 @@ guest needs ``CONFIG_SCSI_UFSHCD``, ``CONFIG_SCSI_UFSHCD_PCI`` and
 
 Host Controller Properties
 ==========================
+
+``spec-version`` (default 0x410)
+  Select ``0x400`` for UFS 4.0 or ``0x410`` for UFS 4.1. This sets
+  both the UFSHCI version register and the Device Descriptor's
+  ``wSpecVersion``. Both profiles support legacy queues, MCQ and shared
+  WriteBooster. In 4.0 the host identifies MCQ completions by command
+  descriptor address. Host-initiated defragmentation and extended
+  WriteBooster queries (resize, pinning and partial flush) require 4.1.
 
 ``serial``
   UTF-8 serial number returned in the UTF-16BE String Descriptor.

@@ -162,7 +162,7 @@ static void ufs_hid_count_fragments(UfsRequest *req)
 {
     UfsHc *u = req->hc;
 
-    if (!ufs_is_write_req(req)) {
+    if (u->params.spec_version < UFS_SPEC_4_1 || !ufs_is_write_req(req)) {
         return;
     }
 

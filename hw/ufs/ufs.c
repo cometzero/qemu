@@ -8,11 +8,6 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-/**
- * Reference Specs: https://www.jedec.org/, 4.1
- *
- */
-
 #include "qemu/osdep.h"
 #include "system/system.h"
 #include "qapi/error.h"
@@ -25,8 +20,6 @@
 #include "ufs.h"
 #include "ufs-rpmb.h"
 
-/* The QEMU-UFS device follows spec version 4.1 */
-#define UFS_SPEC_VER 0x0410
 #define UFS_MAX_NUTRS 32
 #define UFS_MAX_NUTMRS 8
 #define UFS_MCQ_QCFGPTR 2
@@ -536,7 +529,9 @@ static void ufs_mcq_process_sq(void *opaque)
         memcpy(&req->utrd, &sqe, sizeof(req->utrd));
 
         if ((le32_to_cpu(sqe.header.dword_0) >> 28) == UFS_UTP_CMD_TYPE_NULL) {
-            if (ufs_dma_read_req_upiu(req)) {
+            /* Only the 4.1 CQE needs the nullified command's UPIU header. */
+            if (u->params.spec_version >= UFS_SPEC_4_1 &&
+                ufs_dma_read_req_upiu(req)) {
                 req->state = UFS_REQUEST_ERROR;
                 return;
             }
@@ -609,12 +604,11 @@ static void ufs_mcq_process_cq(void *opaque)
         req->cqe.prdt_off = cpu_to_le16(prdt_off);
         req->cqe.status = status;
         req->cqe.error = 0;
-        /*
-         * From UFSHCI 4.1 the host derives the request tag from cqe.task_tag
-         * rather than decoding it from utp_addr.
-         */
-        req->cqe.task_tag = req->req_upiu.header.task_tag;
-        req->cqe.lun = req->req_upiu.header.lun;
+        /* UFSHCI 4.0 identifies the request by utp_addr alone. */
+        if (u->params.spec_version >= UFS_SPEC_4_1) {
+            req->cqe.task_tag = req->req_upiu.header.task_tag;
+            req->cqe.lun = req->req_upiu.header.lun;
+        }
 
         ret = ufs_addr_write(u, cq->addr + tail, &req->cqe, sizeof(req->cqe));
         if (ret) {
@@ -1834,9 +1828,12 @@ static const int flag_permission[UFS_QUERY_FLAG_IDN_COUNT] = {
                                     UFS_QUERY_FLAG_TOGGLE,
 };
 
-static inline QueryRespCode ufs_flag_check_idn_valid(uint8_t idn, int op)
+static inline QueryRespCode ufs_flag_check_idn_valid(UfsHc *u, uint8_t idn,
+                                                      int op)
 {
-    if (idn >= UFS_QUERY_FLAG_IDN_COUNT) {
+    if (idn >= UFS_QUERY_FLAG_IDN_COUNT ||
+        (u->params.spec_version == UFS_SPEC_4_0 &&
+         idn == UFS_QUERY_FLAG_IDN_UNPIN_EN)) {
         return UFS_QUERY_RESULT_INVALID_IDN;
     }
 
@@ -1945,7 +1942,7 @@ static QueryRespCode ufs_exec_query_flag(UfsRequest *req, int op)
     uint8_t value;
     QueryRespCode ret;
 
-    ret = ufs_flag_check_idn_valid(idn, op);
+    ret = ufs_flag_check_idn_valid(u, idn, op);
     if (ret) {
         return ret;
     }
@@ -2040,9 +2037,12 @@ static const int attr_permission[UFS_QUERY_ATTR_IDN_COUNT] = {
         UFS_QUERY_ATTR_READ | UFS_QUERY_ATTR_WRITE,
 };
 
-static inline QueryRespCode ufs_attr_check_idn_valid(uint8_t idn, int op)
+static inline QueryRespCode ufs_attr_check_idn_valid(UfsHc *u, uint8_t idn,
+                                                      int op)
 {
-    if (idn >= UFS_QUERY_ATTR_IDN_COUNT) {
+    if (idn >= UFS_QUERY_ATTR_IDN_COUNT ||
+        (u->params.spec_version == UFS_SPEC_4_0 &&
+         idn >= UFS_QUERY_ATTR_IDN_DEVICE_LEVEL_EXCEPTION_ID)) {
         return UFS_QUERY_RESULT_INVALID_IDN;
     }
 
@@ -2402,6 +2402,9 @@ static QueryRespCode ufs_write_attr_value(UfsHc *u, uint8_t idn, uint32_t value)
         u->attributes.max_num_of_rtt = value;
         break;
     case UFS_QUERY_ATTR_IDN_EE_CONTROL:
+        if (u->params.spec_version == UFS_SPEC_4_0) {
+            value &= 0x7f; /* Bits 7 and above are reserved in UFS 4.0. */
+        }
         u->attributes.exception_event_control = cpu_to_be16(value);
         break;
     case UFS_QUERY_ATTR_IDN_SECONDS_PASSED:
@@ -2469,7 +2472,7 @@ static QueryRespCode ufs_exec_query_attr(UfsRequest *req, int op)
             return UFS_QUERY_RESULT_INVALID_INDEX;
         }
     }
-    ret = ufs_attr_check_idn_valid(idn, op);
+    ret = ufs_attr_check_idn_valid(u, idn, op);
     if (ret) {
         return ret;
     }
@@ -2630,7 +2633,7 @@ static QueryRespCode ufs_read_desc(UfsRequest *req)
         break;
     case UFS_QUERY_DESC_IDN_GEOMETRY:
         memcpy(&req->rsp_upiu.qr.data, &u->geometry_desc,
-               sizeof(u->geometry_desc));
+               u->geometry_desc.length);
         status = UFS_QUERY_RESULT_SUCCESS;
         break;
     case UFS_QUERY_DESC_IDN_INTERCONNECT: {
@@ -3214,6 +3217,11 @@ static bool ufs_init_serial_desc(UfsHc *u, Error **errp)
 
 static bool ufs_check_constraints(UfsHc *u, Error **errp)
 {
+    if (u->params.spec_version != UFS_SPEC_4_0 &&
+        u->params.spec_version != UFS_SPEC_4_1) {
+        error_setg(errp, "spec-version must be 0x400 or 0x410");
+        return false;
+    }
     if (u->params.model_link && u->params.unipro_version != UFS_UNIPRO_1_8 &&
         u->params.unipro_version != UFS_UNIPRO_2_0) {
         error_setg(errp, "unipro-version must be 0x180 or 0x200");
@@ -3287,7 +3295,8 @@ void ufs_wb_init(UfsHc *u)
     u->geometry_desc.write_booster_buffer_max_n_alloc_units =
         cpu_to_be32(max_units);
     u->device_desc.extended_wb_support =
-        cpu_to_be16(max_units ? WB_RESIZE | WB_FIFO | WB_PINNED : 0);
+        cpu_to_be16(max_units && u->params.spec_version >= UFS_SPEC_4_1 ?
+                    WB_RESIZE | WB_FIFO | WB_PINNED : 0);
     if (max_units) {
         u->device_desc.extended_ufs_features_support |=
             cpu_to_be32(UFS_DEV_WB_SUPPORT);
@@ -3335,7 +3344,7 @@ static void ufs_init_hc(UfsHc *u)
     uint32_t mcqconfig = 0;
     uint32_t mcqcap = 0;
     uint32_t ext_ufs_feat_sup = UFS_DEV_HIGH_TEMP_NOTIF |
-                                UFS_DEV_LOW_TEMP_NOTIF | UFS_DEV_HID_SUPPORT;
+                                UFS_DEV_LOW_TEMP_NOTIF;
     int64_t now = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
 
     u->reg_size = pow2ceil(ufs_reg_size(u));
@@ -3374,7 +3383,7 @@ static void ufs_init_hc(UfsHc *u)
             u->mcq_reg[i].cqisao = addr + sizeof(UfsMcqCqReg);
         }
     }
-    u->reg.ver = UFS_SPEC_VER;
+    u->reg.ver = u->params.spec_version;
 
     memset(&u->device_desc, 0, sizeof(DeviceDescriptor));
     u->device_desc.length = sizeof(DeviceDescriptor);
@@ -3385,7 +3394,7 @@ static void ufs_init_hc(UfsHc *u)
     u->device_desc.security_lu = u->rpmb != NULL;
     u->device_desc.init_power_mode = UFS_ACTIVE_PWR_MODE;
     u->device_desc.high_priority_lun = 0x7F; /* Same Priority */
-    u->device_desc.spec_version = cpu_to_be16(UFS_SPEC_VER);
+    u->device_desc.spec_version = cpu_to_be16(u->params.spec_version);
     u->device_desc.manufacturer_name = 0x00;
     u->device_desc.product_name = 0x01;
     u->device_desc.serial_number = 0x02;
@@ -3397,13 +3406,17 @@ static void ufs_init_hc(UfsHc *u)
         UFS_DEV_LOW_TEMP_NOTIF;
     u->device_desc.queue_depth = u->params.nutrs;
     u->device_desc.product_revision_level = 0x04;
+    if (u->params.spec_version >= UFS_SPEC_4_1) {
+        ext_ufs_feat_sup |= UFS_DEV_HID_SUPPORT;
+    }
     u->device_desc.extended_ufs_features_support =
-        cpu_to_be32((ext_ufs_feat_sup));
+        cpu_to_be32(ext_ufs_feat_sup);
     u->device_desc.write_booster_buffer_preserve_user_space_en = 0x01;
     u->device_desc.write_booster_buffer_type = 0x01;
 
     memset(&u->geometry_desc, 0, sizeof(GeometryDescriptor));
-    u->geometry_desc.length = sizeof(GeometryDescriptor);
+    u->geometry_desc.length = u->params.spec_version == UFS_SPEC_4_0 ?
+        offsetof(GeometryDescriptor, reserved3) : sizeof(GeometryDescriptor);
     u->geometry_desc.descriptor_idn = UFS_QUERY_DESC_IDN_GEOMETRY;
     u->geometry_desc.max_number_lu = (UFS_MAX_LUS == 32) ? 0x1 : 0x0;
     u->geometry_desc.segment_size = cpu_to_be32(0x2000); /* 4MB: 8192 * 512B */

@@ -1222,6 +1222,8 @@ static const InvalidArgs invalid_args[] = {
       "requires boot-mode=rse-rom" },
     { "standalone-ap-ufs", "-M", "zena-css,ap-ufs=on",
       "Property 'zena-css-machine.ap-ufs' not found" },
+    { "ufs-spec-version", "-global", "sysbus-ufs.spec-version=0x401",
+      "spec-version must be 0x400 or 0x410", "zena-css-full,ap-ufs=on" },
     { "ufs-unipro-version", "-global", "sysbus-ufs.unipro-version=0x300",
       "unipro-version must be 0x180 or 0x200",
       "zena-css-full,ap-ufs=on" },

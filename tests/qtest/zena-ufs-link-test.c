@@ -145,21 +145,23 @@ static void test_link_profile(gconstpointer data)
     qtest_quit(q);
 }
 
-static void check_media(QTestState *q, uint32_t table)
+static void check_media(QTestState *q, uint32_t table, unsigned version)
 {
     DeviceDescriptor dev;
     UnitDescriptor lu;
     GeometryDescriptor geo;
+    unsigned geo_len = version == 0x0400 ? 0x57 : sizeof(geo);
 
     zena_ufs_descriptor(q, table, UFS_QUERY_DESC_IDN_DEVICE, &dev, sizeof(dev));
     g_assert_cmpuint(dev.number_lu, ==, 1);
-    g_assert_cmphex(be16_to_cpu(dev.spec_version), ==, 0x0410);
+    g_assert_cmphex(qtest_readl(q, TEST_UFS_HC + A_VER), ==, version);
+    g_assert_cmphex(be16_to_cpu(dev.spec_version), ==, version);
     zena_ufs_descriptor(q, table, UFS_QUERY_DESC_IDN_UNIT, &lu, sizeof(lu));
     g_assert_cmpuint(lu.logical_block_size, ==, 12);
     g_assert_cmpuint(be64_to_cpu(lu.logical_block_count), ==,
                      (1 << 20) / TEST_UFS_BLOCK);
-    zena_ufs_descriptor(q, table, UFS_QUERY_DESC_IDN_GEOMETRY, &geo,
-                        sizeof(geo));
+    zena_ufs_descriptor(q, table, UFS_QUERY_DESC_IDN_GEOMETRY, &geo, geo_len);
+    g_assert_cmphex(geo.length, ==, geo_len);
     g_assert_cmpuint(be64_to_cpu(geo.total_raw_device_capacity), ==, 2048);
 }
 
@@ -253,17 +255,19 @@ static uint64_t writes(QTestState *q)
     return count;
 }
 
-static void test_data(void)
+static void test_data(gconstpointer data)
 {
+    unsigned version = GPOINTER_TO_UINT(data);
     /* Group 1 NS, View 1 GICD_ISPENDR9 for SPI 284 / INTID 316. */
     const uint32_t gic_pend = 0x20800224, gic_group = 0x200000a4;
     const uint32_t irq_bit = 1U << 28;
     g_autofree char *path = NULL;
     int fd = g_file_open_tmp("qtest-ufs-link.XXXXXX", &path, NULL);
     g_autofree char *backend =
-        g_strdup_printf("-blockdev driver=file,node-name=src,filename=%s "
+        g_strdup_printf("%s -blockdev driver=file,node-name=src,filename=%s "
                         "-blockdev driver=raw,node-name=test-lu,file=src",
-                        path);
+                        version == 0x0400 ?
+                        "-global sysbus-ufs.spec-version=0x0400" : "", path);
     uint8_t pattern[TEST_UFS_BLOCK], actual[TEST_UFS_BLOCK];
     uint64_t count;
     QTestState *q;
@@ -275,7 +279,7 @@ static void test_data(void)
     zena_ufs_enable(q, TEST_UFS_TABLE);
     qtest_writel(q, TEST_UFS_HC + A_IE, R_IS_UTRCS_MASK);
     zena_ufs_ready(q, TEST_UFS_TABLE);
-    check_media(q, TEST_UFS_TABLE);
+    check_media(q, TEST_UFS_TABLE, version);
     for (int i = 0; i < TEST_UFS_BLOCK; i++) {
         pattern[i] = (i >> 8) ^ i;
     }
@@ -320,7 +324,7 @@ static void test_data(void)
     qtest_set_irq_in(q, TEST_UFS_HOST, "ap-reset", 0, 0);
     zena_ufs_enable(q, TEST_UFS_TABLE + 0x10000);
     zena_ufs_ready(q, TEST_UFS_TABLE + 0x10000);
-    check_media(q, TEST_UFS_TABLE + 0x10000);
+    check_media(q, TEST_UFS_TABLE + 0x10000, version);
     zena_ufs_submit(q, TEST_UFS_TABLE + 0x10000, READ_10,
                     TEST_UFS_DST + 0x10000);
     g_assert_cmpuint(zena_ufs_complete(q, TEST_UFS_TABLE + 0x10000), ==, GOOD);
@@ -546,7 +550,10 @@ int main(int argc, char **argv)
                         test_link_profile);
     qtest_add_data_func("/zena-ufs/unipro18-g4", GUINT_TO_POINTER(4),
                         test_link_profile);
-    qtest_add_func("/zena-ufs/hibern8-data-reset", test_data);
+    qtest_add_data_func("/zena-ufs/hibern8-data-reset",
+                        GUINT_TO_POINTER(0x0410), test_data);
+    qtest_add_data_func("/zena-ufs/hibern8-data-reset-4.0",
+                        GUINT_TO_POINTER(0x0400), test_data);
     qtest_add_func("/zena-ufs/utrlclr", test_utrlclr);
     qtest_add_func("/zena-ufs/system-bus-error", test_system_bus_error);
     qtest_add_func("/zena-ufs/mcq-link-reset", test_mcq_link_reset);

@@ -2089,6 +2089,84 @@ static int ufs_mcq_send_scsi_cmd_async(QUfs *ufs, uint8_t lun,
     return cmd_desc_slot;
 }
 
+static void ufs_test_mcq_40(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QUfs *ufs = obj;
+    const uint8_t ready[UFS_CDB_SIZE] = { TEST_UNIT_READY };
+    const uint8_t unsupported[] = {
+        UFS_QUERY_ATTR_IDN_DEVICE_LEVEL_EXCEPTION_ID,
+        UFS_QUERY_ATTR_IDN_HID_STATE,
+    };
+    const uint64_t timestamp = UINT64_C(0x123456789abcdef0);
+    UtpUpiuRsp rsp;
+    UfsCqEntry cqe;
+    uint32_t features;
+    int reserved, tag;
+
+    ufs_init(ufs, alloc);
+    g_assert_cmphex(ufs_rreg(ufs, A_VER), ==, 0x0400);
+    g_assert_cmpuint(ufs_send_query(ufs,
+                     UFS_UPIU_QUERY_FUNC_STANDARD_READ_REQUEST,
+                     UFS_UPIU_QUERY_OPCODE_READ_DESC,
+                     UFS_QUERY_DESC_IDN_GEOMETRY, 0, 0, 0, &rsp), ==,
+                     UFS_OCS_SUCCESS);
+    g_assert_cmphex(rsp.qr.data[0], ==, 0x57);
+    g_assert_cmphex(be16_to_cpu(rsp.qr.length), ==, 0x57);
+    g_assert_cmphex(be16_to_cpu(rsp.header.data_segment_length), ==, 0x57);
+    g_assert_cmpuint(ufs_send_query(ufs,
+                     UFS_UPIU_QUERY_FUNC_STANDARD_READ_REQUEST,
+                     UFS_UPIU_QUERY_OPCODE_READ_DESC, UFS_QUERY_DESC_IDN_DEVICE,
+                     0, 0, 0, &rsp), ==, UFS_OCS_SUCCESS);
+    g_assert_cmphex(lduw_be_p(rsp.qr.data + UFS_DEVICE_DESC_PARAM_SPEC_VER),
+                    ==, 0x0400);
+    features = ldl_be_p(rsp.qr.data +
+                        UFS_DEVICE_DESC_PARAM_EXT_UFS_FEATURE_SUP);
+    g_assert_true(features & UFS_DEV_WB_SUPPORT);
+    g_assert_false(features & UFS_DEV_HID_SUPPORT);
+    g_assert_cmphex(lduw_be_p(rsp.qr.data + UFS_DEVICE_DESC_PARAM_EXT_WB_SUP),
+                    ==, 0);
+    ufs_test_write_query(ufs, UFS_UPIU_QUERY_OPCODE_SET_FLAG,
+                         UFS_QUERY_FLAG_IDN_WB_EN, 0, UFS_QUERY_RESULT_SUCCESS);
+    ufs_test_write_query(ufs, UFS_UPIU_QUERY_OPCODE_SET_FLAG,
+                         UFS_QUERY_FLAG_IDN_UNPIN_EN, 0,
+                         UFS_QUERY_RESULT_INVALID_IDN);
+    ufs_test_write_query(ufs, UFS_UPIU_QUERY_OPCODE_WRITE_ATTR,
+                         UFS_QUERY_ATTR_IDN_WB_BUFF_RESIZE_EN, UFS_WB_DECREASE,
+                         UFS_QUERY_RESULT_INVALID_IDN);
+    for (size_t i = 0; i < ARRAY_SIZE(unsupported); i++) {
+        g_assert_cmpuint(ufs_send_query(ufs,
+                         UFS_UPIU_QUERY_FUNC_STANDARD_READ_REQUEST,
+                         UFS_UPIU_QUERY_OPCODE_READ_ATTR, unsupported[i],
+                         0, 0, 0, &rsp), ==, UFS_OCS_INVALID_CMD_TABLE_ATTR);
+        g_assert_cmphex(rsp.header.response, ==, UFS_QUERY_RESULT_INVALID_IDN);
+    }
+    g_assert_cmpuint(ufs_send_query(ufs,
+                     UFS_UPIU_QUERY_FUNC_STANDARD_WRITE_REQUEST,
+                     UFS_UPIU_QUERY_OPCODE_WRITE_ATTR,
+                     UFS_QUERY_ATTR_IDN_TIMESTAMP, 0, 0, timestamp, &rsp), ==,
+                     UFS_OCS_SUCCESS);
+    g_assert_cmphex(ldq_be_p((uint8_t *)&rsp.qr + 4), ==, timestamp);
+
+    ufs_test_write_attr(ufs, UFS_QUERY_ATTR_IDN_EE_CONTROL, 0xffff);
+    g_assert_cmphex(ufs_test_read_attr(ufs, UFS_QUERY_ATTR_IDN_EE_CONTROL),
+                    ==, 0x7f);
+
+    /* 4.0 identifies the request by its UCD address, including nonzero tags. */
+    reserved = alloc_cmd_desc_slot(ufs);
+    tag = ufs_mcq_send_scsi_cmd_async(ufs, 1, ready);
+    g_assert_cmpint(tag, >, 0);
+    ufs_wait_for_irq(ufs);
+    g_assert_cmpint(ufs_mcq_poll_cq(ufs, &cqe, 1), ==, 1);
+    g_assert_cmpuint(cqe.status, ==, UFS_OCS_SUCCESS);
+    g_assert_cmphex(le64_to_cpu(cqe.utp_addr), ==,
+                    ufs->cmd_desc_addr + tag * UTP_COMMAND_DESCRIPTOR_SIZE);
+    g_assert_cmpuint(cqe.task_tag, ==, 0);
+    g_assert_cmpuint(cqe.lun, ==, 0);
+    release_cmd_desc_slot(ufs, tag);
+    release_cmd_desc_slot(ufs, reserved);
+    ufs_exit(ufs, alloc);
+}
+
 static int ufs_mcq_send_write_async(QUfs *ufs, uint8_t lun,
                                     const uint8_t *cdb,
                                     const uint8_t *data_in,
@@ -2356,7 +2434,9 @@ static void ufs_test_tmr_handling(void *obj, void *data, QGuestAllocator *alloc)
     ufs_wait_for_irq(ufs);
     g_assert_cmpuint(ufs_mcq_poll_cq(ufs, &cqe, 1), ==, 1);
     g_assert_cmpuint(cqe.status, ==, UFS_OCS_ABORTED);
-    g_assert_cmpuint(cqe.task_tag, ==, null_slot);
+    g_assert_cmphex(le64_to_cpu(cqe.utp_addr), ==, req_upiu_addr);
+    g_assert_cmpuint(cqe.task_tag, ==,
+                     ufs_rreg(ufs, A_VER) >= 0x0410 ? null_slot : 0);
     qtest_memread(ufs->dev.bus->qts, rsp_upiu_addr, &rsp_upiu,
                   sizeof(rsp_upiu));
     g_assert_cmpuint(rsp_upiu.header.trans_type, ==, 0xa5);
@@ -3217,6 +3297,11 @@ static void ufs_register_nodes(void)
                                           .edge.extra_device_opts =
                                               "mcq=true,mcq-maxq=1" };
 
+    QOSGraphTestOptions mcq_40_opts = {
+        .before = ufs_blk_test_setup,
+        .edge.extra_device_opts = "spec-version=0x0400,mcq=on,mcq-maxq=1",
+    };
+
     QOSGraphTestOptions wb_test_opts = { .before = ufs_blk_test_setup,
                                          .edge.extra_device_opts =
                                              "mcq=false,nutrs=32,nutmrs=8,"
@@ -3251,6 +3336,7 @@ static void ufs_register_nodes(void)
     }
     qos_add_test("init", "ufs", ufstest_init, NULL);
     qos_add_test("legacy-read-write", "ufs", ufstest_read_write, &io_test_opts);
+    qos_add_test("mcq-4.0", "ufs", ufs_test_mcq_40, &mcq_40_opts);
     qos_add_test("mcq-read-write", "ufs", ufstest_read_write, &mcq_test_opts);
     qos_add_test("no-prdt", "ufs", ufstest_no_prdt, &io_test_opts);
     qos_add_test("sync-cache", "ufs", ufstest_sync_cache, &io_test_opts);
@@ -3266,6 +3352,8 @@ static void ufs_register_nodes(void)
                  &io_test_opts);
     qos_add_test("hce-reset", "ufs", ufs_test_hce_reset, &mcq_test_opts);
     qos_add_test("tmr-handling", "ufs", ufs_test_tmr_handling, &mcq_test_opts);
+    qos_add_test("tmr-handling-4.0", "ufs", ufs_test_tmr_handling,
+                 &mcq_40_opts);
     qos_add_test("device-power", "ufs", ufs_test_device_power, &io_test_opts);
     qos_add_test("legacy-logical-unit-reset", "ufs",
                  ufs_test_logical_unit_reset, &io_test_opts);
