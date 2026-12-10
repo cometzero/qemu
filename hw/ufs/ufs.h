@@ -184,9 +184,13 @@ typedef struct UfsPaDirection {
     uint16_t lanes, gear, termination;
 } UfsPaDirection;
 
-typedef struct UfsPaEndpoint {
+typedef struct UfsPaPower {
     UfsPaDirection tx, rx;
     uint16_t hs_series, power_mode, tx_hs_adapt_type;
+} UfsPaPower;
+
+typedef struct UfsPaEndpoint {
+    UfsPaPower active, requested;
     uint16_t power_userdata[6], local_timeout[3];
 } UfsPaEndpoint;
 
@@ -194,6 +198,7 @@ typedef enum UfsLinkState {
     UFS_LINK_DOWN,
     UFS_LINK_ACTIVE,
     UFS_LINK_HIBERN8,
+    UFS_LINK_POWER_CHANGE,
 } UfsLinkState;
 
 /* Zero state exposes every attached LU and leaves the boot mapping disabled. */
@@ -250,6 +255,7 @@ typedef struct UfsHc {
     bool ap_reset;
     UfsLinkState link_state;
     int64_t phy_ready_ns;
+    QEMUTimer power_mode_timer;
     UfsPaEndpoint local, peer;
 
     /* Extended features */
@@ -405,6 +411,8 @@ bool ufs_realize(UfsHc *u, DeviceState *dev, AddressSpace *dma_as,
                  Error **errp);
 void ufs_unrealize(UfsHc *u);
 void ufs_reset_host_and_device(UfsHc *u);
+void ufs_irq_check(UfsHc *u);
+void ufs_link_init(UfsHc *u);
 void ufs_link_reset(UfsHc *u);
 uint32_t ufs_link_uic(UfsHc *u, uint32_t cmd);
 

@@ -13,6 +13,12 @@ static QTestState *start(const char *backend)
                        backend);
 }
 
+static unsigned pa_get(QTestState *q, unsigned cmd, unsigned attr)
+{
+    g_assert_cmpuint(zena_ufs_uic(q, cmd, attr, 0), ==, 0);
+    return qtest_readl(q, TEST_UFS_HC + A_UCMDARG3);
+}
+
 static void test_dme(void)
 {
     QTestState *q = start("-blockdev driver=null-co,node-name=test-lu");
@@ -40,7 +46,7 @@ static void test_dme(void)
         0);
     g_assert_cmpuint(
         zena_ufs_uic(q, UFS_UIC_CMD_DME_GET, UFS_ATTR_PA_TXGEAR, 0), ==, 0);
-    g_assert_cmpuint(qtest_readl(q, TEST_UFS_HC + A_UCMDARG3), ==, 4);
+    g_assert_cmpuint(qtest_readl(q, TEST_UFS_HC + A_UCMDARG3), ==, 1);
     g_assert_cmpuint(
         zena_ufs_uic(q, UFS_UIC_CMD_DME_SET, UFS_ATTR_PA_ACTIVERXDATALANES, 2),
         ==, UFS_UIC_CMD_RESULT_INVALID_ATTR_VALUE);
@@ -57,6 +63,11 @@ static void test_dme(void)
         FIELD_EX32(qtest_readl(q, TEST_UFS_HC + A_HCS), HCS, UPMCRS), ==,
         UFS_PWR_ERROR_CAP);
     g_assert_true(qtest_get_irq(q, 0));
+    g_assert_cmphex(pa_get(q, UFS_UIC_CMD_DME_GET, UFS_ATTR_PA_PWRMODE), ==,
+                    0x55);
+    zena_ufs_ready(q, TEST_UFS_TABLE);
+    zena_ufs_submit(q, TEST_UFS_TABLE, READ_10, TEST_UFS_DST);
+    g_assert_cmpuint(zena_ufs_complete(q, TEST_UFS_TABLE), ==, GOOD);
     g_assert_cmpuint(
         zena_ufs_uic(q, UFS_UIC_CMD_DME_SET, UFS_ATTR_PA_RXTERMINATION, 1), ==,
         0);
@@ -65,12 +76,24 @@ static void test_dme(void)
         0);
     g_assert_cmpuint(
         zena_ufs_uic(q, UFS_UIC_CMD_DME_SET, UFS_ATTR_PA_PWRMODE, 0x11), ==, 0);
+    g_assert_cmphex(qtest_readl(q, TEST_UFS_HC + A_IS), ==, R_IS_UCCS_MASK);
+    g_assert_false(qtest_get_irq(q, 0));
+    g_assert_cmpuint(zena_ufs_uic(q, UFS_UIC_CMD_DME_SET, UFS_ATTR_PA_PWRMODE,
+                                  0x55), ==, UFS_UIC_CMD_RESULT_BUSY);
+    g_assert_cmpuint(pa_get(q, UFS_UIC_CMD_DME_PEER_GET, UFS_ATTR_PA_RXGEAR),
+                     ==, 1);
+    zena_ufs_submit(q, TEST_UFS_TABLE, READ_10, TEST_UFS_DST);
+    qtest_clock_step(q, 999);
+    g_assert_false(qtest_readl(q, TEST_UFS_HC + A_IS) & R_IS_UPMS_MASK);
+    g_assert_cmphex(qtest_readl(q, TEST_UFS_HC + A_UTRLDBR), ==, 1);
+    qtest_clock_step(q, 1);
     g_assert_cmphex(qtest_readl(q, TEST_UFS_HC + A_IS) & power_irqs, ==,
                     R_IS_UPMS_MASK);
     g_assert_cmpuint(
         FIELD_EX32(qtest_readl(q, TEST_UFS_HC + A_HCS), HCS, UPMCRS), ==,
         UFS_PWR_LOCAL);
     g_assert_true(qtest_get_irq(q, 0));
+    g_assert_cmpuint(zena_ufs_complete(q, TEST_UFS_TABLE), ==, GOOD);
     g_assert_cmpuint(
         zena_ufs_uic(q, UFS_UIC_CMD_DME_PEER_GET, UFS_ATTR_PA_RXGEAR, 0), ==,
         0);
@@ -88,6 +111,15 @@ static void test_dme(void)
     g_assert_true(qtest_get_irq(q, 0));
     qtest_writel(q, TEST_UFS_HC + A_IS, R_IS_UHXS_MASK);
     g_assert_false(qtest_get_irq(q, 0));
+    g_assert_cmpuint(zena_ufs_uic(q, UFS_UIC_CMD_DME_SET, UFS_ATTR_PA_PWRMODE,
+                                  0x11), ==, 0);
+    qtest_writel(q, TEST_UFS_HC + A_HCE, 0);
+    qtest_clock_step(q, 1000);
+    g_assert_false(qtest_readl(q, TEST_UFS_HC + A_IS) & R_IS_UPMS_MASK);
+    zena_ufs_enable(q, TEST_UFS_TABLE);
+    g_assert_cmpuint(pa_get(q, UFS_UIC_CMD_DME_GET, UFS_ATTR_PA_TXGEAR), ==, 1);
+    g_assert_cmphex(pa_get(q, UFS_UIC_CMD_DME_GET, UFS_ATTR_PA_PWRMODE), ==,
+                    0x55);
     qtest_quit(q);
 }
 
@@ -102,6 +134,12 @@ static void test_link_profile(gconstpointer data)
     const unsigned get[] = { UFS_UIC_CMD_DME_GET, UFS_UIC_CMD_DME_PEER_GET };
 
     zena_ufs_enable(q, TEST_UFS_TABLE);
+    g_assert_cmphex(pa_get(q, UFS_UIC_CMD_DME_GET, UFS_ATTR_PA_PWRMODE), ==,
+                    0x55);
+    g_assert_cmpuint(pa_get(q, UFS_UIC_CMD_DME_GET, UFS_ATTR_PA_TXGEAR), ==, 1);
+    g_assert_cmpuint(pa_get(q, UFS_UIC_CMD_DME_GET, UFS_ATTR_PA_HSSERIES), ==, 1);
+    g_assert_cmpuint(pa_get(q, UFS_UIC_CMD_DME_PEER_GET,
+                            UFS_ATTR_PA_RXTERMINATION), ==, 0);
     zena_ufs_descriptor(q, TEST_UFS_TABLE, UFS_QUERY_DESC_IDN_INTERCONNECT,
                         &desc, sizeof(desc));
     g_assert_cmphex(be16_to_cpu(desc.bcd_unipro_version), ==,
@@ -114,7 +152,8 @@ static void test_link_profile(gconstpointer data)
         g_assert_cmpuint(qtest_readl(q, TEST_UFS_HC + A_UCMDARG3), ==, gear);
         g_assert_cmpuint(zena_ufs_uic(q, get[i], UFS_ATTR_PA_MAXRXPWMGEAR, 0),
                          ==, 0);
-        g_assert_cmpuint(qtest_readl(q, TEST_UFS_HC + A_UCMDARG3), ==, 4);
+        g_assert_cmpuint(qtest_readl(q, TEST_UFS_HC + A_UCMDARG3), ==,
+                         gear == 5 ? 1 : 4);
     }
     g_assert_cmpuint(zena_ufs_uic(q, UFS_UIC_CMD_DME_SET, UFS_ATTR_PA_TXGEAR,
                                   gear + 1), ==,
@@ -137,8 +176,13 @@ static void test_link_profile(gconstpointer data)
                                   UFS_ATTR_PA_TXTERMINATION, 1), ==, 0);
     g_assert_cmpuint(zena_ufs_uic(q, UFS_UIC_CMD_DME_SET,
                                   UFS_ATTR_PA_RXTERMINATION, 1), ==, 0);
+    g_assert_cmpuint(zena_ufs_uic(q, UFS_UIC_CMD_DME_SET, UFS_ATTR_PA_HSSERIES,
+                                  2), ==, 0);
     g_assert_cmpuint(zena_ufs_uic(q, UFS_UIC_CMD_DME_SET, UFS_ATTR_PA_PWRMODE,
                                   0x11), ==, 0);
+    qtest_clock_step(q, 1000);
+    g_assert_cmpuint(pa_get(q, UFS_UIC_CMD_DME_PEER_GET, UFS_ATTR_PA_HSSERIES),
+                     ==, 2);
     g_assert_cmpuint(zena_ufs_uic(q, UFS_UIC_CMD_DME_PEER_GET,
                                   UFS_ATTR_PA_RXGEAR, 0), ==, 0);
     g_assert_cmpuint(qtest_readl(q, TEST_UFS_HC + A_UCMDARG3), ==, gear);
@@ -517,6 +561,12 @@ static void test_mcq_link_reset(void)
     qtest_writel(q, b.irq, R_CQIS_TEPS_MASK);
 
     mcq_submit(q, &a, UFS_UPIU_TRANSACTION_COMMAND, 7);
+    g_assert_cmpuint(zena_ufs_uic(q, UFS_UIC_CMD_DME_SET, UFS_ATTR_PA_PWRMODE,
+                                  0x22), ==, UFS_UIC_CMD_RESULT_BUSY);
+    g_assert_cmpuint(FIELD_EX32(qtest_readl(q, TEST_UFS_HC + A_HCS),
+                                HCS, UPMCRS), ==, UFS_PWR_BUSY);
+    g_assert_cmpuint(pa_get(q, UFS_UIC_CMD_DME_GET, UFS_ATTR_PA_PWRMODE), ==,
+                     0x55);
     g_assert_cmpuint(zena_ufs_uic(q, UFS_UIC_CMD_DME_HIBER_ENTER, 0, 0), ==,
                      UFS_UIC_CMD_RESULT_BUSY);
     qtest_writel(q, a.sq + A_SQRTC, R_SQRTC_STOP_MASK);
@@ -539,6 +589,22 @@ static void test_mcq_link_reset(void)
     qtest_writel(q, TEST_UFS_HC + A_CONFIG, R_CONFIG_QT_MASK);
     mcq_submit(q, &b, UFS_UPIU_TRANSACTION_NOP_OUT, 0x34);
     mcq_consume(q, &b, 0x34, UFS_OCS_SUCCESS);
+
+    g_assert_cmpuint(zena_ufs_uic(q, UFS_UIC_CMD_DME_SET, UFS_ATTR_PA_PWRMODE,
+                                  0x22), ==, 0);
+    mcq_submit(q, &b, UFS_UPIU_TRANSACTION_NOP_OUT, 0x56);
+    mcq_consume(q, &b, 0x56, UFS_OCS_SUCCESS);
+    g_assert_cmpuint(pa_get(q, UFS_UIC_CMD_DME_GET, UFS_ATTR_PA_PWRMODE), ==,
+                     0x22);
+    g_assert_cmpuint(zena_ufs_uic(q, UFS_UIC_CMD_DME_SET, UFS_ATTR_PA_PWRMODE,
+                                  0x22), ==, 0);
+    qtest_set_irq_in(q, TEST_UFS_HOST, "ap-reset", 0, 1);
+    qtest_clock_step(q, 1000);
+    g_assert_false(qtest_readl(q, TEST_UFS_HC + A_IS) & R_IS_UPMS_MASK);
+    qtest_set_irq_in(q, TEST_UFS_HOST, "ap-reset", 0, 0);
+    zena_ufs_enable(q, TEST_UFS_TABLE);
+    g_assert_cmpuint(pa_get(q, UFS_UIC_CMD_DME_GET, UFS_ATTR_PA_PWRMODE), ==,
+                     0x55);
     qtest_quit(q);
 }
 

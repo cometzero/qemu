@@ -37,7 +37,6 @@ static void ufs_exec_req(UfsRequest *req);
 static void ufs_fault_inject_execute_held_req(UfsRequest *hreq);
 static void ufs_clear_req(UfsRequest *req);
 static void ufs_mcq_process_cq(void *opaque);
-static void ufs_irq_check(UfsHc *u);
 
 static inline uint64_t ufs_mcq_reg_addr(UfsHc *u, int qid)
 {
@@ -346,7 +345,7 @@ static MemTxResult ufs_dma_write_upiu(UfsRequest *req)
     return ufs_dma_write_utrd(req);
 }
 
-static void ufs_irq_check(UfsHc *u)
+void ufs_irq_check(UfsHc *u)
 {
     if ((u->reg.is & UFS_INTR_MASK) & u->reg.ie) {
         trace_ufs_irq_raise();
@@ -3571,7 +3570,7 @@ bool ufs_realize(UfsHc *u, DeviceState *dev, AddressSpace *dma_as, Error **errp)
     ufs_init_hc(u);
     ufs_config_apply(u);
     if (u->params.model_link) {
-        ufs_link_reset(u);
+        ufs_link_init(u);
     }
     memory_region_init_io(&u->iomem, OBJECT(dev), &ufs_mmio_ops, u, "ufs",
                           u->reg_size);
@@ -3595,6 +3594,9 @@ void ufs_unrealize(UfsHc *u)
         u->config_ready.notify = NULL;
     }
     g_clear_pointer(&u->rpmb, g_free);
+    if (u->params.model_link) {
+        timer_del(&u->power_mode_timer);
+    }
     timer_del(&u->idle_timer);
 
     qemu_bh_delete(u->doorbell_bh);

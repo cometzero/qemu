@@ -130,8 +130,13 @@ Limitations
   A board can enable a functional ``sysbus-ufs`` link with ``model-link=on``.
   The default ``unipro-version=0x200`` profile models one HS-G5 lane and
   M-PHY 5.0. Select ``0x180`` for UniPro 1.8, M-PHY 4.1 and HS-G4.
-  Both model local and peer DME attributes, PHY readiness, Hibern8 and
-  transfer gating with legacy or MCQ submission.
+  Both start in single-lane PWM-G1 SLOWAUTO. The UniPro 2.0 profile
+  supports PWM-G1 and the UniPro 1.8 profile supports PWM-G1 through G4.
+  DME SET stages the PA gear, lane, termination, HS series and Adapt.
+  DME GET reports active settings. A successful PA_PWRMODE request
+  raises UCCS, then commits the settings and raises UPMS after one
+  virtual microsecond. Legacy and MCQ submissions wait during this
+  interval and Hibern8. HCE and device reset cancel the transition.
   Electrical signalling and physical link throughput are outside its scope.
 * The UTP task management functions include ``QUERY TASK``, ``ABORT TASK``
   and ``LOGICAL UNIT RESET``. The Device W-LU supports the Active, Sleep
