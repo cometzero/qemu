@@ -119,6 +119,12 @@ static void do_io_access(CPUCoroutineIOInfo *io)
     io->done = true;
 }
 
+/* Round-robin TCG leaves current_cpu set while the caller handles I/O. */
+static bool has_cpu_io_context(void)
+{
+    return current_cpu && (!coroutine_tcg || qemu_in_coroutine_cpu());
+}
+
 static MemTxResult handle_async_mem_access(bool is_read, void *opaque,
         hwaddr addr, uint64_t *data, unsigned int size, MemTxAttrs attrs)
 {
@@ -142,7 +148,7 @@ static MemTxResult libqemu_read_generic_cb(void *opaque,
 {
     CPUCoroutineIOInfo *io;
 
-    if (current_cpu == NULL) {
+    if (!has_cpu_io_context()) {
         return handle_async_mem_access(true, opaque, addr, data, size, attrs);
     }
 
@@ -179,7 +185,7 @@ static MemTxResult libqemu_write_generic_cb(void *opaque,
 {
     CPUCoroutineIOInfo *io;
 
-    if (current_cpu == NULL) {
+    if (!has_cpu_io_context()) {
         return handle_async_mem_access(false, opaque, addr, &data, size, attrs);
     }
 

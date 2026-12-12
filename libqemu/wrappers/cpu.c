@@ -51,7 +51,11 @@ void libqemu_cpu_loop(Object *obj)
 
     qemu_coroutine_enter(cpu->coroutine);
 
-    while (cpu->coroutine_yield_info.reason == YIELD_IO) {
+    /*
+     * Round-robin TCG shares one coroutine across all vCPUs. The CPU
+     * which yielded for I/O can differ from the one entering the loop.
+     */
+    while (current_cpu && current_cpu->coroutine_yield_info.reason == YIELD_IO) {
         cpu_in_io = true;
         libqemu_cpu_do_io();
         cpu_in_io = false;
