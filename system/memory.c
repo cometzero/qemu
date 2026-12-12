@@ -1688,6 +1688,13 @@ void memory_region_init_ram_ptr(MemoryRegion *mr, Object *owner,
     memory_region_set_ram_ptr(mr, size, ptr);
 }
 
+void memory_region_set_rom_device_ptr(MemoryRegion *mr, void *ptr)
+{
+    assert(mr->ops && !mr->container && !mr->ram_block && !mr->ram);
+    memory_region_set_ram_ptr(mr, memory_region_size(mr), ptr);
+    mr->rom_device = true;
+}
+
 void memory_region_init_ram_device_ptr(MemoryRegion *mr, Object *owner,
                                        const char *name, uint64_t size,
                                        void *ptr)

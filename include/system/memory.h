@@ -1277,6 +1277,17 @@ void memory_region_init_ram_ptr(MemoryRegion *mr,
                                 void *ptr);
 
 /**
+ * memory_region_set_rom_device_ptr: back a new I/O region with ROM.
+ *
+ * @mr: newly initialized I/O region, before insertion into an address space
+ * @ptr: caller-owned backing storage for the lifetime of the region
+ *
+ * Reads and instruction fetches use the backing storage. Writes still go
+ * to the device callbacks. The caller owns migration of the storage.
+ */
+void memory_region_set_rom_device_ptr(MemoryRegion *mr, void *ptr);
+
+/**
  * memory_region_init_ram_device_ptr:  Initialize RAM device memory region from
  *                                     a user-provided pointer.
  *
