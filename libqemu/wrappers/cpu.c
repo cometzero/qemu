@@ -101,25 +101,25 @@ uint64_t libqemu_cpu_get_run_state(Object *obj)
     g_assert(cpu);
 
     if (cpu->stop) {
-        state |= 1ULL << 0;
+        state |= LIBQEMU_CPU_STOP_REQUESTED;
     }
     if (cpu->stopped) {
-        state |= 1ULL << 1;
+        state |= LIBQEMU_CPU_STOPPED;
     }
     if (cpu->soft_stopped) {
-        state |= 1ULL << 2;
+        state |= LIBQEMU_CPU_SOFT_STOPPED;
     }
     if (cpu->halted) {
-        state |= 1ULL << 3;
+        state |= LIBQEMU_CPU_HALTED;
     }
-    if (!QSIMPLEQ_EMPTY(&cpu->work_list)) {
-        state |= 1ULL << 4;
+    if (!cpu_work_list_empty(cpu)) {
+        state |= LIBQEMU_CPU_WORK_QUEUED;
     }
     if (cpu_has_work(cpu)) {
-        state |= 1ULL << 5;
+        state |= LIBQEMU_CPU_HAS_WORK;
     }
     if (cpu->exit_request) {
-        state |= 1ULL << 6;
+        state |= LIBQEMU_CPU_EXIT_REQUESTED;
     }
 
     return state;

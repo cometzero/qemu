@@ -25,6 +25,17 @@
 
 typedef void (*LibQemuAsyncCpuJobFn)(void *);
 
+/* Bits returned by libqemu_cpu_get_run_state(). */
+enum LibQemuCpuRunState {
+    LIBQEMU_CPU_STOP_REQUESTED = 1U << 0,
+    LIBQEMU_CPU_STOPPED = 1U << 1,
+    LIBQEMU_CPU_SOFT_STOPPED = 1U << 2,
+    LIBQEMU_CPU_HALTED = 1U << 3,
+    LIBQEMU_CPU_WORK_QUEUED = 1U << 4,
+    LIBQEMU_CPU_HAS_WORK = 1U << 5,
+    LIBQEMU_CPU_EXIT_REQUESTED = 1U << 6,
+};
+
 void libqemu_cpu_loop(Object *cpu);
 bool libqemu_cpu_loop_is_busy(Object *cpu);
 bool libqemu_cpu_can_run(Object *cpu);
