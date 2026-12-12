@@ -110,6 +110,19 @@ static void rr_stop_kick_timer(void)
     }
 }
 
+static void rr_wait_for_kick(void)
+{
+    /*
+     * A coroutine shares its caller's thread. Sleeping on the host
+     * condition here would block the scheduler that delivers the kick.
+     */
+    if (coroutine_tcg) {
+        qemu_coroutine_yield();
+    } else {
+        qemu_cond_wait_bql(first_cpu->halt_cond);
+    }
+}
+
 static void rr_wait_io_event(void)
 {
     CPUState *cpu;
@@ -121,7 +134,7 @@ static void rr_wait_io_event(void)
         }
 #endif
         rr_stop_kick_timer();
-        qemu_cond_wait_bql(first_cpu->halt_cond);
+        rr_wait_for_kick();
     }
 
     rr_start_kick_timer();
@@ -210,7 +223,7 @@ static void *rr_cpu_thread_fn(void *arg)
 
     /* wait for initial kick-off after machine start */
     while (cpu_is_stopped(first_cpu)) {
-        qemu_cond_wait_bql(first_cpu->halt_cond);
+        rr_wait_for_kick();
 
         /* process any pending work */
         CPU_FOREACH(cpu) {
