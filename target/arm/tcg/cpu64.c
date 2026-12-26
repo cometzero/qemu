@@ -28,6 +28,9 @@
 #include "internals.h"
 #include "cpu-features.h"
 #include "cpregs.h"
+#include "helper-a64.h"
+#include "qemu/main-loop.h"
+#include "hw/core/irq.h"
 
 static void aarch64_a35_initfn(Object *obj)
 {
@@ -1082,6 +1085,99 @@ static CPUARMState *cortex_a720ae_dsu_pmu_state(CPUARMState *env)
     return env;
 }
 
+/* DSU sysregs are serialized by ARM_CP_IO. Retag TBs on all cluster PEs. */
+static void dsu_update_counting(CPUARMState *env)
+{
+    const uint64_t cluster_bits = ~(ARM_AFF0_MASK | ARM_AFF1_MASK);
+    uint64_t affinity = env_archcpu(env)->mp_affinity & cluster_bits;
+    bool enable = (env->a720ae_dsu_pmu.pmcr & 1) &&
+                  (env->a720ae_dsu_pmu.pmcnten &
+                   CORTEX_A720AE_DSU_PMU_COUNTER_MASK);
+    CPUState *cs;
+
+    CPU_FOREACH(cs) {
+        ARMCPU *cpu = ARM_CPU(cs);
+
+        if (cpu->pmu_tcg_events &&
+            qatomic_read(&cpu->dsu_cache_enabled) != enable &&
+            (cpu->mp_affinity & cluster_bits) == affinity) {
+            qatomic_set(&cpu->dsu_cache_enabled, enable);
+            cpu_exit(cs);
+        }
+    }
+}
+
+static void dsu_update_irq(CPUARMState *env)
+{
+#ifndef CONFIG_USER_ONLY
+    qemu_set_irq(env_archcpu(env)->dsu_interrupt,
+                 !!(env->a720ae_dsu_pmu.pmovsr & env->a720ae_dsu_pmu.pminten));
+#endif
+}
+
+#ifndef CONFIG_USER_ONLY
+/*
+ * shortcut: tag the first data VA per decoded access until a PA cache
+ * model is available. No data or translation state is cached here.
+ */
+static bool cache_miss(ARMCPU *cpu, unsigned level, unsigned sets,
+                       unsigned ways, uint64_t line)
+{
+    uint64_t *tags;
+    unsigned pos;
+    bool miss;
+
+    if (!cpu->pmu_tags[level]) {
+        cpu->pmu_tags[level] = g_new0(uint64_t, sets * ways);
+    }
+    tags = cpu->pmu_tags[level] + (line % sets) * ways;
+    /* Store line + 1 so zero denotes an invalid way. */
+    for (pos = 0; pos < ways && tags[pos] != line + 1; pos++) {
+    }
+    miss = pos == ways;
+    if (pos) {
+        memmove(tags + 1, tags, MIN(pos, ways - 1) * sizeof(*tags));
+        tags[0] = line + 1;
+    }
+    return miss;
+}
+
+void HELPER(pmu_cache_access)(CPUARMState *env, uint64_t addr)
+{
+    ARMCPU *cpu = env_archcpu(env);
+    uint64_t line = addr >> 6;
+    bool miss = cache_miss(cpu, 0, 256, 4, line);
+    uint32_t mask = env->cp15.pmu_l1d_mask;
+
+    if (miss) {
+        mask |= env->cp15.pmu_refill_mask;
+    }
+    pmu_count_mask(env, mask);
+    if (!miss || !qatomic_read(&cpu->dsu_cache_enabled) ||
+        !cache_miss(cpu, 1, 1024, 8, line)) {
+        return;
+    }
+
+    /* Serialize shared L3 tags and counters with CLUSTERPM* accesses. */
+    BQL_LOCK_GUARD();
+    env = cortex_a720ae_dsu_pmu_state(env);
+    if (!(env->a720ae_dsu_pmu.pmcr & 1)) {
+        return;
+    }
+    miss = cache_miss(env_archcpu(env), 2, 4096, 16, line);
+    for (int i = 0; i < CORTEX_A720AE_DSU_PMU_NUM_COUNTERS; i++) {
+        unsigned event = env->a720ae_dsu_pmu.pmevtyper[i] & 0xfff;
+
+        if ((env->a720ae_dsu_pmu.pmcnten & BIT(i)) &&
+            (event == 0x2b || (event == 0x2a && miss)) &&
+            ++env->a720ae_dsu_pmu.pmevcntr[i] == 0) {
+            env->a720ae_dsu_pmu.pmovsr |= BIT(i);
+            dsu_update_irq(env);
+        }
+    }
+}
+#endif
+
 static uint64_t cortex_a720ae_dsu_pmu_pmcr_read(
     CPUARMState *env, const ARMCPRegInfo *ri)
 {
@@ -1103,6 +1199,7 @@ static void cortex_a720ae_dsu_pmu_pmcr_write(
         env->a720ae_dsu_pmu.pmccntr = 0;
     }
     env->a720ae_dsu_pmu.pmcr = value & BIT(0);
+    dsu_update_counting(env);
 }
 
 static uint64_t cortex_a720ae_dsu_pmu_pmcnten_read(
@@ -1118,6 +1215,7 @@ static void cortex_a720ae_dsu_pmu_pmcntenset_write(
     env = cortex_a720ae_dsu_pmu_state(env);
     env->a720ae_dsu_pmu.pmcnten |= value &
         CORTEX_A720AE_DSU_PMU_VALID_MASK;
+    dsu_update_counting(env);
 }
 
 static void cortex_a720ae_dsu_pmu_pmcntenclr_write(
@@ -1126,6 +1224,7 @@ static void cortex_a720ae_dsu_pmu_pmcntenclr_write(
     env = cortex_a720ae_dsu_pmu_state(env);
     env->a720ae_dsu_pmu.pmcnten &= ~(value &
         CORTEX_A720AE_DSU_PMU_VALID_MASK);
+    dsu_update_counting(env);
 }
 
 static uint64_t cortex_a720ae_dsu_pmu_pmovs_read(
@@ -1141,6 +1240,7 @@ static void cortex_a720ae_dsu_pmu_pmovsset_write(
     env = cortex_a720ae_dsu_pmu_state(env);
     env->a720ae_dsu_pmu.pmovsr |= value &
         CORTEX_A720AE_DSU_PMU_VALID_MASK;
+    dsu_update_irq(env);
 }
 
 static void cortex_a720ae_dsu_pmu_pmovsclr_write(
@@ -1149,6 +1249,7 @@ static void cortex_a720ae_dsu_pmu_pmovsclr_write(
     env = cortex_a720ae_dsu_pmu_state(env);
     env->a720ae_dsu_pmu.pmovsr &= ~(value &
         CORTEX_A720AE_DSU_PMU_VALID_MASK);
+    dsu_update_irq(env);
 }
 
 static uint64_t cortex_a720ae_dsu_pmu_pmselr_read(
@@ -1178,6 +1279,7 @@ static void cortex_a720ae_dsu_pmu_pmintenset_write(
     env = cortex_a720ae_dsu_pmu_state(env);
     env->a720ae_dsu_pmu.pminten |= value &
         CORTEX_A720AE_DSU_PMU_VALID_MASK;
+    dsu_update_irq(env);
 }
 
 static void cortex_a720ae_dsu_pmu_pmintenclr_write(
@@ -1186,6 +1288,7 @@ static void cortex_a720ae_dsu_pmu_pmintenclr_write(
     env = cortex_a720ae_dsu_pmu_state(env);
     env->a720ae_dsu_pmu.pminten &= ~(value &
         CORTEX_A720AE_DSU_PMU_VALID_MASK);
+    dsu_update_irq(env);
 }
 
 static uint64_t cortex_a720ae_dsu_pmu_pmccntr_read(

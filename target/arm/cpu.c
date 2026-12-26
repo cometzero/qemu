@@ -38,6 +38,7 @@
 #include "hw/core/qdev-properties.h"
 #if !defined(CONFIG_USER_ONLY)
 #include "hw/core/loader.h"
+#include "system/reset.h"
 #include "hw/core/irq.h"
 #include "hw/core/boards.h"
 #include "hw/intc/arm_gicv5_stream.h"
@@ -391,6 +392,9 @@ static void arm_cpu_reset_hold(Object *obj, ResetType type)
         qemu_set_irq(cpu->ras_uncontainable_interrupt, 0);
     }
 #endif
+    /* L1D and L2 are private. L3 belongs to the DSU. */
+    g_clear_pointer(&cpu->pmu_tags[0], g_free);
+    g_clear_pointer(&cpu->pmu_tags[1], g_free);
     memset(env, 0, offsetof(CPUARMState, end_reset_fields));
 
     g_hash_table_foreach(cpu->cp_regs, cp_reg_reset, cpu);
@@ -1300,6 +1304,8 @@ static void arm_cpu_initfn(Object *obj)
 
     qdev_init_gpio_out_named(DEVICE(cpu), &cpu->gicv3_maintenance_interrupt,
                              "gicv3-maintenance-interrupt", 1);
+    qdev_init_gpio_out_named(DEVICE(cpu), &cpu->dsu_interrupt,
+                             "dsu-interrupt", 1);
     qdev_init_gpio_out_named(DEVICE(cpu), &cpu->spe_interrupt,
                              "spe-interrupt", 1);
     qdev_init_gpio_out_named(DEVICE(cpu), &cpu->pmu_interrupt,
@@ -1765,12 +1771,27 @@ static void arm_cpu_post_init(Object *obj)
     qdev_property_add_static(DEVICE(obj), &arm_cpu_cfgend_property);
 }
 
+#ifndef CONFIG_USER_ONLY
+static void arm_dsu_system_reset(void *opaque)
+{
+    ARMCPU *cpu = opaque;
+
+    memset(&cpu->env.a720ae_dsu_pmu, 0, sizeof(cpu->env.a720ae_dsu_pmu));
+    g_clear_pointer(&cpu->pmu_tags[2], g_free);
+    qatomic_set(&cpu->dsu_cache_enabled, false);
+    qemu_set_irq(cpu->dsu_interrupt, 0);
+}
+#endif
+
 static void arm_cpu_finalizefn(Object *obj)
 {
     ARMCPU *cpu = ARM_CPU(obj);
     ARMELChangeHook *hook, *next;
     ARMCPRegMigTolerance *t, *n;
 
+    for (int i = 0; i < ARRAY_SIZE(cpu->pmu_tags); i++) {
+        g_free(cpu->pmu_tags[i]);
+    }
     g_hash_table_destroy(cpu->cp_regs);
 
     QLIST_FOREACH_SAFE(hook, &cpu->pre_el_change_hooks, node, next) {
@@ -1786,6 +1807,9 @@ static void arm_cpu_finalizefn(Object *obj)
         g_free(t);
     }
 #ifndef CONFIG_USER_ONLY
+    if (cpu->pmu_tcg_events) {
+        qemu_unregister_reset(arm_dsu_system_reset, cpu);
+    }
     if (cpu->pmu_timer) {
         timer_free(cpu->pmu_timer);
     }
@@ -2501,6 +2525,11 @@ static void arm_cpu_realizefn(DeviceState *dev, Error **errp)
         }
     }
 
+#ifndef CONFIG_USER_ONLY
+    if (cpu->pmu_tcg_events) {
+        qemu_register_reset(arm_dsu_system_reset, cpu);
+    }
+#endif
     qemu_init_vcpu(cs);
     cpu_reset(cs);
 

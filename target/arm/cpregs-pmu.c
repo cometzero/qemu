@@ -92,6 +92,11 @@ static int64_t cycles_ns_per(uint64_t cycles)
     return (ARM_CPU_FREQ / NANOSECONDS_PER_SECOND) * cycles;
 }
 
+static bool cache_events_supported(CPUARMState *env)
+{
+    return env_archcpu(env)->pmu_tcg_events;
+}
+
 static bool instructions_supported(CPUARMState *env)
 {
     return icount_enabled() == ICOUNT_PRECISE ||
@@ -141,6 +146,16 @@ static const pm_event pm_events[] = {
       .ns_per_count = swinc_ns_per,
     },
 #ifndef CONFIG_USER_ONLY
+    { .number = 0x003, /* L1D_CACHE_REFILL */
+      .supported = cache_events_supported,
+      .get_count = zero_event_get_count,
+      .ns_per_count = zero_event_ns_per,
+    },
+    { .number = 0x004, /* L1D_CACHE */
+      .supported = cache_events_supported,
+      .get_count = zero_event_get_count,
+      .ns_per_count = zero_event_ns_per,
+    },
     { .number = 0x008, /* INST_RETIRED, Instruction architecturally executed */
       .supported = instructions_supported,
       .get_count = instructions_get_count,
@@ -567,6 +582,8 @@ static void pmevcntr_op_start(CPUARMState *env, uint8_t counter)
 
 static void pmevcntr_op_finish(CPUARMState *env, uint8_t counter)
 {
+    env->cp15.pmu_l1d_mask &= ~(1u << counter);
+    env->cp15.pmu_refill_mask &= ~(1u << counter);
     env->cp15.pmu_retired_mask &= ~(1u << counter);
     if (pmu_counter_enabled(env, counter)) {
 #ifndef CONFIG_USER_ONLY
@@ -578,7 +595,11 @@ static void pmevcntr_op_finish(CPUARMState *env, uint8_t counter)
         if (!pmevcntr_is_64_bit(env, counter)) {
             delta = (uint32_t)delta;
         }
-        if (event == 0x008 && icount_enabled() != ICOUNT_PRECISE) {
+        if (event == 0x003) {
+            env->cp15.pmu_refill_mask |= 1u << counter;
+        } else if (event == 0x004) {
+            env->cp15.pmu_l1d_mask |= 1u << counter;
+        } else if (event == 0x008 && icount_enabled() != ICOUNT_PRECISE) {
             env->cp15.pmu_retired_mask |= 1u << counter;
         }
         overflow_in = pm_events[event_idx].ns_per_count(delta);

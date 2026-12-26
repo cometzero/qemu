@@ -3170,6 +3170,11 @@ static void handle_sys(DisasContext *s, bool isread,
             tcg_rt = clean_data_tbi(s, cpu_reg(s, rt));
         }
         gen_helper_dc_zva(tcg_env, tcg_rt);
+#ifndef CONFIG_USER_ONLY
+        if (s->pmu_cache) {
+            gen_helper_pmu_cache_access(tcg_env, tcg_rt);
+        }
+#endif
         return;
     case ARM_CP_DC_GVA:
         {
@@ -3815,7 +3820,7 @@ static bool trans_LD_lit_v(DisasContext *s, arg_ldlit *a)
 /* Preserve the first effective address before register writeback. */
 static void spe_memop(DisasContext *s, TCGv_i64 addr, bool store)
 {
-    if (s->spe) {
+    if (s->spe || s->pmu_cache) {
         s->spe_op = (store ? SPE_STORE : SPE_LOAD) |
                     (s->insn & BIT(26) ? SPE_SIMD : 0);
         s->spe_addr = tcg_temp_new_i64();
@@ -11080,6 +11085,7 @@ static void aarch64_tr_init_disas_context(DisasContextBase *dcbase,
     dc->pauth_active = EX_TBFLAG_A64(tb_flags, PAUTH_ACTIVE);
     dc->bt = EX_TBFLAG_A64(tb_flags, BT);
     dc->pmu_retired = EX_TBFLAG_A64(tb_flags, PMU_RETIRED);
+    dc->pmu_cache = EX_TBFLAG_A64(tb_flags, PMU_CACHE);
     dc->btype = EX_TBFLAG_A64(tb_flags, BTYPE);
     dc->unpriv = EX_TBFLAG_A64(tb_flags, UNPRIV);
     dc->ata[0] = EX_TBFLAG_A64(tb_flags, ATA);
@@ -11261,6 +11267,11 @@ static void aarch64_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
     }
 
     if (s->base.is_jmp == DISAS_NEXT) {
+#ifndef CONFIG_USER_ONLY
+        if (s->pmu_cache && s->spe_addr) {
+            gen_helper_pmu_cache_access(tcg_env, s->spe_addr);
+        }
+#endif
         gen_spe_sample(s, s->spe_addr, s->spe_op);
     }
 

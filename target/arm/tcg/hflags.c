@@ -689,6 +689,9 @@ TCGTBCPUState arm_get_tb_cpu_state(CPUState *cs)
     if (EX_TBFLAG_ANY(flags, AARCH64_STATE)) {
         pc = env->pc;
         DP_TBFLAG_A64(flags, PMU_RETIRED, env->cp15.pmu_retired_mask != 0);
+        DP_TBFLAG_A64(flags, PMU_CACHE, env->cp15.pmu_l1d_mask ||
+                      env->cp15.pmu_refill_mask ||
+                      qatomic_read(&env_archcpu(env)->dsu_cache_enabled));
         if (cpu_isar_feature(aa64_bti, env_archcpu(env))) {
             DP_TBFLAG_A64(flags, BTYPE, env->btype);
         }

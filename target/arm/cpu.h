@@ -539,6 +539,8 @@ typedef struct CPUArchState {
         uint64_t c15_ccnt_delta;
         uint64_t c14_pmevcntr[31];
         uint64_t c14_pmevcntr_delta[31];
+        uint32_t pmu_l1d_mask;
+        uint32_t pmu_refill_mask;
         uint32_t pmu_retired_mask; /* Derived from PMU enables and filters */
         uint64_t c14_pmevtyper[31];
         uint64_t pmccfiltr_el0; /* Performance Monitor Filter Register */
@@ -786,6 +788,14 @@ typedef struct CPUArchState {
      */
     bool event_register;
 
+    uint64_t a720ae_cpupwrctlr;
+
+    /* Fields up to this point are cleared by a CPU reset */
+    struct {} end_reset_fields;
+
+    /* Fields after this point are preserved across CPU reset. */
+
+    /* The cluster PMU survives an individual PE power cycle. */
     struct {
         uint32_t pmcr;
         uint32_t pmcnten;
@@ -796,13 +806,6 @@ typedef struct CPUArchState {
         uint32_t pmevcntr[6];
         uint64_t pmccntr;
     } a720ae_dsu_pmu;
-
-    uint64_t a720ae_cpupwrctlr;
-
-    /* Fields up to this point are cleared by a CPU reset */
-    struct {} end_reset_fields;
-
-    /* Fields after this point are preserved across CPU reset. */
 
     /* Internal CPU feature flags.  */
     uint64_t features;
@@ -1007,6 +1010,7 @@ struct ArchCPU {
     /* GPIO output for the PMU interrupt */
     qemu_irq pmu_interrupt;
     qemu_irq spe_interrupt;
+    qemu_irq dsu_interrupt;
     qemu_irq ras_fault_interrupt;
     qemu_irq ras_uncontainable_interrupt;
     QEMUTimer *ras_uc_timer;
@@ -1150,6 +1154,8 @@ struct ArchCPU {
     uint64_t pmceid0;
     uint64_t pmceid1;
     bool pmu_tcg_events;
+    bool dsu_cache_enabled;
+    uint64_t *pmu_tags[3];
     uint64_t mp_affinity; /* MP ID without feature bits */
     /* The elements of this array are the CCSIDR values for each cache,
      * in the order L1DCache, L1ICache, L2DCache, L2ICache, etc.
@@ -2627,6 +2633,7 @@ FIELD(TBFLAG_A64, MTE0_STORE_ONLY, 48, 1)
 FIELD(TBFLAG_A64, MTX, 49, 2)
 FIELD(TBFLAG_A64, SPE, 51, 1)
 FIELD(TBFLAG_A64, PMU_RETIRED, 52, 1) /* Not cached. */
+FIELD(TBFLAG_A64, PMU_CACHE, 53, 1) /* Not cached. */
 
 /*
  * Helpers for using the above. Note that only the A64 accessors use

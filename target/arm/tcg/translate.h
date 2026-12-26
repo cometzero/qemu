@@ -84,6 +84,7 @@ typedef struct DisasContext {
     uint8_t tcma;      /* TCMA1|TCMA0 for MTE */
     uint8_t mtx;       /* MTX1|MTX0 for MTE */
     bool spe;
+    bool pmu_cache;
     uint8_t spe_op;
     TCGv_i64 spe_addr;
     bool ns;        /* Use non-secure CPREG bank on access */
