@@ -11,7 +11,7 @@ VPATH+=$(AARCH64_SYSTEM_SRC)
 CRT_OBJS=boot.o
 
 AARCH64_TEST_C_SRCS=$(wildcard $(AARCH64_SYSTEM_SRC)/*.c)
-AARCH64_TEST_S_SRCS=$(addprefix $(AARCH64_SYSTEM_SRC)/,mte.S zcr-el3.S a720ae-ras-uc.S)
+AARCH64_TEST_S_SRCS=$(addprefix $(AARCH64_SYSTEM_SRC)/,mte.S zcr-el3.S a720ae-ras-uc.S a720ae-spe.S)
 
 AARCH64_C_TESTS = $(patsubst $(AARCH64_SYSTEM_SRC)/%.c, %, $(AARCH64_TEST_C_SRCS))
 AARCH64_S_TESTS = $(patsubst $(AARCH64_SYSTEM_SRC)/%.S, %, $(AARCH64_TEST_S_SRCS))
@@ -85,6 +85,7 @@ QEMU_EL3_MACHINE=-machine virt,virtualization=on,secure=on,gic-version=3 -cpu ma
 QEMU_EL3_BASE_ARGS=-semihosting-config enable=on,target=native,chardev=output,arg="3"
 run-zcr-el3: QEMU_OPTS=-M virt,secure=on,virtualization=on -cpu max $(QEMU_EL3_BASE_ARGS) -kernel
 run-a720ae-ras-uc: QEMU_OPTS=-M virt,secure=on,virtualization=on,gic-version=3 -cpu cortex-a720ae -icount shift=0 $(QEMU_EL3_BASE_ARGS) -kernel
+run-a720ae-spe: QEMU_OPTS=-M virt,gic-version=3 -cpu cortex-a720ae $(QEMU_BASE_ARGS) -kernel
 run-gpc-test:  QEMU_OPTS=$(QEMU_EL3_MACHINE) $(QEMU_EL3_BASE_ARGS) -kernel
 run-gpc3-test: QEMU_OPTS=$(QEMU_EL3_MACHINE) $(QEMU_EL3_BASE_ARGS) -kernel
 

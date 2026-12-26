@@ -184,6 +184,9 @@ FIELD(CPTR_EL3, TCPAC, 31, 1)
 #define MDCR_HPMD     (1U << 17)  /* MDCR_EL2 */
 #define MDCR_SDD      (1U << 16)
 #define MDCR_SPD      (3U << 14)
+#define MDCR_TPMS     (1U << 14)  /* MDCR_EL2 */
+#define MDCR_E2PB     (3U << 12)  /* MDCR_EL2 */
+#define MDCR_NSPB     (3U << 12)  /* MDCR_EL3 */
 #define MDCR_TDRA     (1U << 11)
 #define MDCR_TDOSA    (1U << 10)
 #define MDCR_TDA      (1U << 9)
@@ -1895,6 +1898,27 @@ void define_gicv5_cpuif_regs(ARMCPU *cpu);
  * if the GICv5 is not present.
  */
 void gicv5_update_ppi_state(CPUARMState *env, int ppi, bool level);
+
+/* Non-secure SPEv1.0 ownership. EL3 never samples itself. */
+static inline bool arm_spe_permitted(CPUARMState *env, int el)
+{
+    return !arm_is_secure(env) &&
+           (!arm_feature(env, ARM_FEATURE_EL3) ||
+            (env->cp15.mdcr_el3 & MDCR_NSPB) == MDCR_NSPB) &&
+           (el == 2 || !arm_is_el2_enabled(env) ||
+            (env->cp15.mdcr_el2 & MDCR_E2PB) == MDCR_E2PB);
+}
+
+enum {
+    SPE_OTHER = 0,
+    SPE_BRANCH = 1,
+    SPE_LOAD = 2,
+    SPE_STORE = 4,
+    SPE_COND = 8,
+    SPE_NOT_TAKEN = 16,
+    SPE_INDIRECT = 32,
+    SPE_SIMD = 64,
+};
 
 /* Effective value of MDCR_EL2 */
 static inline uint64_t arm_mdcr_el2_eff(CPUARMState *env)

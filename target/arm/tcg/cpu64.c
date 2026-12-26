@@ -1365,6 +1365,9 @@ static void aarch64_a720ae_initfn(Object *obj)
     cpu->midr = 0x410FD890;          /* r0p0 */
     set_feature(&cpu->env, ARM_FEATURE_MPIDR_MT);
     define_arm_cp_regs(cpu, cortex_a720ae_dsu_pmu_cp_reginfo);
+#ifndef CONFIG_USER_ONLY
+    arm_spe_init(cpu);
+#endif
 }
 
 /* Extra IMPDEF regs in the N2 beyond those in the A710 */

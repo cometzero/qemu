@@ -385,6 +385,7 @@ static void arm_cpu_reset_hold(Object *obj, ResetType type)
 
 #ifndef CONFIG_USER_ONLY
     qemu_set_irq(cpu->powerdown_wfi, 0);
+    qemu_set_irq(cpu->spe_interrupt, 0);
     if (cpu->ras_uc_timer) {
         timer_del(cpu->ras_uc_timer);
         qemu_set_irq(cpu->ras_uncontainable_interrupt, 0);
@@ -1299,6 +1300,8 @@ static void arm_cpu_initfn(Object *obj)
 
     qdev_init_gpio_out_named(DEVICE(cpu), &cpu->gicv3_maintenance_interrupt,
                              "gicv3-maintenance-interrupt", 1);
+    qdev_init_gpio_out_named(DEVICE(cpu), &cpu->spe_interrupt,
+                             "spe-interrupt", 1);
     qdev_init_gpio_out_named(DEVICE(cpu), &cpu->pmu_interrupt,
                              "pmu-interrupt", 1);
     qdev_init_gpio_out_named(DEVICE(cpu), &cpu->ras_fault_interrupt,
@@ -2348,7 +2351,7 @@ static void arm_cpu_realizefn(DeviceState *dev, Error **errp)
          * try to access the non-existent system registers for them.
          */
         /* FEAT_SPE (Statistical Profiling Extension) */
-        FIELD_DP64_IDREG(isar, ID_AA64DFR0, PMSVER, 0);
+        FIELD_DP64_IDREG(isar, ID_AA64DFR0, PMSVER, cpu->has_spe);
         /* FEAT_TRBE (Trace Buffer Extension) */
         FIELD_DP64_IDREG(isar, ID_AA64DFR0, TRACEBUFFER, 0);
         /* FEAT_TRF (Self-hosted Trace Extension) */

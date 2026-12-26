@@ -830,6 +830,17 @@ typedef enum FGTBit {
     DO_BIT(HDFGRTR, PMINTEN),
     DO_BIT(HDFGRTR, PMOVS),
     DO_BIT(HDFGRTR, PMSELR_EL0),
+    DO_BIT(HDFGRTR, PMBLIMITR_EL1),
+    DO_BIT(HDFGRTR, PMBPTR_EL1),
+    DO_BIT(HDFGRTR, PMBSR_EL1),
+    DO_BIT(HDFGRTR, PMSCR_EL1),
+    DO_BIT(HDFGRTR, PMSEVFR_EL1),
+    DO_BIT(HDFGRTR, PMSFCR_EL1),
+    DO_BIT(HDFGRTR, PMSICR_EL1),
+    DO_BIT(HDFGRTR, PMSIDR_EL1),
+    DO_BIT(HDFGRTR, PMSIRR_EL1),
+    DO_BIT(HDFGRTR, PMSLATFR_EL1),
+    DO_BIT(HDFGRTR, PMBIDR_EL1),
     DO_BIT(HDFGWTR, PMSWINC_EL0),
     DO_BIT(HDFGWTR, PMCR_EL0),
     DO_BIT(HDFGWTR, TRFCR_EL1),
@@ -1161,6 +1172,7 @@ static inline void define_cortex_a76_cp_reginfo(ARMCPU *cpu) { }
 #else
 void define_cortex_a72_a57_a53_cp_reginfo(ARMCPU *cpu);
 void define_cortex_a76_cp_reginfo(ARMCPU *cpu);
+void arm_spe_init(ARMCPU *cpu);
 #endif
 
 CPAccessResult access_tvm_trvm(CPUARMState *, const ARMCPRegInfo *, bool);

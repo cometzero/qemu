@@ -244,8 +244,26 @@ static void gen_top_byte_ignore(DisasContext *s, TCGv_i64 dst,
     }
 }
 
+static void gen_spe_sample(DisasContext *s, TCGv_i64 addr, int op)
+{
+#ifndef CONFIG_USER_ONLY
+    if (s->spe) {
+        TCGv_i64 pc = tcg_temp_new_i64();
+
+        /* Timestamp generation reads the virtual clock. */
+        if (tb_cflags(s->base.tb) & CF_USE_ICOUNT) {
+            translator_io_start(&s->base);
+        }
+        gen_pc_plus_diff(s, pc, 0);
+        gen_helper_spe_sample(tcg_env, pc, addr ?: tcg_constant_i64(0),
+                              tcg_constant_i32(op));
+    }
+#endif
+}
+
 static void gen_a64_set_pc(DisasContext *s, TCGv_i64 src)
 {
+    gen_spe_sample(s, src, SPE_BRANCH | SPE_INDIRECT);
     /*
      * If address tagging is enabled for instructions via the TCR TBI bits,
      * then loading an address into the PC will clear out any tag.
@@ -1713,10 +1731,26 @@ static inline void gen_check_sp_alignment(DisasContext *s)
  * match up with those in the manual.
  */
 
+static void gen_spe_branch(DisasContext *s, unsigned slot, int64_t diff)
+{
+    if (s->spe) {
+        TCGv_i64 dest = tcg_temp_new_i64();
+        bool cond = (s->insn & 0x7c000000) != 0x14000000; /* B/BL */
+        int op = SPE_BRANCH;
+
+        if (cond) {
+            op |= SPE_COND | (slot ? 0 : SPE_NOT_TAKEN);
+        }
+        gen_pc_plus_diff(s, dest, diff);
+        gen_spe_sample(s, dest, op);
+    }
+    gen_goto_tb(s, slot, diff);
+}
+
 static bool trans_B(DisasContext *s, arg_i *a)
 {
     reset_btype(s);
-    gen_goto_tb(s, 0, a->imm);
+    gen_spe_branch(s, 0, a->imm);
     return true;
 }
 
@@ -1731,7 +1765,7 @@ static bool trans_BL(DisasContext *s, arg_i *a)
     tcg_gen_mov_i64(cpu_reg(s, 30), link);
 
     reset_btype(s);
-    gen_goto_tb(s, 0, a->imm);
+    gen_spe_branch(s, 0, a->imm);
     return true;
 }
 
@@ -1747,9 +1781,9 @@ static bool trans_CBZ(DisasContext *s, arg_cbz *a)
     match = gen_disas_label(s);
     tcg_gen_brcondi_i64(a->nz ? TCG_COND_NE : TCG_COND_EQ,
                         tcg_cmp, 0, match.label);
-    gen_goto_tb(s, 0, 4);
+    gen_spe_branch(s, 0, 4);
     set_disas_label(s, match);
-    gen_goto_tb(s, 1, a->imm);
+    gen_spe_branch(s, 1, a->imm);
     return true;
 }
 
@@ -1766,9 +1800,9 @@ static bool trans_TBZ(DisasContext *s, arg_tbz *a)
     match = gen_disas_label(s);
     tcg_gen_brcondi_i64(a->nz ? TCG_COND_NE : TCG_COND_EQ,
                         tcg_cmp, 0, match.label);
-    gen_goto_tb(s, 0, 4);
+    gen_spe_branch(s, 0, 4);
     set_disas_label(s, match);
-    gen_goto_tb(s, 1, a->imm);
+    gen_spe_branch(s, 1, a->imm);
     return true;
 }
 
@@ -1783,12 +1817,12 @@ static bool trans_B_cond(DisasContext *s, arg_B_cond *a)
         /* genuinely conditional branches */
         DisasLabel match = gen_disas_label(s);
         arm_gen_test_cc(a->cond, match.label);
-        gen_goto_tb(s, 0, 4);
+        gen_spe_branch(s, 0, 4);
         set_disas_label(s, match);
-        gen_goto_tb(s, 1, a->imm);
+        gen_spe_branch(s, 1, a->imm);
     } else {
         /* 0xe and 0xf are both "always" conditions */
-        gen_goto_tb(s, 0, a->imm);
+        gen_spe_branch(s, 0, a->imm);
     }
     return true;
 }
@@ -1830,9 +1864,9 @@ static bool trans_CB_cond(DisasContext *s, arg_CB_cond *a)
     match = gen_disas_label(s);
 
     tcg_gen_brcond_i64(cond, t, m, match.label);
-    gen_goto_tb(s, 0, 4);
+    gen_spe_branch(s, 0, 4);
     set_disas_label(s, match);
-    gen_goto_tb(s, 1, a->imm);
+    gen_spe_branch(s, 1, a->imm);
     return true;
 }
 
@@ -1873,9 +1907,9 @@ static bool trans_CB_cond_imm(DisasContext *s, arg_CB_cond_imm *a)
     match = gen_disas_label(s);
 
     tcg_gen_brcondi_i64(cond, t, a->imm6, match.label);
-    gen_goto_tb(s, 0, 4);
+    gen_spe_branch(s, 0, 4);
     set_disas_label(s, match);
-    gen_goto_tb(s, 1, a->imm9);
+    gen_spe_branch(s, 1, a->imm9);
     return true;
 }
 
@@ -3774,6 +3808,17 @@ static bool trans_LD_lit_v(DisasContext *s, arg_ldlit *a)
     return true;
 }
 
+/* Preserve the first effective address before register writeback. */
+static void spe_memop(DisasContext *s, TCGv_i64 addr, bool store)
+{
+    if (s->spe) {
+        s->spe_op = (store ? SPE_STORE : SPE_LOAD) |
+                    (s->insn & BIT(26) ? SPE_SIMD : 0);
+        s->spe_addr = tcg_temp_new_i64();
+        tcg_gen_mov_i64(s->spe_addr, addr);
+    }
+}
+
 static void op_addr_ldstpair_pre(DisasContext *s, arg_ldstpair *a,
                                  TCGv_i64 *clean_addr, TCGv_i64 *dirty_addr,
                                  uint64_t offset, bool is_store, MemOp mop)
@@ -3789,6 +3834,7 @@ static void op_addr_ldstpair_pre(DisasContext *s, arg_ldstpair *a,
 
     *clean_addr = gen_mte_checkN(s, *dirty_addr, is_store,
                                  (a->w || a->rn != 31), 2 << a->sz, mop);
+    spe_memop(s, *clean_addr, is_store);
 }
 
 static void op_addr_ldstpair_post(DisasContext *s, arg_ldstpair *a,
@@ -4017,6 +4063,7 @@ static void op_addr_ldst_imm_pre(DisasContext *s, arg_ldst_imm *a,
     *clean_addr = gen_mte_check1_mmuidx(s, *dirty_addr, is_store,
                                         a->w || a->rn != 31,
                                         mop, a->unpriv, memidx);
+    spe_memop(s, *clean_addr, is_store);
 }
 
 static void op_addr_ldst_imm_post(DisasContext *s, arg_ldst_imm *a,
@@ -4112,6 +4159,7 @@ static void op_addr_ldst_pre(DisasContext *s, arg_ldst *a,
 
     tcg_gen_add_i64(*dirty_addr, *dirty_addr, tcg_rm);
     *clean_addr = gen_mte_check1(s, *dirty_addr, is_store, true, memop);
+    spe_memop(s, *clean_addr, is_store);
 }
 
 static bool trans_LDR(DisasContext *s, arg_ldst *a)
@@ -11036,6 +11084,7 @@ static void aarch64_tr_init_disas_context(DisasContextBase *dcbase,
     dc->mte_store_only[0] = EX_TBFLAG_A64(tb_flags, MTE_STORE_ONLY);
     dc->mte_store_only[1] = EX_TBFLAG_A64(tb_flags, MTE0_STORE_ONLY);
     dc->mtx = EX_TBFLAG_A64(tb_flags, MTX);
+    dc->spe = EX_TBFLAG_A64(tb_flags, SPE);
     dc->pstate_sm = EX_TBFLAG_A64(tb_flags, PSTATE_SM);
     dc->pstate_za = EX_TBFLAG_A64(tb_flags, PSTATE_ZA);
     dc->sme_trap_nonstreaming = EX_TBFLAG_A64(tb_flags, SME_TRAP_NONSTREAMING);
@@ -11193,6 +11242,8 @@ static void aarch64_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
         }
     }
 
+    s->spe_op = SPE_OTHER;
+    s->spe_addr = NULL;
     s->is_nonstreaming = false;
     if (s->sme_trap_nonstreaming) {
         disas_sme_fa64(s, insn);
@@ -11202,6 +11253,10 @@ static void aarch64_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
         !disas_sme(s, insn) &&
         !disas_sve(s, insn)) {
         unallocated_encoding(s);
+    }
+
+    if (s->base.is_jmp == DISAS_NEXT) {
+        gen_spe_sample(s, s->spe_addr, s->spe_op);
     }
 
     /*

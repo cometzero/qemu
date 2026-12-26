@@ -519,6 +519,10 @@ typedef struct CPUArchState {
         uint64_t osdlr_el1; /* OS DoubleLock status */
         uint64_t mdcr_el2;
         uint64_t mdcr_el3;
+
+        /* Statistical Profiling Extension, NS-EL0 and NS-EL1/host. */
+        uint64_t pmscr_el1, pmscr_el2, pmsicr, pmsirr, pmsfcr;
+        uint64_t pmblimitr, pmbptr, pmbsr;
         /* Stores the architectural value of the counter *the last time it was
          * updated* by pmccntr_op_start. Accesses should always be surrounded
          * by pmccntr_op_start/pmccntr_op_finish to guarantee the latest
@@ -1001,6 +1005,7 @@ struct ArchCPU {
     qemu_irq gicv3_maintenance_interrupt;
     /* GPIO output for the PMU interrupt */
     qemu_irq pmu_interrupt;
+    qemu_irq spe_interrupt;
     qemu_irq ras_fault_interrupt;
     qemu_irq ras_uncontainable_interrupt;
     QEMUTimer *ras_uc_timer;
@@ -1035,6 +1040,7 @@ struct ArchCPU {
     bool has_el3;
     /* CPU has PMU (Performance Monitor Unit) */
     bool has_pmu;
+    bool has_spe;
     /* CPU has VFP */
     bool has_vfp;
     /* CPU has 32 VFP registers */
@@ -2616,6 +2622,7 @@ FIELD(TBFLAG_A64, FPMR_EL, 45, 2)
 FIELD(TBFLAG_A64, MTE_STORE_ONLY, 47, 1)
 FIELD(TBFLAG_A64, MTE0_STORE_ONLY, 48, 1)
 FIELD(TBFLAG_A64, MTX, 49, 2)
+FIELD(TBFLAG_A64, SPE, 51, 1)
 
 /*
  * Helpers for using the above. Note that only the A64 accessors use

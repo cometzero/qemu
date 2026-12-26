@@ -297,6 +297,16 @@ static CPUARMTBFlags rebuild_hflags_a64(CPUARMState *env, int el, int fp_el,
     DP_TBFLAG_A64(flags, TBII, tbii);
     DP_TBFLAG_A64(flags, TBID, tbid);
 
+    if (env->cp15.pmblimitr & 1) {
+        bool host = (hcr & (HCR_E2H | HCR_TGE)) == (HCR_E2H | HCR_TGE);
+        uint64_t cr = host ? env->cp15.pmscr_el2 : env->cp15.pmscr_el1;
+
+        if ((el < 2 || (host && el == 2)) && (cr & (el ? 2 : 1)) &&
+            arm_spe_permitted(env, host ? 2 : el)) {
+            DP_TBFLAG_A64(flags, SPE, 1);
+        }
+    }
+
     /* E2H is used by both VHE and NV2. */
     if (hcr & HCR_E2H) {
         DP_TBFLAG_A64(flags, E2H, 1);

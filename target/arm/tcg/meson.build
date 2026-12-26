@@ -80,6 +80,8 @@ arm_common_user_system_ss.add(when: 'TARGET_AARCH64', if_true: files(
   'cpu64.c',
 ))
 
+arm_system_ss.add(when: 'TARGET_AARCH64', if_true: files('cpregs-spe.c'))
+
 arm_common_system_ss.add(files(
   'cpregs-at.c',
   'cpu32-system.c',
