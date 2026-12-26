@@ -1418,15 +1418,37 @@ void arm_gt_counter_mirror_set(ARMCPU *cpu, bool active, bool running,
                                uint64_t count, uint32_t frequency_hz,
                                uint64_t generation)
 {
+    int64_t anchor_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    CPUState *cs;
     int i;
 
+    g_assert(bql_locked());
     g_assert(!active || frequency_hz != 0);
+
+    /*
+     * The board publishes one system counter snapshot to the CPUs in
+     * sequence. Sampling a new epoch for each CPU makes CNTVCT go backwards
+     * when a thread migrates, even if all the counters run at the same rate.
+     */
+    if (active && running) {
+        CPU_FOREACH(cs) {
+            ARMCPU *peer = ARM_CPU(cs);
+
+            if (peer != cpu && peer->gt_counter_mirror.active &&
+                peer->gt_counter_mirror.running &&
+                peer->gt_counter_mirror.generation == generation &&
+                peer->gt_counter_mirror.frequency_hz == frequency_hz &&
+                peer->gt_counter_mirror.anchor_count == count) {
+                anchor_ns = peer->gt_counter_mirror.anchor_ns;
+                break;
+            }
+        }
+    }
 
     cpu->gt_counter_mirror.active = active;
     cpu->gt_counter_mirror.running = running;
     cpu->gt_counter_mirror.frequency_hz = frequency_hz;
-    cpu->gt_counter_mirror.anchor_ns =
-        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    cpu->gt_counter_mirror.anchor_ns = anchor_ns;
     cpu->gt_counter_mirror.anchor_count = count;
     cpu->gt_counter_mirror.generation = generation;
 
