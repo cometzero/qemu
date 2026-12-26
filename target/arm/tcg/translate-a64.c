@@ -557,6 +557,10 @@ static inline bool use_goto_tb(DisasContext *s, uint64_t dest)
 
 static void gen_goto_tb(DisasContext *s, unsigned tb_slot_idx, int64_t diff)
 {
+    /* Direct branches exit before the normal instruction epilogue. */
+    if (s->pmu_retired && s->base.is_jmp != DISAS_TOO_MANY) {
+        gen_helper_pmu_retire(tcg_env);
+    }
     if (use_goto_tb(s, s->pc_curr + diff)) {
         /*
          * For pcrel, the pc must always be up-to-date on entry to
@@ -11075,6 +11079,7 @@ static void aarch64_tr_init_disas_context(DisasContextBase *dcbase,
     dc->max_any_vl = MAX(dc->max_svl, arm_cpu->sve_max_vq * 16);
     dc->pauth_active = EX_TBFLAG_A64(tb_flags, PAUTH_ACTIVE);
     dc->bt = EX_TBFLAG_A64(tb_flags, BT);
+    dc->pmu_retired = EX_TBFLAG_A64(tb_flags, PMU_RETIRED);
     dc->btype = EX_TBFLAG_A64(tb_flags, BTYPE);
     dc->unpriv = EX_TBFLAG_A64(tb_flags, UNPRIV);
     dc->ata[0] = EX_TBFLAG_A64(tb_flags, ATA);
@@ -11265,6 +11270,9 @@ static void aarch64_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
      */
     if (s->btype > 0 && s->base.is_jmp != DISAS_NORETURN) {
         reset_btype(s);
+    }
+    if (s->pmu_retired && s->base.is_jmp != DISAS_NORETURN) {
+        gen_helper_pmu_retire(tcg_env);
     }
 }
 

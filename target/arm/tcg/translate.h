@@ -149,6 +149,7 @@ typedef struct DisasContext {
     bool mte_store_only[2];
     /* True with v8.5-BTI and SCTLR_ELx.BT* set.  */
     bool bt;
+    bool pmu_retired;
     /* True if any CP15 access is trapped by HSTR_EL2 */
     bool hstr_active;
     /* True if memory operations require alignment */

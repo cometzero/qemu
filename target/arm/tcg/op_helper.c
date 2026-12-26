@@ -33,6 +33,11 @@
 #define SIGNBIT (uint32_t)0x80000000
 #define SIGNBIT64 ((uint64_t)1 << 63)
 
+void HELPER(pmu_retire)(CPUARMState *env)
+{
+    pmu_count_mask(env, env->cp15.pmu_retired_mask);
+}
+
 int exception_target_el(CPUARMState *env)
 {
     int target_el = MAX(1, arm_current_el(env));

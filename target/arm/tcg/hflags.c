@@ -688,6 +688,7 @@ TCGTBCPUState arm_get_tb_cpu_state(CPUState *cs)
 
     if (EX_TBFLAG_ANY(flags, AARCH64_STATE)) {
         pc = env->pc;
+        DP_TBFLAG_A64(flags, PMU_RETIRED, env->cp15.pmu_retired_mask != 0);
         if (cpu_isar_feature(aa64_bti, env_archcpu(env))) {
             DP_TBFLAG_A64(flags, BTYPE, env->btype);
         }

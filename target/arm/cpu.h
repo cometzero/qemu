@@ -539,6 +539,7 @@ typedef struct CPUArchState {
         uint64_t c15_ccnt_delta;
         uint64_t c14_pmevcntr[31];
         uint64_t c14_pmevcntr_delta[31];
+        uint32_t pmu_retired_mask; /* Derived from PMU enables and filters */
         uint64_t c14_pmevtyper[31];
         uint64_t pmccfiltr_el0; /* Performance Monitor Filter Register */
         uint64_t vpidr_el2; /* Virtualization Processor ID Register */
@@ -1148,6 +1149,7 @@ struct ArchCPU {
     uint32_t reset_sctlr;
     uint64_t pmceid0;
     uint64_t pmceid1;
+    bool pmu_tcg_events;
     uint64_t mp_affinity; /* MP ID without feature bits */
     /* The elements of this array are the CCSIDR values for each cache,
      * in the order L1DCache, L1ICache, L2DCache, L2ICache, etc.
@@ -1438,6 +1440,7 @@ static inline bool is_a64(const CPUARMState *env)
  */
 void pmu_op_start(CPUARMState *env);
 void pmu_op_finish(CPUARMState *env);
+void pmu_count_mask(CPUARMState *env, uint32_t mask);
 
 /*
  * Called when a PMU counter is due to overflow
@@ -2623,6 +2626,7 @@ FIELD(TBFLAG_A64, MTE_STORE_ONLY, 47, 1)
 FIELD(TBFLAG_A64, MTE0_STORE_ONLY, 48, 1)
 FIELD(TBFLAG_A64, MTX, 49, 2)
 FIELD(TBFLAG_A64, SPE, 51, 1)
+FIELD(TBFLAG_A64, PMU_RETIRED, 52, 1) /* Not cached. */
 
 /*
  * Helpers for using the above. Note that only the A64 accessors use

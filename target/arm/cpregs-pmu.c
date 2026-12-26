@@ -5,6 +5,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/timer.h"
+#include "qemu/main-loop.h"
 #include "exec/icount.h"
 #include "hw/core/irq.h"
 #include "cpu.h"
@@ -93,20 +94,19 @@ static int64_t cycles_ns_per(uint64_t cycles)
 
 static bool instructions_supported(CPUARMState *env)
 {
-    /* Precise instruction counting */
-    return icount_enabled() == ICOUNT_PRECISE;
+    return icount_enabled() == ICOUNT_PRECISE ||
+           env_archcpu(env)->pmu_tcg_events;
 }
 
 static uint64_t instructions_get_count(CPUARMState *env)
 {
-    assert(icount_enabled() == ICOUNT_PRECISE);
-    return (uint64_t)icount_get_raw();
+    /* MTTCG increments per-CPU counter deltas directly. */
+    return icount_enabled() == ICOUNT_PRECISE ? icount_get_raw() : 0;
 }
 
 static int64_t instructions_ns_per(uint64_t icount)
 {
-    assert(icount_enabled() == ICOUNT_PRECISE);
-    return icount_to_ns((int64_t)icount);
+    return icount_enabled() == ICOUNT_PRECISE ? icount_to_ns(icount) : -1;
 }
 #endif
 
@@ -124,13 +124,13 @@ static bool pmuv3p4_events_supported(CPUARMState *env)
 
 static uint64_t zero_event_get_count(CPUARMState *env)
 {
-    /* For events which on QEMU never fire, so their count is always zero */
+    /* No independent time base, including TCG-driven event deltas. */
     return 0;
 }
 
 static int64_t zero_event_ns_per(uint64_t cycles)
 {
-    /* An event which never fires can never overflow */
+    /* No timer-based overflow. */
     return -1;
 }
 
@@ -205,8 +205,8 @@ void pmu_init(ARMCPU *cpu)
         /* We do not currently support events in the 0x40xx range */
         assert(cnt->number <= 0x3f);
 
+        supported_event_map[cnt->number] = i;
         if (cnt->supported(&cpu->env)) {
-            supported_event_map[cnt->number] = i;
             uint64_t event_mask = 1ULL << (cnt->number & 0x1f);
             if (cnt->number & 0x20) {
                 cpu->pmceid1 |= event_mask;
@@ -220,12 +220,13 @@ void pmu_init(ARMCPU *cpu)
 /*
  * Check at runtime whether a PMU event is supported for the current machine
  */
-static bool event_supported(uint16_t number)
+static bool event_supported(CPUARMState *env, uint16_t number)
 {
     if (number > MAX_EVENT_ID) {
         return false;
     }
-    return supported_event_map[number] != UNSUPPORTED_EVENT;
+    return supported_event_map[number] != UNSUPPORTED_EVENT &&
+           pm_events[supported_event_map[number]].supported(env);
 }
 
 static CPAccessResult do_pmreg_access(CPUARMState *env, bool is_pmcr)
@@ -418,7 +419,7 @@ static bool pmu_counter_enabled(CPUARMState *env, uint8_t counter)
          * support
          */
         uint16_t event = filter & PMXEVTYPER_EVTCOUNT;
-        if (!event_supported(event)) {
+        if (!event_supported(env, event)) {
             return false;
         }
     }
@@ -545,7 +546,7 @@ static void pmevcntr_op_start(CPUARMState *env, uint8_t counter)
 
     uint16_t event = env->cp15.c14_pmevtyper[counter] & PMXEVTYPER_EVTCOUNT;
     uint64_t count = 0;
-    if (event_supported(event)) {
+    if (event_supported(env, event)) {
         uint16_t event_idx = supported_event_map[event];
         count = pm_events[event_idx].get_count(env);
     }
@@ -566,6 +567,7 @@ static void pmevcntr_op_start(CPUARMState *env, uint8_t counter)
 
 static void pmevcntr_op_finish(CPUARMState *env, uint8_t counter)
 {
+    env->cp15.pmu_retired_mask &= ~(1u << counter);
     if (pmu_counter_enabled(env, counter)) {
 #ifndef CONFIG_USER_ONLY
         uint16_t event = env->cp15.c14_pmevtyper[counter] & PMXEVTYPER_EVTCOUNT;
@@ -575,6 +577,9 @@ static void pmevcntr_op_finish(CPUARMState *env, uint8_t counter)
 
         if (!pmevcntr_is_64_bit(env, counter)) {
             delta = (uint32_t)delta;
+        }
+        if (event == 0x008 && icount_enabled() != ICOUNT_PRECISE) {
+            env->cp15.pmu_retired_mask |= 1u << counter;
         }
         overflow_in = pm_events[event_idx].ns_per_count(delta);
 
@@ -591,6 +596,23 @@ static void pmevcntr_op_finish(CPUARMState *env, uint8_t counter)
 
         env->cp15.c14_pmevcntr_delta[counter] -=
             env->cp15.c14_pmevcntr[counter];
+    }
+}
+
+/* TCG-driven counters accumulate their events in the negative delta. */
+void pmu_count_mask(CPUARMState *env, uint32_t mask)
+{
+    while (mask) {
+        int i = ctz32(mask);
+        /* The guest count is zero minus the delta in this mode. */
+        uint64_t delta = --env->cp15.c14_pmevcntr_delta[i];
+
+        if ((uint32_t)delta == 0 && (!delta || !pmevcntr_is_64_bit(env, i))) {
+            BQL_LOCK_GUARD();
+            env->cp15.c9_pmovsr |= 1u << i;
+            pmu_update_irq(env);
+        }
+        mask &= mask - 1;
     }
 }
 
@@ -825,7 +847,7 @@ static void pmevtyper_write(CPUARMState *env, const ARMCPRegInfo *ri,
         uint16_t new_event = value & PMXEVTYPER_EVTCOUNT;
         if (old_event != new_event) {
             uint64_t count = 0;
-            if (event_supported(new_event)) {
+            if (event_supported(env, new_event)) {
                 uint16_t event_idx = supported_event_map[new_event];
                 count = pm_events[event_idx].get_count(env);
             }
@@ -881,7 +903,7 @@ static void pmevtyper_rawwrite(CPUARMState *env, const ARMCPRegInfo *ri,
      * has the correct count for its calculation.
      */
     uint16_t event = value & PMXEVTYPER_EVTCOUNT;
-    if (event_supported(event)) {
+    if (event_supported(env, event)) {
         uint16_t event_idx = supported_event_map[event];
         env->cp15.c14_pmevcntr_delta[counter] =
             pm_events[event_idx].get_count(env);

@@ -1362,6 +1362,7 @@ static void aarch64_a720ae_initfn(Object *obj)
     SET_IDREG(isar, ID_AA64ISAR2, t);
 
     cpu->dtb_compatible = "arm,cortex-a720ae";
+    cpu->pmu_tcg_events = true;
     cpu->midr = 0x410FD890;          /* r0p0 */
     set_feature(&cpu->env, ARM_FEATURE_MPIDR_MT);
     define_arm_cp_regs(cpu, cortex_a720ae_dsu_pmu_cp_reginfo);
