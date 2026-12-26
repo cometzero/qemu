@@ -4757,18 +4757,44 @@ static unsigned int selected_ras_error_record(CPUARMState *env)
     return env->cp15.errselr_el1 % RAS_ERROR_RECORD_COUNT;
 }
 
+#ifndef CONFIG_USER_ONLY
+static void ras_uc_expired(void *opaque)
+{
+    ARMCPU *cpu = opaque;
+    unsigned int idx = cpu->ras_uc_record;
+
+    cpu->env.cp15.erxstatus_el1[idx] = ERXSTATUS_V | ERXSTATUS_UE;
+    qemu_set_irq(cpu->ras_uncontainable_interrupt, 1);
+    /* A720AE UC pseudo-fault: AET=UC, asynchronous external abort. */
+    arm_cpu_inject_serror(cpu, 0x211);
+}
+#endif
+
 static void inject_ras_error(CPUARMState *env, unsigned int idx,
                              uint64_t control)
 {
     ARMCPU *cpu = env_archcpu(env);
 
+    if (cpu->ras_uc_timer && cpu->ras_uc_record == idx) {
+        timer_del(cpu->ras_uc_timer);
+    }
     if (!(control & ERXPFGCTL_EN)) {
         return;
     }
 
     if (control & ERXPFGCTL_UC) {
-        env->cp15.erxstatus_el1[idx] = ERXSTATUS_V | ERXSTATUS_UE;
-        set_ras_irq(cpu->ras_uncontainable_interrupt, 1);
+#ifndef CONFIG_USER_ONLY
+        /* Functional 1 GHz countdown for the core RAM pseudo-fault. */
+        uint32_t ticks = env->cp15.erxpfgcdn_el1[idx];
+
+        if (!cpu->ras_uc_timer) {
+            cpu->ras_uc_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                             ras_uc_expired, cpu);
+        }
+        cpu->ras_uc_record = idx;
+        timer_mod(cpu->ras_uc_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + MAX(ticks, 1u));
+#endif
     } else if (control & ERXPFGCTL_DE) {
         env->cp15.erxstatus_el1[idx] = ERXSTATUS_V | ERXSTATUS_DE;
         set_ras_irq(cpu->ras_fault_interrupt, 1);
@@ -8897,6 +8923,7 @@ void arm_log_exception(CPUState *cs)
             [EXCP_UNALIGNED] = "v7M UNALIGNED UsageFault",
             [EXCP_DIVBYZERO] = "v7M DIVBYZERO UsageFault",
             [EXCP_VSERR] = "Virtual SERR",
+            [EXCP_SERROR] = "Physical SError",
             [EXCP_GPC] = "Granule Protection Check",
             [EXCP_NMI] = "NMI",
             [EXCP_VINMI] = "Virtual IRQ NMI",
@@ -9221,6 +9248,7 @@ void arm_do_plugin_vcpu_discon_cb(CPUState *cs, uint64_t from)
     case EXCP_VFIQ:
     case EXCP_VFNMI:
     case EXCP_VSERR:
+    case EXCP_SERROR:
         qemu_plugin_vcpu_interrupt_cb(cs, from);
         break;
     default:
@@ -9778,9 +9806,11 @@ static void arm_cpu_do_interrupt_aarch64(CPUState *cs)
         addr += 0x100;
         break;
     case EXCP_VSERR:
-        addr += 0x180;
         /* Construct the SError syndrome from IDS and ISS fields. */
         env->exception.syndrome = syn_serror(env->cp15.vsesr_el2 & 0x1ffffff);
+        /* fall through */
+    case EXCP_SERROR:
+        addr += 0x180;
         env->cp15.esr_el[new_el] = env->exception.syndrome;
         break;
     default:

@@ -1269,6 +1269,7 @@ static int cpu_post_load(void *opaque, int version_id)
 
     if (tcg_enabled()) {
         arm_rebuild_hflags(env);
+        arm_cpu_update_serror(cpu);
     }
 
     return 0;

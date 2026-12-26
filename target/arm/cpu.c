@@ -170,7 +170,7 @@ static bool arm_cpu_has_work(CPUState *cs)
                            CPU_INTERRUPT_FIQ | CPU_INTERRUPT_HARD
                            | CPU_INTERRUPT_NMI | CPU_INTERRUPT_VINMI | CPU_INTERRUPT_VFNMI
                            | CPU_INTERRUPT_VFIQ | CPU_INTERRUPT_VIRQ | CPU_INTERRUPT_VSERR
-                           | CPU_INTERRUPT_EXITTB)) {
+                           | CPU_INTERRUPT_SERROR | CPU_INTERRUPT_EXITTB)) {
         return true;
     }
 
@@ -385,6 +385,10 @@ static void arm_cpu_reset_hold(Object *obj, ResetType type)
 
 #ifndef CONFIG_USER_ONLY
     qemu_set_irq(cpu->powerdown_wfi, 0);
+    if (cpu->ras_uc_timer) {
+        timer_del(cpu->ras_uc_timer);
+        qemu_set_irq(cpu->ras_uncontainable_interrupt, 0);
+    }
 #endif
     memset(env, 0, offsetof(CPUARMState, end_reset_fields));
 

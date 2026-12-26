@@ -64,6 +64,12 @@ static inline bool arm_excp_unmasked(CPUState *cs, unsigned int excp_idx,
         pstate_unmasked = (!(env->daif & PSTATE_I)) && (!allIntMask);
         break;
 
+    case EXCP_SERROR:
+        pstate_unmasked = !(env->daif & PSTATE_A) ||
+                         (target_el == 3 &&
+                          (env->cp15.scr_el3 & SCR_NMEA));
+        break;
+
     case EXCP_VFIQ:
         if (!(hcr_el2 & HCR_FMO) || (hcr_el2 & HCR_TGE)) {
             /* VFIQs are only taken when hypervized.  */
@@ -180,6 +186,17 @@ bool arm_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
 
     /* The prioritization of interrupts is IMPLEMENTATION DEFINED. */
 
+    if (interrupt_request & CPU_INTERRUPT_SERROR) {
+        excp_idx = EXCP_SERROR;
+        target_el = arm_phys_excp_target_el(cs, excp_idx, cur_el, secure);
+        if (arm_excp_unmasked(cs, excp_idx, target_el,
+                             cur_el, secure, hcr_el2)) {
+            env->exception.syndrome = syn_serror(env->serror.esr);
+            arm_cpu_clear_serror(env_archcpu(env));
+            goto found;
+        }
+    }
+
     if (cpu_isar_feature(aa64_nmi, env_archcpu(env)) &&
         (arm_sctlr(env, cur_el) & SCTLR_NMI)) {
         if (interrupt_request & CPU_INTERRUPT_NMI) {
@@ -273,7 +290,47 @@ bool arm_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
     cs->cc->tcg_ops->do_interrupt(cs);
     return true;
 }
+
+bool arm_cpu_serror_is_unmasked(ARMCPU *cpu)
+{
+    CPUARMState *env = &cpu->env;
+    unsigned int cur_el = arm_current_el(env);
+    bool secure = arm_is_secure(env);
+    unsigned int target_el = arm_phys_excp_target_el(CPU(cpu), EXCP_SERROR,
+                                                    cur_el, secure);
+
+    return arm_excp_unmasked(CPU(cpu), EXCP_SERROR, target_el, cur_el,
+                            secure, arm_hcr_el2_eff(env));
+}
 #endif /* CONFIG_TCG */
+
+void arm_cpu_update_serror(ARMCPU *cpu)
+{
+    if (cpu->env.serror.pending) {
+        cpu_interrupt(CPU(cpu), CPU_INTERRUPT_SERROR);
+    } else {
+        cpu_reset_interrupt(CPU(cpu), CPU_INTERRUPT_SERROR);
+    }
+}
+
+void arm_cpu_inject_serror(ARMCPU *cpu, uint64_t iss)
+{
+    /* Coalesce repeated reports while retaining the first syndrome. */
+    if (!cpu->env.serror.pending) {
+        cpu->env.serror.esr = iss & 0x1ffffff;
+        cpu->env.serror.has_esr = true;
+        cpu->env.serror.pending = true;
+    }
+    arm_cpu_update_serror(cpu);
+}
+
+void arm_cpu_clear_serror(ARMCPU *cpu)
+{
+    cpu->env.serror.pending = false;
+    cpu->env.serror.has_esr = false;
+    cpu->env.serror.esr = 0;
+    arm_cpu_update_serror(cpu);
+}
 
 void arm_cpu_update_virq(ARMCPU *cpu)
 {
@@ -379,4 +436,3 @@ void arm_cpu_update_vserr(ARMCPU *cpu)
         }
     }
 }
-
