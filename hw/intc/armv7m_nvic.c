@@ -15,6 +15,7 @@
 #include "hw/core/sysbus.h"
 #include "migration/vmstate.h"
 #include "qemu/timer.h"
+#include "qemu/host-utils.h"
 #include "hw/intc/armv7m_nvic.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
@@ -1567,6 +1568,11 @@ static uint32_t nvic_readl(NVICState *s, uint32_t offset, MemTxAttrs attrs)
         return cpu->isar.mvfr1;
     case 0xf48: /* MVFR2 */
         return cpu->isar.mvfr2;
+    case 0xf90: /* Cortex-M7 ITCMCR: fixed, enabled board mapping */
+        if (!s->itcm_size) {
+            goto bad_offset;
+        }
+        return ((ctz32(s->itcm_size) - 9) << 3) | 1;
     default:
     bad_offset:
         qemu_log_mask(LOG_GUEST_ERROR, "NVIC: Bad read offset 0x%x\n", offset);
@@ -2187,6 +2193,11 @@ static void nvic_writel(NVICState *s, uint32_t offset, uint32_t value,
     case 0xf78: /* BPIALL */
         /* Cache and branch predictor maintenance: for QEMU these always NOP */
         break;
+    case 0xf90: /* ITCMCR: board provides a permanently enabled ITCM */
+        if (!s->itcm_size || (value & 7) != 1) {
+            goto bad_offset;
+        }
+        break;
     default:
     bad_offset:
         qemu_log_mask(LOG_GUEST_ERROR,
@@ -2616,6 +2627,7 @@ static const VMStateDescription vmstate_nvic = {
 static const Property props_nvic[] = {
     /* Number of external IRQ lines (so excluding the 16 internal exceptions) */
     DEFINE_PROP_UINT32("num-irq", NVICState, num_irq, 64),
+    DEFINE_PROP_UINT32("itcm-size", NVICState, itcm_size, 0),
     /*
      * Number of the maximum priority bits that can be used. 0 means
      * to use a reasonable default.
@@ -2725,6 +2737,15 @@ static void armv7m_nvic_realize(DeviceState *dev, Error **errp)
 
     if (s->num_irq > NVIC_MAX_IRQ) {
         error_setg(errp, "num-irq %d exceeds NVIC maximum", s->num_irq);
+        return;
+    }
+
+    if (s->itcm_size &&
+        (!object_dynamic_cast(OBJECT(s->cpu), ARM_CPU_TYPE_NAME("cortex-m7")) ||
+         !is_power_of_2(s->itcm_size) ||
+         s->itcm_size < 4096 || s->itcm_size > (16U << 20))) {
+        error_setg(errp, "itcm-size requires Cortex-M7 and a power of two "
+                   "between 4 KiB and 16 MiB");
         return;
     }
 

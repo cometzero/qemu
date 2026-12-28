@@ -79,6 +79,7 @@ struct NVICState {
     MemoryRegion sysregmem;
 
     uint32_t num_irq;
+    uint32_t itcm_size; /* Bytes of statically mapped Cortex-M7 ITCM */
     qemu_irq excpout;
     qemu_irq sysresetreq;
 };
