@@ -29,6 +29,7 @@
 #include "qapi/error.h"
 #include "system/runstate.h"
 #include "exec/cpu-interrupt.h"
+#include "exec/tb-flush.h"
 #include "accel/tcg/cpu-loop.h"
 
 #include "cpu.h"
@@ -37,6 +38,7 @@
 
 static __thread bool is_registered;
 static __thread bool cpu_in_io;
+static bool system_reset_pending;
 
 void libqemu_cpu_loop(Object *obj)
 {
@@ -147,7 +149,19 @@ void libqemu_cpu_reset(Object *obj, bool reset)
     if (reset) {
         cpu_pause(cpu);
         cpu_reset(cpu);
-    } else if (cpu_in_exclusive_context(cpu) || qemu_cpu_is_self(cpu)) {
+        return;
+    }
+
+    /*
+     * A peer may replace shared firmware during a system reset. Queue one
+     * flush on the first vCPU released, never on ordinary CPU idle wakes.
+     * The export runs on the I/O thread, outside the vCPU work context.
+     */
+    if (qatomic_xchg(&system_reset_pending, false)) {
+        queue_tb_flush(cpu);
+    }
+
+    if (cpu_in_exclusive_context(cpu) || qemu_cpu_is_self(cpu)) {
         /*
          * A target-vCPU callback or async_safe_run_on_cpu() exclusive work
          * item returns directly to the CPU event loop.  Kicking the CPU via
@@ -170,6 +184,7 @@ void libqemu_cpu_reset(Object *obj, bool reset)
 
 void libqemu_system_reset(void)
 {
+    qatomic_set(&system_reset_pending, true);
     qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
 }
 
