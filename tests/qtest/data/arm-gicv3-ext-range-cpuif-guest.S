@@ -37,6 +37,12 @@ at_el1:
     msr ICC_IGRPEN1_EL1, x0
     mrs x9, MPIDR_EL1
     and x9, x9, #0xff
+    // The CPU interface is quiescent at reset, including on secondary PEs.
+    movz x10, #0x80a, lsl #16
+    add x10, x10, x9, lsl #17
+    str wzr, [x10, #0x14]
+1:  ldr w11, [x10, #0x14]
+    tbnz w11, #2, 1b
     movz x8, #0x4060, lsl #16
     cbnz x9, mark_ready
     ldr x0, [x8, #0x170]

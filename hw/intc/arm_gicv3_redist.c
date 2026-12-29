@@ -538,6 +538,15 @@ static uint32_t gic720ae_power(GICv3CPUState *cs, hwaddr reg, bool write,
     return cs->gicr_flushr | (busy ? 2 : 0) | (now < cs->gicr_flush_until);
 }
 
+static uint32_t gicr_dpg_mask(GICv3CPUState *cs, MemTxAttrs attrs)
+{
+    if (cs->gic->gicd_ctlr & GICD_CTLR_DS) {
+        return GICR_CTLR_DPG0 | GICR_CTLR_DPG1NS;
+    }
+    return GICR_CTLR_DPG1NS |
+        (attrs.secure ? GICR_CTLR_DPG0 | GICR_CTLR_DPG1S : 0);
+}
+
 static MemTxResult gicr_readl(GICv3CPUState *cs, hwaddr offset,
                               uint64_t *data, MemTxAttrs attrs)
 {
@@ -546,7 +555,8 @@ static MemTxResult gicr_readl(GICv3CPUState *cs, hwaddr offset,
         *data = cs->gic->multi_view && attrs.secure ? cs->gicr_viewr : 0;
         return MEMTX_OK;
     case GICR_CTLR:
-        *data = cs->gicr_ctlr;
+        *data = cs->gicr_ctlr & (~(GICR_CTLR_DPG0 | GICR_CTLR_DPG1NS |
+                                  GICR_CTLR_DPG1S) | gicr_dpg_mask(cs, attrs));
         return MEMTX_OK;
     case GICR_SYNCR:
         if (!cs->gic->gic720ae) {
@@ -801,11 +811,15 @@ static MemTxResult gicr_writel(GICv3CPUState *cs, hwaddr offset,
         }
         return MEMTX_OK;
     case GICR_CTLR:
-        /* For our implementation, GICR_TYPER.DPGS is 0 and so all
-         * the DPG bits are RAZ/WI. We don't do anything asynchronously,
-         * so UWP and RWP are RAZ/WI. GICR_TYPER.LPIS is 1 (we
-         * implement LPIs) so Enable_LPIs is programmable.
-         */
+        if (cs->gic->gic720ae) {
+            uint32_t mask = gicr_dpg_mask(cs, attrs);
+            uint32_t ctlr = (cs->gicr_ctlr & ~mask) | (value & mask);
+
+            if (ctlr != cs->gicr_ctlr) {
+                cs->gicr_ctlr = ctlr;
+                gicv3_full_update(cs->gic);
+            }
+        }
         if ((cs->gicr_typer & GICR_TYPER_PLPIS) &&
             (!cs->gic->multi_view || cs->gicr_viewr == 1)) {
             if (value & GICR_CTLR_ENABLE_LPIS) {

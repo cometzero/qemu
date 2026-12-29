@@ -398,6 +398,9 @@ static void gicv3_update_noirqset(GICv3State *s, int start, int len)
         if (!(pend & (1 << (i & 0x1f)))) {
             continue;
         }
+        if (s->gic720ae && extract64(s->gicd_irouter[i], 31, 1)) {
+            gicv3_cache_target_cpustate(s, i);
+        }
         cs = s->gicd_irouter_target[i];
         if (!cs) {
             /* Interrupts targeting no implemented CPU should remain pending
@@ -456,6 +459,9 @@ static void gicv3_espi_update_noirqset(GICv3State *s)
         }
         if (!(pending & BIT(i & 0x1f))) {
             continue;
+        }
+        if (s->gic720ae && extract64(s->espi_irouter[i], 31, 1)) {
+            gicv3_cache_espi_target_cpustate(s, i);
         }
         cs = s->espi_irouter_target[i];
         if (!cs) {

@@ -568,7 +568,7 @@ static bool gicd_readl(GICv3State *s, hwaddr offset,
     case GICD_TYPER:
     {
         /* For this implementation:
-         * No1N == 1 (1-of-N SPI interrupts not supported)
+         * No1N is clear on GIC-720AE
          * A3V == 1 (non-zero values of Affinity level 3 supported)
          * IDbits == 0xf (we support 16-bit interrupt identifiers)
          * DVIS == 1 (Direct virtual LPI injection supported) if GICv4
@@ -596,7 +596,8 @@ static bool gicd_readl(GICv3State *s, hwaddr offset,
             espi = GICD_TYPER_ESPI |
                 ((s->num_espi / 32 - 1) << GICD_TYPER_ESPI_RANGE_SHIFT);
         }
-        *data = espi | (1 << 25) | (1 << 24) | (dvis << 18) |
+        *data = espi | (s->gic720ae ? 0 : (1u << 25)) |
+            (1 << 24) | (dvis << 18) |
             (sec_extn << 10) |
             (s->nmi_support << GICD_TYPER_NMI_SHIFT) |
             (s->lpi_enable << GICD_TYPER_LPIS_SHIFT) |

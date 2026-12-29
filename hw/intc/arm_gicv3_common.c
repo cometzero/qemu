@@ -552,7 +552,7 @@ static void arm_gicv3_common_realize(DeviceState *dev, Error **errp)
          *  Top 32 bits are the affinity value of the associated CPU
          *  CommonLPIAff == 01 (redistributors with same Aff3 share LPI table)
          *  Processor_Number == CPU index starting from 0
-         *  DPGS == 0 (GICR_CTLR.DPG* not supported)
+         *  DPGS is supported on GIC-720AE
          *  Last == 1 if this is the last redistributor in a series of
          *            contiguous redistributor pages
          *  DirectLPI, Dirty and RVPEID are Apollo opt-in GICv4.1 features.
@@ -567,7 +567,7 @@ static void arm_gicv3_common_realize(DeviceState *dev, Error **errp)
         cpu_affid = ((cpu_affid & 0xFF00000000ULL) >> 8) |
                      (cpu_affid & 0xFFFFFF);
         s->cpu[i].gicr_typer = (cpu_affid << 32) |
-            (1 << 24) |
+            (s->gic720ae ? GICR_TYPER_DPGS : (1 << 24)) |
             (i << 8);
         s->cpu[i].gicr_typer = deposit64(s->cpu[i].gicr_typer, 27, 5,
                                          s->num_eppi / 32);

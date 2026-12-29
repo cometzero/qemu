@@ -902,6 +902,21 @@ static inline GICv3CPUState *gicv3_spi_target(GICv3State *s, int irq,
         /* For IRM, choose a deterministic eligible PE in the owner view.
          * Fixed-affinity routing never falls back across views.
          */
+        if (s->gic720ae && extract64(route, 31, 1)) {
+            static const uint32_t dpg[] = {
+                [GICV3_G0] = GICR_CTLR_DPG0,
+                [GICV3_G1] = GICR_CTLR_DPG1S,
+                [GICV3_G1NS] = GICR_CTLR_DPG1NS,
+            };
+            int group = gicv3_irq_group(s, &s->cpu[i], irq);
+
+            if ((s->cpu[i].gicr_waker & GICR_WAKER_ProcessorSleep) ||
+                (s->cpu[i].gicr_ctlr & dpg[group])) {
+                continue;
+            }
+            cs = &s->cpu[i];
+            break;
+        }
         if ((s->multi_view && extract64(route, 31, 1)) ||
             s->cpu[i].gicr_typer >> 32 == tgtaff) {
             cs = &s->cpu[i];
