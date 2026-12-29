@@ -224,12 +224,16 @@ static void test_extended_full_state_round_trip(void)
     g_autofree char *uri = g_strdup_printf("unix:%s", socket);
     g_autofree char *incoming = g_strdup_printf(
         "-smp 2 -global arm-gicv3.num-espi=1024 "
-        "-global arm-gicv3.num-eppi=64 -incoming %s", uri);
+        "-global arm-gicv3.gic720ae=on -global arm-gicv3.num-eppi=64 "
+        "-incoming %s", uri);
     const char *source_args =
         "-smp 2 -global arm-gicv3.num-espi=1024 "
-        "-global arm-gicv3.num-eppi=64";
+        "-global arm-gicv3.gic720ae=on -global arm-gicv3.num-eppi=64";
     QTestState *source = gicv3_qtest_start(source_args);
     QTestState *destination = gicv3_qtest_start(incoming);
+
+    qtest_writel(source, GICR_BASE + GICR_FLUSHR, 0x00123450);
+    qtest_writel(source, GICR_BASE + GICR_PWRR, GICR_PWRR_RDPD);
 
     /* When: the full parent VMState migrates with ESPI and EPPI present. */
     qtest_qmp_assert_success(source,
@@ -242,6 +246,10 @@ static void test_extended_full_state_round_trip(void)
         destination, "{ 'execute': 'query-status' }");
 
     g_assert_cmpstr(qdict_get_str(status, "status"), ==, "running");
+    g_assert_cmphex(qtest_readl(destination, GICR_BASE + GICR_PWRR),
+                    ==, GICR_PWRR_RDPD);
+    g_assert_cmphex(qtest_readl(destination, GICR_BASE + GICR_FLUSHR),
+                    ==, 0x00123450);
     qobject_unref(status);
     qtest_quit(source);
     qtest_quit(destination);

@@ -151,6 +151,10 @@ struct GICv3CPUState {
     uint32_t gicr_viewr; /* externally owned multi-view configuration */
     uint32_t gicr_statusr[2];
     uint32_t gicr_waker;
+    bool gicr_powerdown;
+    uint32_t gicr_flushr;
+    int64_t gicr_flush_until;
+    int64_t gicr_waker_until;
     uint64_t gicr_propbaser;
     uint64_t gicr_pendbaser;
     /* SGI_base page registers */

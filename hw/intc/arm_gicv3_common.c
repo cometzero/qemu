@@ -202,6 +202,25 @@ static const VMStateDescription vmstate_gicv3_cpu_multiview = {
     }
 };
 
+static bool gic720ae_cpu_needed(void *opaque)
+{
+    return ((GICv3CPUState *)opaque)->gic->gic720ae;
+}
+
+static const VMStateDescription vmstate_gic720ae_cpu = {
+    .name = "arm_gicv3_cpu/gic720ae",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = gic720ae_cpu_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(gicr_powerdown, GICv3CPUState),
+        VMSTATE_UINT32(gicr_flushr, GICv3CPUState),
+        VMSTATE_INT64(gicr_flush_until, GICv3CPUState),
+        VMSTATE_INT64(gicr_waker_until, GICv3CPUState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_gicv3_cpu = {
     .name = "arm_gicv3_cpu",
     .version_id = 1,
@@ -236,6 +255,7 @@ static const VMStateDescription vmstate_gicv3_cpu = {
         &vmstate_gicv3_gicv4,
         &vmstate_gicv3_cpu_nmi,
         &vmstate_gicv3_cpu_multiview,
+        &vmstate_gic720ae_cpu,
         NULL
     }
 };
@@ -599,6 +619,13 @@ static void arm_gicv3_common_reset_hold(Object *obj, ResetType type)
         cs->gicr_statusr[GICV3_S] = 0;
         cs->gicr_statusr[GICV3_NS] = 0;
         cs->gicr_waker = GICR_WAKER_ProcessorSleep | GICR_WAKER_ChildrenAsleep;
+        /* View0 powers up and assigns the RD before the AP reset. */
+        if (!s->multi_view || !cs->gicr_viewr) {
+            cs->gicr_powerdown = s->gic720ae && s->security_extn;
+            cs->gicr_flushr = 0x3c1dfff0; /* GSPV enabled, default timeouts */
+        }
+        cs->gicr_flush_until = 0;
+        cs->gicr_waker_until = 0;
         cs->gicr_propbaser = 0;
         cs->gicr_pendbaser = 0;
         cs->gicr_vpropbaser = 0;

@@ -106,6 +106,14 @@
 #define GICR_TYPER            0x0008
 #define GICR_STATUSR          0x0010
 #define GICR_WAKER            0x0014
+#define GICR_PWRR             0x0024
+#define GICR_FLUSHR           0x0030
+#define GICR_PWRR_RDPD        (1u << 0)
+#define GICR_PWRR_RDAG        (1u << 1)
+#define GICR_PWRR_RDGPD       (1u << 2)
+#define GICR_PWRR_RDGPO       (1u << 3)
+#define GICR_WAKER_SLEEP      (1u << 0)
+#define GICR_WAKER_QUIESCENT  (1u << 31)
 #define GICR_SETLPIR          0x0040
 #define GICR_CLRLPIR          0x0048
 #define GICR_PROPBASER        0x0070

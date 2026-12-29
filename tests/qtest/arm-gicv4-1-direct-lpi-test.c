@@ -243,6 +243,38 @@ static void test_720ae_invalidate(void)
     qtest_quit(qts);
 }
 
+static void test_720ae_power(void)
+{
+    QTestState *qts = qtest_init(
+        "-machine virt,gic-version=4,virtualization=on,its=on "
+        "-global arm-gicv3.gic720ae=on -smp 2 -m 64M -nodefaults");
+    const uint64_t waker = GICR_BASE + 0x14;
+    const uint64_t pwrr = GICR_BASE + 0x24;
+    const uint64_t flushr = GICR_BASE + 0x30;
+
+    qtest_writel(qts, waker, 0);
+    qtest_clock_step(qts, 1);
+    g_assert_cmphex(qtest_readl(qts, waker), ==, 0);
+    qtest_writel(qts, pwrr + GICR_STRIDE, 3); /* One PE awake. */
+    g_assert_cmphex(qtest_readl(qts, pwrr + GICR_STRIDE), ==, 0x100);
+    qtest_writel(qts, waker, 3);
+    g_assert_cmphex(qtest_readl(qts, waker), ==, 3);
+    qtest_clock_step(qts, 1);
+    g_assert_cmphex(qtest_readl(qts, waker), ==, 0x80000007);
+    qtest_writel(qts, flushr, 1);
+    g_assert_cmphex(qtest_readl(qts, flushr), ==, 3);
+    g_assert_cmphex(qtest_readl(qts, flushr + GICR_STRIDE), ==, 2);
+    qtest_clock_step(qts, 1);
+    g_assert_cmphex(qtest_readl(qts, flushr), ==, 0);
+    qtest_writel(qts, pwrr, 3);
+    g_assert_cmphex(qtest_readl(qts, pwrr + GICR_STRIDE), ==, 0x10d);
+    qtest_writel(qts, pwrr, 0);
+    g_assert_cmphex(qtest_readl(qts, pwrr + GICR_STRIDE), ==, 0x101);
+    qtest_writel(qts, pwrr, 2);
+    g_assert_cmphex(qtest_readl(qts, pwrr + GICR_STRIDE), ==, 0x100);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -260,5 +292,6 @@ int main(int argc, char **argv)
                    test_subfeature_without_gicv4_1_fails_realize);
     qtest_add_func("/arm-gicv4-1-direct-lpi/720ae-invalidate",
                    test_720ae_invalidate);
+    qtest_add_func("/arm-gicv4-1-direct-lpi/720ae-power", test_720ae_power);
     return g_test_run();
 }

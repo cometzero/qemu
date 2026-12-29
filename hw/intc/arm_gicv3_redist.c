@@ -11,6 +11,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
+#include "qemu/timer.h"
 #include "trace.h"
 #include "gicv3_internal.h"
 
@@ -483,6 +484,60 @@ static MemTxResult gicr_writeb(GICv3CPUState *cs, hwaddr offset,
     }
 }
 
+/* Cfg2 has four PEs per AP cluster and separate GICs for SI CL0/CL1. */
+static uint32_t gic720ae_power(GICv3CPUState *cs, hwaddr reg, bool write,
+                               uint32_t value, MemTxAttrs attrs)
+{
+    GICv3State *s = cs->gic;
+    unsigned id = cs - s->cpu;
+    unsigned first = id & ~3u;
+    unsigned end = MIN(first + 4, s->num_cpu);
+    bool all_down = true, all_asleep = true, busy = false;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (!attrs.secure && !(s->gicd_ctlr & GICD_CTLR_DS)) {
+        return 0;
+    }
+    for (unsigned i = first; i < end; i++) {
+        GICv3CPUState *pe = &s->cpu[i];
+
+        all_down &= pe->gicr_powerdown;
+        all_asleep &= !!(pe->gicr_waker & GICR_WAKER_ProcessorSleep);
+        busy |= now < pe->gicr_flush_until;
+    }
+    if (reg == GICR_PWRR) {
+        bool down = value & GICR_PWRR_RDPD;
+        bool group = value & GICR_PWRR_RDAG;
+
+        if (write && (!down || (group ? all_asleep :
+                               (cs->gicr_waker & GICR_WAKER_ProcessorSleep)))) {
+            for (unsigned i = first; i < end; i++) {
+                if (group || i == id) {
+                    s->cpu[i].gicr_powerdown = down;
+                }
+            }
+        }
+        return ((id / 4) << 15) | ((id % 4) << 8) | cs->gicr_powerdown |
+            (all_down ? GICR_PWRR_RDGPD | GICR_PWRR_RDGPO : 0);
+    }
+
+    /* No interconnect pipeline: complete a flush on the next virtual tick. */
+    if (write) {
+        uint32_t mask = 0x00fffff0u | (all_asleep ? 0x3c000000u : 0);
+
+        for (unsigned i = first; i < end; i++) {
+            uint32_t *cfg = &s->cpu[i].gicr_flushr;
+
+            *cfg = (*cfg & ~mask) | (value & mask);
+        }
+        if (value & 1) {
+            cs->gicr_flush_until = now + 1;
+            gicv3_redist_inv_lpi(cs, 0);
+        }
+    }
+    return cs->gicr_flushr | (busy ? 2 : 0) | (now < cs->gicr_flush_until);
+}
+
 static MemTxResult gicr_readl(GICv3CPUState *cs, hwaddr offset,
                               uint64_t *data, MemTxAttrs attrs)
 {
@@ -516,7 +571,29 @@ static MemTxResult gicr_readl(GICv3CPUState *cs, hwaddr offset,
          */
         *data = 0;
         return MEMTX_OK;
+    case GICR_PWRR:
+    case GICR_FLUSHR:
+        if (!cs->gic->gic720ae) {
+            return MEMTX_ERROR;
+        }
+        *data = gic720ae_power(cs, offset, false, 0, attrs);
+        return MEMTX_OK;
     case GICR_WAKER:
+        if (cs->gic->gic720ae) {
+            if (!attrs.secure && !(cs->gic->gicd_ctlr & GICD_CTLR_DS)) {
+                *data = 0;
+                return MEMTX_OK;
+            }
+            if (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= cs->gicr_waker_until) {
+                cs->gicr_waker &= ~GICR_WAKER_ChildrenAsleep;
+                if (cs->gicr_waker & GICR_WAKER_ProcessorSleep) {
+                    cs->gicr_waker |= GICR_WAKER_ChildrenAsleep;
+                }
+                if (cs->gicr_waker & GICR_WAKER_SLEEP) {
+                    cs->gicr_waker |= GICR_WAKER_QUIESCENT;
+                }
+            }
+        }
         *data = cs->gicr_waker;
         return MEMTX_OK;
     case GICR_PROPBASER:
@@ -750,24 +827,32 @@ static MemTxResult gicr_writel(GICv3CPUState *cs, hwaddr offset,
     case GICR_CLRLPIR:
         gicr_write_lpir(cs, value, 0);
         return MEMTX_OK;
-    case GICR_WAKER:
-        /* Only the ProcessorSleep bit is writable. When the guest sets
-         * it, it requests that we transition the channel between the
-         * redistributor and the cpu interface to quiescent, and that
-         * we set the ChildrenAsleep bit once the interface has reached the
-         * quiescent state.
-         * Setting the ProcessorSleep to 0 reverses the quiescing, and
-         * ChildrenAsleep is cleared once the transition is complete.
-         * Since our interface is not asynchronous, we complete these
-         * transitions instantaneously, so we set ChildrenAsleep to the
-         * same value as ProcessorSleep here.
-         */
-        value &= GICR_WAKER_ProcessorSleep;
-        if (value & GICR_WAKER_ProcessorSleep) {
-            value |= GICR_WAKER_ChildrenAsleep;
+    case GICR_PWRR:
+    case GICR_FLUSHR:
+        if (!cs->gic->gic720ae) {
+            return MEMTX_ERROR;
         }
-        cs->gicr_waker = value;
-        gicv3_redist_update(cs);
+        gic720ae_power(cs, offset, true, value, attrs);
+        return MEMTX_OK;
+    case GICR_WAKER:
+        if (cs->gic->gic720ae) {
+            if ((!attrs.secure && !(cs->gic->gicd_ctlr & GICD_CTLR_DS)) ||
+                cs->gicr_powerdown) {
+                return MEMTX_OK;
+            }
+            cs->gicr_waker = (value & (GICR_WAKER_ProcessorSleep |
+                                      GICR_WAKER_SLEEP)) |
+                (cs->gicr_waker & GICR_WAKER_ChildrenAsleep);
+            cs->gicr_waker_until = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1;
+            if (value & GICR_WAKER_SLEEP) {
+                gicv3_redist_update_lpi_only(cs);
+            }
+            gicv3_full_update(cs->gic);
+        } else {
+            cs->gicr_waker = (value & GICR_WAKER_ProcessorSleep) ?
+                GICR_WAKER_ProcessorSleep | GICR_WAKER_ChildrenAsleep : 0;
+            gicv3_redist_update(cs);
+        }
         return MEMTX_OK;
     case GICR_PROPBASER:
         cs->gicr_propbaser = deposit64(cs->gicr_propbaser, 0, 32, value);
