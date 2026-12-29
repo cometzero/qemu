@@ -10,6 +10,7 @@
 
 #define GITS_BASE                  0x08080000
 #define GITS_CTLR                  0x0000
+#define GITS_IIDR                  0x0004
 #define GITS_TYPER                 0x0008
 #define GITS_CBASER                0x0080
 #define GITS_CWRITER               0x0088
@@ -17,6 +18,9 @@
 #define GITS_BASER                 0x0100
 #define GITS_TRANSLATER            0x10040
 #define GICR_BASE(cpu)             (0x080a0000 + (cpu) * 0x40000)
+#define GICR_CTLR                  0x0000
+#define GICR_PROPBASER             0x0070
+#define GICR_PENDBASER             0x0078
 #define GICR_VLPI_BASE(cpu)        (GICR_BASE(cpu) + 0x20000)
 #define GICR_VPROPBASER            0x0070
 #define GICR_VPENDBASER            0x0078
@@ -28,6 +32,11 @@
 #define ITT_ADDR                   0x40400000
 #define VPT_ADDR                   0x40500000
 #define VCONF_ADDR                 0x40600000
+#define DEVICE_L2_FIRST            0x40700000
+#define DEVICE_L2_LAST             0x40800000
+#define PROP_ADDR                  0x40900000
+#define PEND_ADDR                  0x40a00000
+#define EMPTY_DEVICE_TABLE         0x40b00000
 #define GUEST_RAM_END              0x44000000
 #define TEST_VPEID                 0x42
 #define TEST_VINTID                8192
@@ -177,6 +186,8 @@ static void test_typer_and_entry_sizes(void)
     QTestState *qts = start_qtest(true, NULL);
     uint64_t typer = qtest_readq(qts, GITS_BASE + GITS_TYPER);
 
+    g_assert_cmphex(typer, ==, 0x033f0001efb3ULL);
+    g_assert_cmphex(qtest_readl(qts, GITS_BASE + GITS_IIDR), ==, 0x43b);
     g_assert_cmphex(typer & GITS_TYPER_VMAPP, ==, GITS_TYPER_VMAPP);
     g_assert_cmpuint((typer >> GITS_TYPER_SVPET_SHIFT) & 3, ==, 1);
     g_assert_cmpuint(((qtest_readq(qts, GITS_BASE + GITS_BASER + 8) >>
@@ -186,6 +197,111 @@ static void test_typer_and_entry_sizes(void)
     configure_its(qts, true);
     submit(qts, 0, 0x09, 0, BIT_ULL(63) | BIT_ULL(16), 0);
     g_assert_cmphex(qtest_readw(qts, COLLECTION_TABLE_ADDR), ==, 3);
+    qtest_quit(qts);
+}
+
+static void test_gic720ae_physical_ite(void)
+{
+    QTestState *qts = start_qtest(true, "-global arm-gicv3.gic720ae=on");
+    const uint64_t last = 0xfffffULL << 32;
+    const uint64_t valid = BIT_ULL(63);
+    const uint32_t pending = PEND_ADDR + TEST_VINTID / 8;
+    const uint32_t guard = 0x12345678;
+    uint32_t first_ite;
+
+    g_assert_cmphex(qtest_readl(qts, GITS_BASE + GITS_IIDR), ==, 0x0702143b);
+    g_assert_cmphex(qtest_readq(qts, GITS_BASE + GITS_TYPER), ==,
+                    0x4b3700026f33ULL);
+
+    /* 64 KiB second-level pages, 8192 eight-byte DTEs each. */
+    qtest_writeq(qts, DEVICE_TABLE_ADDR, valid | DEVICE_L2_FIRST);
+    qtest_writeq(qts, DEVICE_TABLE_ADDR + 127 * 8, valid | DEVICE_L2_LAST);
+    qtest_writeq(qts, DEVICE_TABLE_ADDR + 128 * 8, valid | DEVICE_L2_FIRST);
+    qtest_writeq(qts, GITS_BASE + GITS_BASER, BIT_ULL(62) | (2 << 8));
+    configure_its(qts, true);
+    qtest_writew(qts, PROP_ADDR, 0x2121);
+    qtest_writeq(qts, GICR_BASE(1) + GICR_PROPBASER, PROP_ADDR | 13);
+    qtest_writeq(qts, GICR_BASE(1) + GICR_PENDBASER, PEND_ADDR);
+    qtest_writel(qts, GICR_BASE(1) + GICR_CTLR, 1);
+
+    /* Check both bounds before putting DeviceID 0 on the same ITT. */
+    submit(qts, 0, 0x08 | BIT_ULL(52), 0, valid | ITT_ADDR, 0);
+    g_assert_cmphex(qtest_readq(qts, DEVICE_L2_FIRST), ==, 0);
+    submit(qts, 1, 0x08 | last, 0, valid | ITT_ADDR, 0);
+    g_assert_cmphex(qtest_readq(qts, DEVICE_L2_LAST + 65536 - 8), !=, 0);
+    submit(qts, 2, 0x08, 0, valid | ITT_ADDR, 0);
+    submit(qts, 3, 0x09, 0, valid | BIT_ULL(16) | 255, 0);
+    submit(qts, 4, 0x09, 0, valid | BIT_ULL(16) | 256, 0);
+    g_assert_cmphex(qtest_readw(qts, COLLECTION_TABLE_ADDR + 255 * 2), ==, 3);
+    g_assert_cmphex(qtest_readw(qts, COLLECTION_TABLE_ADDR + 256 * 2), ==, 0);
+
+    qtest_writel(qts, ITT_ADDR + 8, guard);
+    submit(qts, 5, 0x0a, (uint64_t)TEST_VINTID << 32, 255, 0);
+    first_ite = qtest_readl(qts, ITT_ADDR);
+    g_assert_cmphex(first_ite, !=, 0);
+    submit(qts, 6, 0x0a | last, ((uint64_t)(TEST_VINTID + 1) << 32) | 1,
+           255, 0);
+    g_assert_cmphex(qtest_readl(qts, ITT_ADDR), ==, first_ite);
+    g_assert_cmphex(qtest_readl(qts, ITT_ADDR + 4), !=, 0);
+    g_assert_cmphex(qtest_readl(qts, ITT_ADDR + 8), ==, guard);
+
+    /* PCI requester ID zero via TRANSLATER, then the full 20 bits via INT. */
+    qtest_writel(qts, GITS_BASE + GITS_TRANSLATER, 0);
+    g_assert_cmphex(qtest_readb(qts, pending), ==, 1);
+    submit(qts, 7, 0x03 | last, 1, 0, 0);
+    g_assert_cmphex(qtest_readb(qts, pending), ==, 3);
+    submit(qts, 8, 0x0f | last, 1, 0, 0);
+    g_assert_cmphex(qtest_readb(qts, pending), ==, 1);
+    g_assert_cmphex(qtest_readl(qts, ITT_ADDR + 4), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, ITT_ADDR + 8), ==, guard);
+    submit(qts, 9, 0x04, 0, 0, 0);
+    g_assert_cmphex(qtest_readb(qts, pending), ==, 0);
+
+    /* INV: a BASER change must not leave a usable old device mapping. */
+    qtest_writel(qts, GITS_BASE + GITS_CTLR, 0);
+    set_baser(qts, 0, EMPTY_DEVICE_TABLE, true);
+    qtest_writel(qts, GITS_BASE + GITS_CTLR, 1);
+    qtest_writel(qts, GITS_BASE + GITS_TRANSLATER, 0);
+    g_assert_cmphex(qtest_readb(qts, pending), ==, 0);
+    qtest_quit(qts);
+}
+
+static void test_gic720ae_virtual_ite(void)
+{
+    QTestState *qts = start_qtest(true, "-global arm-gicv3.gic720ae=on");
+    const uint64_t addr = VPE_TABLE_ADDR + TEST_VPEID * 8;
+    const uint64_t guard = 0x123456789abcdef0ULL;
+    uint64_t old_vte;
+
+    g_assert_cmpuint(vpe_table_entries(qts), ==, 65536 / 8);
+    configure_its(qts, true);
+    qtest_writeq(qts, addr + 8, guard);
+    qtest_writel(qts, ITT_ADDR + 4, 0xabcdef01);
+    /* Out-of-map VMAPP must not alias the low 36 bits, even for PTZ. */
+    qtest_writeb(qts, VPT_ADDR, 0x55);
+    submit(qts, 0, 0x29 | BIT_ULL(8) | BIT_ULL(9) | VCONF_ADDR,
+           ((uint64_t)TEST_VPEID << 32) | TEST_DEFAULT_DB, BIT_ULL(63),
+           BIT_ULL(36) | VPT_ADDR | 13);
+    g_assert_cmphex(qtest_readb(qts, VPT_ADDR), ==, 0x55);
+    g_assert_cmphex(qtest_readq(qts, addr), ==, 0);
+    vmapp(qts, 1, 0);
+    old_vte = qtest_readq(qts, addr);
+    g_assert_cmphex(old_vte, !=, 0);
+    g_assert_cmphex(qtest_readb(qts, VPT_ADDR), ==, 0);
+    map_device_and_vlpi(qts, 2);
+    /* nID excludes individual event doorbells. */
+    submit(qts, 4, 0x2a, ((uint64_t)TEST_VPEID << 32) | 1,
+           ((uint64_t)TEST_DEFAULT_DB << 32) | TEST_VINTID, 0);
+    g_assert_cmphex(qtest_readl(qts, ITT_ADDR + 4), ==, 0xabcdef01);
+    vmovp(qts, 5, 1);
+    g_assert_cmphex(qtest_readq(qts, addr), !=, old_vte);
+    g_assert_cmphex(qtest_readq(qts, addr + 8), ==, guard);
+    configure_residency(qts);
+    qtest_writel(qts, GITS_BASE + GITS_TRANSLATER, 0);
+    g_assert_cmphex(qtest_readb(qts, VPT_ADDR + TEST_VINTID / 8), ==, 1);
+    g_assert_cmphex(vpendbaser(qts, 0) & VPENDBASER_DIRTY, ==, 0);
+    g_assert_cmphex(vpendbaser(qts, 1) & VPENDBASER_DIRTY, ==,
+                    VPENDBASER_DIRTY);
     qtest_quit(qts);
 }
 
@@ -359,6 +475,10 @@ int main(int argc, char **argv)
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("/arm-gicv4-1-its-vpe/typer-entry-sizes",
                    test_typer_and_entry_sizes);
+    qtest_add_func("/arm-gicv4-1-its-vpe/gic720ae-physical-ite",
+                   test_gic720ae_physical_ite);
+    qtest_add_func("/arm-gicv4-1-its-vpe/gic720ae-virtual-ite",
+                   test_gic720ae_virtual_ite);
     qtest_add_func("/arm-gicv4-1-its-vpe/vmapp-vmapti-vmovp",
                    test_vmapp_vmapti_vmovp);
     qtest_add_func("/arm-gicv4-1-its-vpe/invalid-table-id",

@@ -72,6 +72,24 @@ typedef struct VTEntry {
     uint64_t vconfaddr;
 } VTEntry;
 
+/* GIC-720AE Cfg2. The in-memory formats below are private to this model. */
+#define GIC720AE_ITT_ENTRY_SIZE 4
+#define GIC720AE_DEVICE_BITS 20
+#define GIC720AE_COLLECTION_BITS 8
+FIELD(GITS_TYPER, NID, 43, 1)
+FIELD(GITS_TYPER, INV, 46, 1)
+
+/*
+ * The two 64 KiB-aligned table bases fit in the Cfg2 36-bit RAM map.
+ * Zero is not a valid default doorbell, so an all-zero VTE is invalid.
+ * Alloc and PTZ are VMAPP operations and need no persistent state.
+ */
+FIELD(VTE_720, DEFAULT_DOORBELL, 0, 16)
+FIELD(VTE_720, VPTSIZE, 16, 4)
+FIELD(VTE_720, RDBASE, 20, 4)
+FIELD(VTE_720, VPTADDR, 24, 20)
+FIELD(VTE_720, VCONFADDR, 44, 20)
+
 /*
  * The ITS spec permits a range of CONSTRAINED UNPREDICTABLE options
  * if a command parameter is not correct. These include both "stall
@@ -107,6 +125,11 @@ static inline bool valid_doorbell(uint32_t id)
 {
     /* Doorbell fields may be an LPI, or 1023 to mean "no doorbell" */
     return id == INTID_SPURIOUS || intid_in_lpi_range(id);
+}
+
+static unsigned int its_ite_size(const GICv3ITSState *s)
+{
+    return s->gicv3->gic720ae ? GIC720AE_ITT_ENTRY_SIZE : ITS_ITT_ENTRY_SIZE;
 }
 
 static uint64_t baser_base_addr(uint64_t value, uint32_t page_sz)
@@ -225,13 +248,30 @@ static bool update_ite(GICv3ITSState *s, uint32_t eventid, const DTEntry *dte,
 {
     AddressSpace *as = &s->gicv3->dma_as;
     MemTxResult res = MEMTX_OK;
-    hwaddr iteaddr = dte->ittaddr + eventid * ITS_ITT_ENTRY_SIZE;
+    hwaddr iteaddr = dte->ittaddr + (hwaddr)eventid * its_ite_size(s);
     uint64_t itel = 0;
     uint32_t iteh = 0;
 
     trace_gicv3_its_ite_write(dte->ittaddr, eventid, ite->valid,
                               ite->inttype, ite->intid, ite->icid,
                               ite->vpeid, ite->doorbell);
+
+    if (s->gicv3->gic720ae) {
+        /*
+         * The low half is either a virtual LPI (>= 8192) or a physical
+         * collection ID (< 256). This leaves 16 bits for a vPEID or
+         * physical INTID. nID means no per-event doorbell is needed.
+         */
+        uint32_t word = 0;
+
+        if (ite->valid) {
+            word = ite->inttype == ITE_INTTYPE_PHYSICAL ?
+                (ite->intid << 16) | ite->icid :
+                (ite->vpeid << 16) | ite->intid;
+        }
+        address_space_stl_le(as, iteaddr, word, MEMTXATTRS_UNSPECIFIED, &res);
+        return res == MEMTX_OK;
+    }
 
     if (ite->valid) {
         itel = FIELD_DP64(itel, ITE_L, VALID, 1);
@@ -263,7 +303,33 @@ static MemTxResult get_ite(GICv3ITSState *s, uint32_t eventid,
     MemTxResult res = MEMTX_OK;
     uint64_t itel;
     uint32_t iteh;
-    hwaddr iteaddr = dte->ittaddr + eventid * ITS_ITT_ENTRY_SIZE;
+    hwaddr iteaddr = dte->ittaddr + (hwaddr)eventid * its_ite_size(s);
+
+    if (s->gicv3->gic720ae) {
+        uint32_t word = address_space_ldl_le(as, iteaddr,
+                                             MEMTXATTRS_UNSPECIFIED, &res);
+        uint16_t lo = word;
+        uint16_t hi = word >> 16;
+
+        if (res != MEMTX_OK) {
+            trace_gicv3_its_ite_read_fault(dte->ittaddr, eventid);
+            return res;
+        }
+        *ite = (ITEntry) { .doorbell = INTID_SPURIOUS };
+        if (intid_in_lpi_range(lo)) {
+            ite->valid = true;
+            ite->inttype = ITE_INTTYPE_VIRTUAL;
+            ite->intid = lo;
+            ite->vpeid = hi;
+        } else {
+            ite->valid = lo < (1U << GIC720AE_COLLECTION_BITS) &&
+                         intid_in_lpi_range(hi);
+            ite->inttype = ITE_INTTYPE_PHYSICAL;
+            ite->intid = hi;
+            ite->icid = lo;
+        }
+        goto out;
+    }
 
     itel = address_space_ldq_le(as, iteaddr, MEMTXATTRS_UNSPECIFIED, &res);
     if (res != MEMTX_OK) {
@@ -283,6 +349,7 @@ static MemTxResult get_ite(GICv3ITSState *s, uint32_t eventid,
     ite->icid = FIELD_EX64(itel, ITE_L, ICID);
     ite->vpeid = FIELD_EX64(itel, ITE_L, VPEID);
     ite->doorbell = FIELD_EX64(iteh, ITE_H, DOORBELL);
+out:
     trace_gicv3_its_ite_read(dte->ittaddr, eventid, ite->valid,
                              ite->inttype, ite->intid, ite->icid,
                              ite->vpeid, ite->doorbell);
@@ -344,7 +411,7 @@ static MemTxResult get_vte(GICv3ITSState *s, uint32_t vpeid, VTEntry *vte)
         trace_gicv3_its_vte_read_fault(vpeid);
         return MEMTX_OK;
     }
-    if (s->gicv4_1) {
+    if (s->gicv4_1 && !s->gicv3->gic720ae) {
         res = address_space_read(as, entry_addr, MEMTXATTRS_UNSPECIFIED,
                                  entry, sizeof(entry));
         if (res != MEMTX_OK) {
@@ -367,6 +434,15 @@ static MemTxResult get_vte(GICv3ITSState *s, uint32_t vpeid, VTEntry *vte)
     if (res != MEMTX_OK) {
         trace_gicv3_its_vte_read_fault(vpeid);
         return res;
+    }
+    if (s->gicv4_1) {
+        vte->default_doorbell = FIELD_EX64(vteval, VTE_720, DEFAULT_DOORBELL);
+        vte->valid = valid_doorbell(vte->default_doorbell);
+        vte->vptsize = FIELD_EX64(vteval, VTE_720, VPTSIZE);
+        vte->rdbase = FIELD_EX64(vteval, VTE_720, RDBASE);
+        vte->vptaddr = FIELD_EX64(vteval, VTE_720, VPTADDR) << 16;
+        vte->vconfaddr = FIELD_EX64(vteval, VTE_720, VCONFADDR) << 16;
+        goto out;
     }
     vte->valid = FIELD_EX64(vteval, VTE, VALID);
     vte->vptsize = FIELD_EX64(vteval, VTE, VPTSIZE);
@@ -741,6 +817,11 @@ static ItsCmdResult process_vmapti(GICv3ITSState *s, const uint64_t *cmdpkt,
                       __func__, vintid);
         return CMD_CONTINUE;
     }
+    if (s->gicv3->gic720ae && doorbell != INTID_SPURIOUS) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "%s: individual doorbells not supported\n", __func__);
+        return CMD_CONTINUE;
+    }
     if (!valid_doorbell(doorbell)) {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "%s: Doorbell %d not 1023 and not a valid LPI\n",
@@ -995,7 +1076,14 @@ static bool update_vte(GICv3ITSState *s, uint32_t vpeid, const VTEntry *vte)
     trace_gicv3_its_vte_write(vpeid, vte->valid, vte->vptsize, vte->vptaddr,
                               vte->rdbase);
 
-    if (vte->valid && s->gicv4_1) {
+    if (vte->valid && s->gicv4_1 && s->gicv3->gic720ae) {
+        vteval = FIELD_DP64(vteval, VTE_720, DEFAULT_DOORBELL,
+                            vte->default_doorbell);
+        vteval = FIELD_DP64(vteval, VTE_720, VPTSIZE, vte->vptsize);
+        vteval = FIELD_DP64(vteval, VTE_720, RDBASE, vte->rdbase);
+        vteval = FIELD_DP64(vteval, VTE_720, VPTADDR, vte->vptaddr >> 16);
+        vteval = FIELD_DP64(vteval, VTE_720, VCONFADDR, vte->vconfaddr >> 16);
+    } else if (vte->valid && s->gicv4_1) {
         vteval = FIELD_DP64(vteval, VTE_4_1_0, VALID, 1);
         vteval = FIELD_DP64(vteval, VTE_4_1_0, ALLOC, vte->alloc);
         vteval = FIELD_DP64(vteval, VTE_4_1_0, PTZ, vte->ptz);
@@ -1022,7 +1110,7 @@ static bool update_vte(GICv3ITSState *s, uint32_t vpeid, const VTEntry *vte)
         /* No L2 table for this index: discard write and continue */
         return true;
     }
-    if (s->gicv4_1) {
+    if (s->gicv4_1 && !s->gicv3->gic720ae) {
         res = address_space_write(as, entry_addr, MEMTXATTRS_UNSPECIFIED,
                                   entry, sizeof(entry));
         return res == MEMTX_OK;
@@ -1089,6 +1177,11 @@ static ItsCmdResult process_vmapp(GICv3ITSState *s, const uint64_t *cmdpkt)
     }
 
     if (s->gicv4_1) {
+        if (s->gicv3->gic720ae && ((vte.vptaddr | vte.vconfaddr) >> 36)) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "%s: table outside Cfg2 address range\n", __func__);
+            return CMD_CONTINUE;
+        }
         if (!vte.valid &&
             (vte.rdbase || vte.vptsize || vte.vptaddr ||
              vte.vconfaddr || vte.default_doorbell)) {
@@ -1248,6 +1341,11 @@ static ItsCmdResult process_vmovi(GICv3ITSState *s, const uint64_t *cmdpkt)
 
     trace_gicv3_its_cmd_vmovi(devid, eventid, vpeid, doorbell_valid, doorbell);
 
+    if (doorbell_valid && s->gicv3->gic720ae && doorbell != INTID_SPURIOUS) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "%s: individual doorbells not supported\n", __func__);
+        return CMD_CONTINUE;
+    }
     if (doorbell_valid && !valid_doorbell(doorbell)) {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "%s: invalid doorbell 0x%x\n", __func__, doorbell);
@@ -2083,6 +2181,11 @@ static void gicv3_arm_its_realize(DeviceState *dev, Error **errp)
                    "GICv4.1 ITS behavior requires a GICv4.1 parent");
         return;
     }
+    if (s->gicv4_1 && s->gicv3->gic720ae &&
+        s->gicv3->num_cpu > (1U << R_VTE_720_RDBASE_LENGTH)) {
+        error_setg(errp, "GIC-720AE vPE tables support at most 16 CPUs");
+        return;
+    }
     if (s->gicv4_1_cte_size == 0 || s->gicv4_1_cte_size > 32) {
         error_setg(errp, "gicv4-1-cte-size must be in range 1..32");
         return;
@@ -2113,12 +2216,19 @@ static void gicv3_arm_its_realize(DeviceState *dev, Error **errp)
     /* set the ITS default features supported */
     s->typer = FIELD_DP64(s->typer, GITS_TYPER, PHYSICAL, 1);
     s->typer = FIELD_DP64(s->typer, GITS_TYPER, ITT_ENTRY_SIZE,
-                          ITS_ITT_ENTRY_SIZE - 1);
+                          its_ite_size(s) - 1);
     s->typer = FIELD_DP64(s->typer, GITS_TYPER, IDBITS, ITS_IDBITS);
-    s->typer = FIELD_DP64(s->typer, GITS_TYPER, DEVBITS, ITS_DEVBITS);
+    s->typer = FIELD_DP64(s->typer, GITS_TYPER, DEVBITS, s->gicv3->gic720ae ?
+                          GIC720AE_DEVICE_BITS - 1 : ITS_DEVBITS);
     s->typer = FIELD_DP64(s->typer, GITS_TYPER, CIL, 1);
-    s->typer = FIELD_DP64(s->typer, GITS_TYPER, CIDBITS, ITS_CIDBITS);
-    if (s->gicv3->revision >= 4) {
+    s->typer = FIELD_DP64(s->typer, GITS_TYPER, CIDBITS, s->gicv3->gic720ae ?
+                          GIC720AE_COLLECTION_BITS - 1 : ITS_CIDBITS);
+    if (s->gicv3->gic720ae) {
+        /* Table entries are fetched from RAM anew after BASER changes. */
+        s->typer = FIELD_DP64(s->typer, GITS_TYPER, INV, 1);
+        s->typer = FIELD_DP64(s->typer, GITS_TYPER, NID, 1);
+    }
+    if (s->gicv3->revision >= 4 && (!s->gicv3->gic720ae || s->gicv4_1)) {
         /* Our VMOVP handles cross-ITS synchronization itself */
         s->typer = FIELD_DP64(s->typer, GITS_TYPER, VMOVP, 1);
         s->typer = FIELD_DP64(s->typer, GITS_TYPER, VIRTUAL, 1);
@@ -2148,7 +2258,7 @@ static void gicv3_its_reset_hold(Object *obj, ResetType type)
      *         GITS_BASER2.Type = 0b010 (vPE) for GICv4 and later
      *         GITS_BASER<n>.Type,where n = 3 to 7 are 0b00 (Unimplemented)
      *         GITS_BASER<0,1>.Page_Size = 64KB
-     * and default translation table entry size to 16 bytes
+     * Each size must match the corresponding DMA read/write format.
      */
     s->baser[0] = FIELD_DP64(s->baser[0], GITS_BASER, TYPE,
                              GITS_BASER_TYPE_DEVICE);
@@ -2171,8 +2281,8 @@ static void gicv3_its_reset_hold(Object *obj, ResetType type)
         s->baser[2] = FIELD_DP64(s->baser[2], GITS_BASER, PAGESIZE,
                                  GITS_BASER_PAGESIZE_64K);
         s->baser[2] = FIELD_DP64(s->baser[2], GITS_BASER, ENTRYSIZE,
-                                 (s->gicv4_1 ? GITS_VPE_4_1_SIZE :
-                                  GITS_VPE_SIZE) - 1);
+                                 (s->gicv4_1 && !s->gicv3->gic720ae ?
+                                  GITS_VPE_4_1_SIZE : GITS_VPE_SIZE) - 1);
     }
 }
 
