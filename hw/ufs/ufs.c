@@ -1125,6 +1125,23 @@ static UfsReqResult ufs_exec_scsi_cmd(UfsRequest *req)
     trace_ufs_exec_scsi_cmd(req->slot, lun, req->req_upiu.sc.cdb[0]);
 
     if (!is_wlun(lun) && (lun >= UFS_MAX_LUS || u->lus[lun] == NULL)) {
+        const uint8_t *cdb = req->req_upiu.sc.cdb;
+
+        /* U-Boot probes all normal LUNs with a standard INQUIRY. */
+        if (lun < UFS_MAX_LUS && cdb[0] == INQUIRY &&
+            !(cdb[1] & 3) && !cdb[2] &&
+            object_dynamic_cast(OBJECT(u), TYPE_SYSBUS_UFS)) {
+            uint8_t buf[SCSI_INQUIRY_LEN] = { TYPE_NO_LUN };
+            uint32_t len = MIN(lduw_be_p(cdb + 3), sizeof(buf));
+
+            len = MIN(len, req->data_len);
+            if (len && dma_buf_read(buf, len, NULL, req->sg,
+                                    MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+                return UFS_REQUEST_FAIL;
+            }
+            ufs_build_scsi_response_upiu(req, NULL, 0, len, GOOD);
+            return UFS_REQUEST_SUCCESS;
+        }
         trace_ufs_err_scsi_cmd_invalid_lun(lun);
         return UFS_REQUEST_FAIL;
     }
