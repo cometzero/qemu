@@ -83,6 +83,7 @@ typedef UfsReqResult (*UfsScsiOp)(struct UfsLu *, UfsRequest *);
 typedef struct UfsLu {
     DeviceState qdev;
     uint8_t lun;
+    uint8_t boot_id;
     UnitDescriptor unit_desc;
     SCSIBus bus;
     SCSIDevice *scsi_dev;
@@ -146,6 +147,7 @@ typedef enum UfsFaultInjectMode {
 
 typedef struct UfsParams {
     char *serial;
+    uint8_t boot_lun; /* Initial bBootLunEn */
     uint8_t nutrs; /* Number of UTP Transfer Request Slots */
     uint8_t nutmrs; /* Number of UTP Task Management Request Slots */
     bool mcq; /* Multiple Command Queue support */
@@ -361,6 +363,7 @@ static inline bool is_wlun(uint8_t lun)
             lun == UFS_UPIU_RPMB_WLUN);
 }
 
+UfsLu *ufs_boot_lu(UfsHc *u, uint32_t boot_id);
 void ufs_build_scsi_response_upiu(UfsRequest *req, uint8_t *sense,
                                   uint32_t sense_len, uint32_t transfered_len,
                                   int16_t status);

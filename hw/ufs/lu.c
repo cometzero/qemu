@@ -345,6 +345,18 @@ static int ufs_emulate_wlun_inquiry(UfsRequest *req, uint8_t *outbuf,
     return SCSI_INQUIRY_LEN;
 }
 
+UfsLu *ufs_boot_lu(UfsHc *u, uint32_t boot_id)
+{
+    if (boot_id == 1 || boot_id == 2) {
+        for (unsigned i = 0; i < UFS_MAX_LUS; i++) {
+            if (u->lus[i] && u->lus[i]->boot_id == boot_id) {
+                return u->lus[i];
+            }
+        }
+    }
+    return NULL;
+}
+
 static UfsReqResult ufs_emulate_scsi_cmd(UfsLu *lu, UfsRequest *req)
 {
     uint8_t lun = lu->lun;
@@ -354,6 +366,23 @@ static UfsReqResult ufs_emulate_scsi_cmd(UfsLu *lu, UfsRequest *req)
     int len = 0;
 
     switch (req->req_upiu.sc.cdb[0]) {
+    case READ_6:
+    case READ_10:
+    case READ_16:
+    case TEST_UNIT_READY:
+        if (lun == UFS_UPIU_BOOT_WLUN && req->hc->device_desc.boot_enable) {
+            UfsHc *u = req->hc;
+            UfsLu *backing = ufs_boot_lu(u, u->attributes.boot_lun_en);
+
+            if (backing) {
+                return backing->scsi_op(backing, req);
+            }
+            scsi_build_sense(sense_buf, SENSE_CODE(LUN_NOT_SUPPORTED));
+        } else {
+            scsi_build_sense(sense_buf, SENSE_CODE(INVALID_OPCODE));
+        }
+        scsi_status = CHECK_CONDITION;
+        break;
     case REPORT_LUNS:
         len = ufs_emulate_report_luns(req, outbuf, sizeof(outbuf));
         if (len == SCSI_COMMAND_FAIL) {
@@ -465,6 +494,7 @@ static UfsReqResult ufs_process_scsi_cmd(UfsLu *lu, UfsRequest *req)
 static const Property ufs_lu_props[] = {
     DEFINE_PROP_DRIVE("drive", UfsLu, conf.blk),
     DEFINE_PROP_UINT8("lun", UfsLu, lun, 0),
+    DEFINE_PROP_UINT8("boot-id", UfsLu, boot_id, 0),
 };
 
 static bool ufs_add_lu(UfsHc *u, UfsLu *lu, Error **errp)
@@ -484,6 +514,16 @@ static bool ufs_add_lu(UfsHc *u, UfsLu *lu, Error **errp)
         return false;
     }
 
+    if (lu->boot_id) {
+        if (lu->boot_id > 2 || ufs_boot_lu(u, lu->boot_id)) {
+            error_setg(errp, "Invalid or duplicate UFS boot-id %u",
+                       lu->boot_id);
+            return false;
+        }
+        u->device_desc.device_sub_class = 0; /* Embedded bootable device */
+        u->device_desc.boot_enable = 1;
+        lu->unit_desc.boot_lun_id = lu->boot_id;
+    }
     u->lus[lu->lun] = lu;
     u->device_desc.number_lu++;
     raw_dev_cap += (brdv_len >> UFS_GEOMETRY_CAPACITY_SHIFT);
