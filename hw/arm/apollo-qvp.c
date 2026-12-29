@@ -314,11 +314,19 @@ static void apollo_modify_dtb(const struct arm_boot_info *info, void *fdt)
         qemu_fdt_setprop_cell(fdt, gic, "#redistributor-regions",
                              MACHINE(s)->smp.cpus);
     }
-    for (int i = MACHINE(s)->smp.cpus; i < 16; i++) {
+    for (int i = 0; i < 16; i++) {
         g_autofree char *node = g_strdup_printf("/cpus/cpu@%" PRIx64,
                                                apollo_mpidr(i));
-        if (fdt_path_offset(fdt, node) >= 0) {
+        int offset = fdt_path_offset(fdt, node);
+
+        if (offset < 0) {
+            continue;
+        }
+        if (i >= MACHINE(s)->smp.cpus) {
             qemu_fdt_setprop_string(fdt, node, "status", "disabled");
+        } else {
+            /* Native PSCI implements WFI only, without powerdown wakeup. */
+            fdt_nop_property(fdt, offset, "cpu-idle-states");
         }
     }
     for (int i = 0; i < 2; i++) {
