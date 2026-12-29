@@ -29,10 +29,9 @@ static void ufs_build_upiu_sense_data(UfsRequest *req, uint8_t *sense,
     memcpy(req->rsp_upiu.sr.sense_data, sense, sense_len);
 }
 
-static void ufs_build_scsi_response_upiu(UfsRequest *req, uint8_t *sense,
-                                         uint32_t sense_len,
-                                         uint32_t transfered_len,
-                                         int16_t status)
+void ufs_build_scsi_response_upiu(UfsRequest *req, uint8_t *sense,
+                                  uint32_t sense_len, uint32_t transfered_len,
+                                  int16_t status)
 {
     uint32_t expected_len = be32_to_cpu(req->req_upiu.sc.exp_data_transfer_len);
     uint8_t flags = 0, response = UFS_COMMAND_RESULT_SUCCESS;

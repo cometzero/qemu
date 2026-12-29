@@ -361,6 +361,9 @@ static inline bool is_wlun(uint8_t lun)
             lun == UFS_UPIU_RPMB_WLUN);
 }
 
+void ufs_build_scsi_response_upiu(UfsRequest *req, uint8_t *sense,
+                                  uint32_t sense_len, uint32_t transfered_len,
+                                  int16_t status);
 void ufs_build_upiu_header(UfsRequest *req, uint8_t trans_type, uint8_t flags,
                            uint8_t response, uint8_t scsi_status,
                            uint16_t data_segment_length);
