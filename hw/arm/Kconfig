@@ -8,6 +8,7 @@ config APOLLO_QVP
     select PL031
     select ARM_DMA350
     select DW_APB_I2S
+    select UFS_SYSBUS
     select VIRTIO_MMIO
     imply VIRTIO_BLK
     imply VIRTIO_NET
