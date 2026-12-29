@@ -1344,8 +1344,8 @@ static QueryRespCode ufs_exec_query_flag(UfsRequest *req, int op)
 }
 
 static const int attr_permission[UFS_QUERY_ATTR_IDN_COUNT] = {
-    /* booting is not supported */
-    [UFS_QUERY_ATTR_IDN_BOOT_LU_EN] = UFS_QUERY_ATTR_READ,
+    [UFS_QUERY_ATTR_IDN_BOOT_LU_EN] =
+        UFS_QUERY_ATTR_READ | UFS_QUERY_ATTR_WRITE,
     [UFS_QUERY_ATTR_IDN_POWER_MODE] = UFS_QUERY_ATTR_READ,
     [UFS_QUERY_ATTR_IDN_ACTIVE_ICC_LVL] =
         UFS_QUERY_ATTR_READ | UFS_QUERY_ATTR_WRITE,
@@ -1759,6 +1759,15 @@ static QueryRespCode ufs_hid_write_defrag_operation(UfsHc *u, uint32_t value)
 static QueryRespCode ufs_write_attr_value(UfsHc *u, uint8_t idn, uint32_t value)
 {
     switch (idn) {
+    case UFS_QUERY_ATTR_IDN_BOOT_LU_EN:
+        if (!u->device_desc.boot_enable) {
+            return UFS_QUERY_RESULT_NOT_WRITEABLE;
+        }
+        if (value && !ufs_boot_lu(u, value)) {
+            return UFS_QUERY_RESULT_INVALID_VALUE;
+        }
+        u->attributes.boot_lun_en = value;
+        break;
     case UFS_QUERY_ATTR_IDN_ACTIVE_ICC_LVL:
         if (value > UFS_QUERY_ATTR_ACTIVE_ICC_MAXVALUE) {
             return UFS_QUERY_RESULT_INVALID_VALUE;
@@ -1838,6 +1847,15 @@ static QueryRespCode ufs_exec_query_attr(UfsRequest *req, int op)
     uint8_t idn = req->req_upiu.qr.idn;
     uint32_t value;
     QueryRespCode ret;
+
+    if (idn == UFS_QUERY_ATTR_IDN_BOOT_LU_EN && u->device_desc.boot_enable) {
+        if (req->req_upiu.qr.index) {
+            return UFS_QUERY_RESULT_INVALID_INDEX;
+        }
+        if (req->req_upiu.qr.selector) {
+            return UFS_QUERY_RESULT_INVALID_SELECTOR;
+        }
+    }
 
     ret = ufs_attr_check_idn_valid(idn, op);
     if (ret) {
@@ -2534,6 +2552,11 @@ bool ufs_check_constraints(UfsHc *u, Error **errp)
         return false;
     }
 
+    if (u->params.boot_lun > 2) {
+        error_setg(errp, "boot-lun must be 0 (disabled), 1 (A) or 2 (B)");
+        return false;
+    }
+
     if (u->params.wb_min_size > u->params.wb_max_size) {
         error_setg(errp, "wb-min-size must be less than or equal wb-max-size");
         return false;
@@ -2735,6 +2758,7 @@ void ufs_init_hc(UfsHc *u)
         0x1; /* lu-dedicated buffer type is not supported */
 
     memset(&u->attributes, 0, sizeof(u->attributes));
+    u->attributes.boot_lun_en = u->params.boot_lun;
     u->attributes.max_data_in_size = 0x08;
     u->attributes.max_data_out_size = 0x08;
     u->attributes.ref_clk_freq = 0x01; /* 26 MHz */
@@ -2825,6 +2849,7 @@ static void ufs_exit_sysbus(DeviceState *dev)
 
 static const Property ufs_props[] = {
     DEFINE_PROP_STRING("serial", UfsHc, params.serial),
+    DEFINE_PROP_UINT8("boot-lun", UfsHc, params.boot_lun, 0),
     DEFINE_PROP_UINT8("nutrs", UfsHc, params.nutrs, 32),
     DEFINE_PROP_UINT8("nutmrs", UfsHc, params.nutmrs, 8),
     DEFINE_PROP_BOOL("mcq", UfsHc, params.mcq, false),
