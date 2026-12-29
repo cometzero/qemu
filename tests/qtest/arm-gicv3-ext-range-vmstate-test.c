@@ -496,7 +496,8 @@ static void test_old_v1_fixture_loads(void)
     const char *qemu = qtest_qemu_binary(NULL);
     const char *argv[] = {
         qemu,
-        "-machine", "virt,gic-version=3",
+        /* The captured migration header names virt-11.0 explicitly. */
+        "-machine", "virt-11.0,gic-version=3",
         "-global", "arm-gicv3.num-espi=1024",
         "-global", "arm-gicv3.num-eppi=64",
         "-m", "16M",
