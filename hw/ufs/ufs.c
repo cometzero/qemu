@@ -1875,6 +1875,54 @@ static QueryRespCode ufs_exec_query_attr(UfsRequest *req, int op)
     return ret;
 }
 
+static void ufs_config_descriptor(UfsHc *u, unsigned index,
+                                  UfsConfigDescriptor *desc)
+{
+    const DeviceDescriptor *d = &u->device_desc;
+
+    *desc = (UfsConfigDescriptor) {
+        .length = sizeof(*desc),
+        .descriptor_idn = UFS_QUERY_DESC_IDN_CONFIGURATION,
+    };
+    if (index == 0) {
+        desc->boot_enable = d->boot_enable;
+        desc->descr_access_en = d->descr_access_en;
+        desc->init_power_mode = d->init_power_mode;
+        desc->high_priority_lun = d->high_priority_lun;
+        desc->secure_removal_type = d->secure_removal_type;
+        desc->init_active_icc_level = d->init_active_icc_level;
+        desc->periodic_rtc_update = d->periodic_rtc_update;
+        desc->rpmb_region_enable = !!u->rpmb;
+        desc->wb_preserve_user_space =
+            d->write_booster_buffer_preserve_user_space_en;
+        desc->wb_buffer_type = d->write_booster_buffer_type;
+        desc->wb_alloc_units = d->num_shared_write_booster_buffer_alloc_units;
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(desc->units); i++) {
+        UfsLu *lu = u->lus[index * UFS_CONFIG_LUS_PER_DESC + i];
+        UfsUnitConfig *unit = &desc->units[i];
+        const UnitDescriptor *ud;
+        uint64_t bytes, units;
+
+        if (!lu) {
+            continue;
+        }
+        ud = &lu->unit_desc;
+
+        unit->lu_enable = ud->lu_enable;
+        unit->boot_lun_id = ud->boot_lun_id;
+        unit->logical_block_size = ud->logical_block_size;
+        bytes = be64_to_cpu(ud->logical_block_count) << ud->logical_block_size;
+        units = DIV_ROUND_UP(bytes, ufs_unit_to_byte(u, 1));
+        unit->num_alloc_units = cpu_to_be32(MIN(units, UINT32_MAX));
+        unit->lu_write_protect = ud->lu_write_protect;
+        unit->memory_type = ud->memory_type;
+        unit->data_reliability = ud->data_reliability;
+        unit->provisioning_type = ud->provisioning_type;
+        unit->context_capabilities = ud->context_capabilities;
+        unit->wb_alloc_units = ud->lu_num_write_booster_buffer_alloc_units;
+    }
+}
 
 static QueryRespCode ufs_read_unit_desc(UfsRequest *req)
 {
@@ -2000,6 +2048,21 @@ static QueryRespCode ufs_read_desc(UfsRequest *req)
         memcpy(&req->rsp_upiu.qr.data, &u->device_desc, sizeof(u->device_desc));
         status = UFS_QUERY_RESULT_SUCCESS;
         break;
+    case UFS_QUERY_DESC_IDN_CONFIGURATION: {
+        uint8_t index = req->req_upiu.qr.index;
+        UfsConfigDescriptor config;
+
+        if (!object_dynamic_cast(OBJECT(u), TYPE_SYSBUS_UFS)) {
+            status = UFS_QUERY_RESULT_INVALID_IDN;
+        } else if (index >= UFS_MAX_LUS / UFS_CONFIG_LUS_PER_DESC) {
+            status = UFS_QUERY_RESULT_INVALID_INDEX;
+        } else {
+            ufs_config_descriptor(u, index, &config);
+            memcpy(req->rsp_upiu.qr.data, &config, sizeof(config));
+            status = UFS_QUERY_RESULT_SUCCESS;
+        }
+        break;
+    }
     case UFS_QUERY_DESC_IDN_UNIT:
         status = ufs_read_unit_desc(req);
         break;
@@ -2716,8 +2779,8 @@ void ufs_init_hc(UfsHc *u)
     u->device_desc.product_name = 0x01;
     u->device_desc.serial_number = 0x02;
     u->device_desc.oem_id = 0x03;
-    u->device_desc.ud_0_base_offset = 0x16;
-    u->device_desc.ud_config_p_length = 0x1A;
+    u->device_desc.ud_0_base_offset = offsetof(UfsConfigDescriptor, units);
+    u->device_desc.ud_config_p_length = sizeof(UfsUnitConfig);
     u->device_desc.device_rtt_cap = 0x02;
     u->device_desc.ufs_features_support = UFS_DEV_HIGH_TEMP_NOTIF |
         UFS_DEV_LOW_TEMP_NOTIF;
@@ -2759,7 +2822,7 @@ void ufs_init_hc(UfsHc *u)
     u->attributes.max_data_in_size = 0x08;
     u->attributes.max_data_out_size = 0x08;
     u->attributes.ref_clk_freq = 0x01; /* 26 MHz */
-    /* configure descriptor is not supported */
+    /* Configuration descriptors are read-only. */
     u->attributes.config_descr_lock = 0x01;
     u->attributes.max_num_of_rtt = 0x02;
     u->attributes.device_too_high_temp_boundary = UFS_TOO_HIGH_TEMP_BOUNDARY;
