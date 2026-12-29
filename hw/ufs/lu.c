@@ -504,15 +504,11 @@ void ufs_lu_realize_common(UfsLu *lu, BlockBackend *blk, UfsHc *u, Error **errp)
         return;
     }
 
-    if (!blkconf_blocksizes(&lu->conf, errp)) {
-        return;
-    }
-
-    if (!blkconf_apply_backend_options(&lu->conf, !blk_supports_write_perm(blk),
-                                       true, errp)) {
-        return;
-    }
-
+    /*
+     * The child scsi-hd configures the block size and backend permissions.
+     * Acquiring write access here as well would reopen the same image twice
+     * around blk_detach_dev() and can conflict with its own file lock.
+     */
     ufs_init_lu(lu);
     if (!ufs_add_lu(u, lu, errp)) {
         return;
