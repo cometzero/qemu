@@ -359,8 +359,8 @@ static void apollo_init(MachineState *ms)
     MemoryRegion *sysmem = get_system_memory();
     uint64_t low_size = MIN(ms->ram_size, APOLLO_RAM_LOW);
     QList *regions = qlist_new();
-    const hwaddr base[] = { 0x30020000, 0x30060000, 0x30080000 };
-    const unsigned int spi[] = { 257, 261, 263 };
+    const hwaddr virtio_base[] = { 0x30020000, 0x30060000, 0x30080000 };
+    const unsigned int virtio_spi[] = { 257, 261, 263 };
 
     if (ms->ram_size < 256 * MiB ||
         ms->ram_size > APOLLO_RAM_LOW + APOLLO_RAM_HIGH) {
@@ -423,23 +423,29 @@ static void apollo_init(MachineState *ms)
     sysbus_create_simple("pl031", 0x300d0000, qdev_get_gpio_in(s->gic, 268));
     apollo_create_fdt(s);
     apollo_create_audio(s);
-    for (int i = 0; i < ARRAY_SIZE(base); i++) {
-        bool ufs = i == 0 && s->ufs;
-        DeviceState *dev = qdev_new(ufs ? "sysbus-ufs" : "virtio-mmio");
-        g_autofree char *node = g_strdup_printf("/%s@%" PRIx64,
-                                               ufs ? "ufs" : "virtio", base[i]);
-
-        if (ufs) {
-            qdev_prop_set_string(dev, "serial", "ApolloUFS");
-        } else {
-            qdev_prop_set_bit(dev, "force-legacy", false);
-        }
+    for (int i = 0; i < ARRAY_SIZE(virtio_base); i++) {
+        DeviceState *dev = qdev_new("virtio-mmio");
+        g_autofree char *node = g_strdup_printf("/virtio@%" PRIx64,
+                                               virtio_base[i]);
+        qdev_prop_set_bit(dev, "force-legacy", false);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
-        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base[i]);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, virtio_base[i]);
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
-                           qdev_get_gpio_in(s->gic, spi[i]));
-        apollo_fdt_device(s, node, ufs ? "qemu,ufs-hci" : "virtio,mmio",
-                          base[i], ufs ? 0x10000 : 0x200, spi[i]);
+                           qdev_get_gpio_in(s->gic, virtio_spi[i]));
+        apollo_fdt_device(s, node, "virtio,mmio", virtio_base[i],
+                          0x200, virtio_spi[i]);
+        qemu_fdt_setprop(s->fdt, node, "dma-coherent", NULL, 0);
+    }
+    if (s->ufs) {
+        DeviceState *dev = qdev_new("sysbus-ufs");
+        const char *node = "/ufs@30070000";
+
+        qdev_prop_set_string(dev, "serial", "ApolloUFS");
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0x30070000);
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                           qdev_get_gpio_in(s->gic, 262));
+        apollo_fdt_device(s, node, "qemu,ufs-hci", 0x30070000, 0x10000, 262);
         qemu_fdt_setprop(s->fdt, node, "dma-coherent", NULL, 0);
     }
     s->bootinfo.ram_size = low_size;
@@ -490,7 +496,7 @@ static void apollo_class_init(ObjectClass *oc, const void *data)
     mc->no_floppy = true;
     object_class_property_add_bool(oc, "ufs", apollo_get_ufs, apollo_set_ufs);
     object_class_property_set_description(oc, "ufs",
-        "Use UFS for the Apollo disk at 0x30020000");
+        "Enable the Apollo UFS controller at 0x30070000");
     object_class_property_add_bool(oc, "i2s-dma", apollo_get_i2s_dma,
                                    apollo_set_i2s_dma);
     object_class_property_set_description(oc, "i2s-dma",
