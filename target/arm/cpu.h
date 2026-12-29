@@ -1015,6 +1015,7 @@ struct ArchCPU {
     qemu_irq ras_uncontainable_interrupt;
     QEMUTimer *ras_uc_timer;
     unsigned int ras_uc_record;
+    int32_t ras_tfp_ierr;
     qemu_irq powerdown_wfi;
 
     /* MemoryRegion to use for secure physical accesses */

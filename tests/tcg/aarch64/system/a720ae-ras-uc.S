@@ -1,5 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* Cortex-A720AE core RAM UC pseudo-fault delivery to EL3. */
+/* Cortex-A720AE core UC pseudo-fault delivery to EL3. */
+#ifdef TFP_IERR
+#define EXPECTED_STATUS (0x6000001a | (TFP_IERR << 8))
+#else
+#define EXPECTED_STATUS 0x60000000
+#endif
 .macro inject_uc
     mov     x0, #32
     msr     S3_0_C5_C4_6, x0       /* ERXPFGCDN_EL1 */
@@ -26,6 +31,21 @@ main:
     isb
     msr     daifset, #4
     mov     x3, #0
+#ifdef TFP_IERR
+    /* Either enable on its own must suppress both the record and SError. */
+    .irp ctl, 1, 0x200000000
+    mov     x0, #\ctl
+    msr     S3_0_C5_C4_1, x0       /* ERXCTLR_EL1 */
+    inject_uc
+    hint    #16
+    mrs     x0, S3_0_C5_C4_2
+    cbnz    x0, fail
+    mrs     x0, S3_0_C12_C1_1
+    cbnz    x0, fail
+    .endr
+    ldr     x0, =0x20000010d       /* TFPEN | CFI | FI | UI | ED */
+    msr     S3_0_C5_C4_1, x0
+#endif
     inject_uc
     hint    #16                     /* ESB */
     mrs     x1, S3_0_C12_C1_1       /* DISR_EL1 */
@@ -33,7 +53,13 @@ main:
     cmp     x1, x2
     b.ne    fail
     mrs     x0, S3_0_C5_C4_2
+    ldr     x2, =EXPECTED_STATUS
+    cmp     x0, x2
+    b.ne    fail
     msr     S3_0_C5_C4_2, x0
+    isb
+    mrs     x0, S3_0_C5_C4_2
+    cbnz    x0, fail
     msr     daifclr, #4
     isb
     mov     x3, #1
@@ -60,8 +86,7 @@ serror:
     cmp     x1, x2
     b.ne    fail
     mrs     x1, S3_0_C5_C4_2       /* ERXSTATUS_EL1 */
-    and     x1, x1, #0x60000000
-    mov     x2, #0x60000000
+    ldr     x2, =EXPECTED_STATUS
     cmp     x1, x2
     cset    x0, ne
     ret

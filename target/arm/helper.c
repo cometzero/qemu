@@ -4752,6 +4752,10 @@ static void disr_write(CPUARMState *env, const ARMCPRegInfo *ri, uint64_t val)
 }
 
 #define RAS_ERROR_RECORD_COUNT 2
+#define ERXCTLR_ED BIT_ULL(0)
+#define ERXCTLR_FI BIT_ULL(3)
+#define ERXCTLR_TFPEN BIT_ULL(33)
+#define A720AE_TFP_SERR 0x1a
 #define ERXPFGCTL_EN BIT_ULL(31)
 #define ERXPFGCTL_CE BIT_ULL(6)
 #define ERXPFGCTL_DE BIT_ULL(5)
@@ -4784,9 +4788,23 @@ static void ras_uc_expired(void *opaque)
 {
     ARMCPU *cpu = opaque;
     unsigned int idx = cpu->ras_uc_record;
+    uint64_t ctlr = cpu->env.cp15.erxctlr_el1[idx];
+    uint32_t status = ERXSTATUS_V | ERXSTATUS_UE;
+    bool tfp = idx == 1 && cpu->ras_tfp_ierr >= 0;
 
-    cpu->env.cp15.erxstatus_el1[idx] = ERXSTATUS_V | ERXSTATUS_UE;
-    qemu_set_irq(cpu->ras_uncontainable_interrupt, 1);
+    /* Optional test stimulus on the core record. No private PFG bits. */
+    if (tfp) {
+        if (!(ctlr & ERXCTLR_ED) || !(ctlr & ERXCTLR_TFPEN)) {
+            return;
+        }
+        status |= (cpu->ras_tfp_ierr << 8) | A720AE_TFP_SERR;
+    }
+    cpu->env.cp15.erxstatus_el1[idx] = status;
+    /* Pass the syndrome with the assertion for the external CPU record. */
+    qemu_set_irq(cpu->ras_uncontainable_interrupt, status);
+    if (tfp && (ctlr & ERXCTLR_FI)) {
+        qemu_set_irq(cpu->ras_fault_interrupt, 1);
+    }
     /* A720AE UC pseudo-fault: AET=UC, asynchronous external abort. */
     arm_cpu_inject_serror(cpu, 0x211);
 }
@@ -4878,9 +4896,12 @@ static void erx_write(CPUARMState *env, const ARMCPRegInfo *ri, uint64_t val)
             env->cp15.erxctlr_el1[idx] = val;
             return;
         case 2: { /* ERXSTATUS_EL1 */
-            bool was_valid = env->cp15.erxstatus_el1[idx] & ERXSTATUS_V;
+            uint64_t old = env->cp15.erxstatus_el1[idx];
             env->cp15.erxstatus_el1[idx] &= ~val;
-            if (was_valid && !(env->cp15.erxstatus_el1[idx] & ERXSTATUS_V)) {
+            if (old & val & ERXSTATUS_V) {
+                if (old & ERXSTATUS_UE) {
+                    set_ras_irq(env_archcpu(env)->ras_uncontainable_interrupt, 0);
+                }
                 set_ras_irq(env_archcpu(env)->ras_fault_interrupt, 0);
             }
             return;

@@ -387,6 +387,7 @@ static void arm_cpu_reset_hold(Object *obj, ResetType type)
 #ifndef CONFIG_USER_ONLY
     qemu_set_irq(cpu->powerdown_wfi, 0);
     qemu_set_irq(cpu->spe_interrupt, 0);
+    qemu_set_irq(cpu->ras_fault_interrupt, 0);
     if (cpu->ras_uc_timer) {
         timer_del(cpu->ras_uc_timer);
         qemu_set_irq(cpu->ras_uncontainable_interrupt, 0);
@@ -1310,6 +1311,7 @@ static void arm_cpu_initfn(Object *obj)
                              "spe-interrupt", 1);
     qdev_init_gpio_out_named(DEVICE(cpu), &cpu->pmu_interrupt,
                              "pmu-interrupt", 1);
+    cpu->ras_tfp_ierr = -1;
     qdev_init_gpio_out_named(DEVICE(cpu), &cpu->ras_fault_interrupt,
                              "ras-fault-interrupt", 1);
     qdev_init_gpio_out_named(DEVICE(cpu), &cpu->ras_uncontainable_interrupt,
@@ -1889,6 +1891,13 @@ static void arm_cpu_realizefn(DeviceState *dev, Error **errp)
     ARMCPUClass *acc = ARM_CPU_GET_CLASS(dev);
     CPUARMState *env = &cpu->env;
     Error *local_err = NULL;
+
+#ifndef CONFIG_USER_ONLY
+    if (cpu->ras_tfp_ierr < -1 || cpu->ras_tfp_ierr > 31) {
+        error_setg(errp, "x-ras-uc-tfp-ierr must be -1 or a 5-bit IERR");
+        return;
+    }
+#endif
 
 #if defined(CONFIG_TCG) && !defined(CONFIG_USER_ONLY)
     /* Use pc-relative instructions in system-mode */

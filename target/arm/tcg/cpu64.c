@@ -1438,6 +1438,11 @@ static const ARMCPRegInfo cortex_a720ae_dsu_pmu_cp_reginfo[] = {
       .resetvalue = CORTEX_A720AE_DSU_PMU_CEID1 },
 };
 
+#ifndef CONFIG_USER_ONLY
+static const Property a720ae_tfp_ierr =
+    DEFINE_PROP_INT32("x-ras-uc-tfp-ierr", ARMCPU, ras_tfp_ierr, -1);
+#endif
+
 static void aarch64_a720ae_initfn(Object *obj)
 {
     ARMCPU *cpu = ARM_CPU(obj);
@@ -1470,6 +1475,7 @@ static void aarch64_a720ae_initfn(Object *obj)
     set_feature(&cpu->env, ARM_FEATURE_MPIDR_MT);
     define_arm_cp_regs(cpu, cortex_a720ae_dsu_pmu_cp_reginfo);
 #ifndef CONFIG_USER_ONLY
+    qdev_property_add_static(DEVICE(obj), &a720ae_tfp_ierr);
     arm_spe_init(cpu);
 #endif
 }
