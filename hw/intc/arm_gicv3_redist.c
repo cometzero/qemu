@@ -435,7 +435,7 @@ static void gicr_write_vpendbaser(GICv3CPUState *cs, uint64_t newval)
 
 static void gicr_write_lpir(GICv3CPUState *cs, uint64_t value, int level)
 {
-    if (cs->gic->direct_lpi) {
+    if (cs->gic->direct_lpi && !cs->gic->gic720ae) {
         gicv3_redist_process_lpi(cs, (uint32_t)value, level);
     }
 }
@@ -492,6 +492,12 @@ static MemTxResult gicr_readl(GICv3CPUState *cs, hwaddr offset,
         return MEMTX_OK;
     case GICR_CTLR:
         *data = cs->gicr_ctlr;
+        return MEMTX_OK;
+    case GICR_SYNCR:
+        if (!cs->gic->gic720ae) {
+            return MEMTX_ERROR;
+        }
+        *data = 0; /* Invalidation completes synchronously. */
         return MEMTX_OK;
     case GICR_IIDR:
         *data = gicv3_iidr(cs->gic);
@@ -1002,6 +1008,18 @@ static MemTxResult gicr_writell(GICv3CPUState *cs, hwaddr offset,
                                 uint64_t value, MemTxAttrs attrs)
 {
     switch (offset) {
+    case GICR_INVLPIR:
+    case GICR_INVALLR:
+        if (!cs->gic->gic720ae) {
+            return MEMTX_ERROR;
+        }
+        if ((cs->gicr_ctlr & GICR_CTLR_ENABLE_LPIS) &&
+            (!cs->gic->multi_view || cs->gicr_viewr == 1) &&
+            (offset == GICR_INVALLR ||
+             (value >= GICV3_LPI_INTID_START && value <= UINT16_MAX))) {
+            gicv3_redist_inv_lpi(cs, (uint32_t)value);
+        }
+        return MEMTX_OK;
     case GICR_PROPBASER:
         cs->gicr_propbaser = value;
         return MEMTX_OK;

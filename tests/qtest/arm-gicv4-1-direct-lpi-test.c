@@ -212,6 +212,37 @@ static void test_subfeature_without_gicv4_1_fails_realize(void)
                            "sub-features require has-gicv4-1"));
 }
 
+static void test_720ae_invalidate(void)
+{
+    QTestState *qts = qtest_init(
+        "-machine virt,gic-version=4,virtualization=on,its=on "
+        "-global arm-gicv3.has-gicv4-1=on -global arm-gicv3.gic720ae=on "
+        "-smp 2 -m 64M -nodefaults");
+
+    /* Two CPUs, six output lines per CPU precede wake_request. */
+    qtest_irq_intercept_out_named(qts, "/machine/unattached/device[2]",
+                                  "sysbus-irq");
+    qtest_writel(qts, 0x08000000, BIT(1));
+    configure_physical_lpis(qts);
+    g_assert_false(qtest_readq(qts, GICR_BASE + GICR_TYPER) &
+                   GICR_TYPER_DIRECTLPI);
+    qtest_writeq(qts, GICR_BASE + GICR_SETLPIR, TEST_LPI);
+    g_assert_cmpuint(pending_byte(qts, 0, TEST_LPI), ==, 0);
+    qtest_writeb(qts, PEND_TABLE_0_ADDR + TEST_LPI / 8, 1);
+    qtest_writeb(qts, PROP_TABLE_ADDR, 0x21);
+    qtest_writeq(qts, GICR_BASE + 0xa0, TEST_LPI);
+    g_assert_true(qtest_get_irq(qts, 12));
+    qtest_writeb(qts, PROP_TABLE_ADDR, 0x20);
+    qtest_writeq(qts, GICR_BASE + 0xa0, TEST_LPI);
+    g_assert_false(qtest_get_irq(qts, 12));
+    qtest_writeb(qts, PROP_TABLE_ADDR, 0x21);
+    qtest_writeq(qts, GICR_BASE + 0xb0, 0);
+    g_assert_cmpuint(qtest_readl(qts, GICR_BASE + 0xc0), ==, 0);
+    g_assert_true(qtest_get_irq(qts, 12));
+    g_assert_cmpuint(pending_byte(qts, 0, TEST_LPI), ==, 1);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -227,5 +258,7 @@ int main(int argc, char **argv)
                    test_feature_bit_and_behavior_are_coupled);
     qtest_add_func("/arm-gicv4-1-direct-lpi/realize-coupling",
                    test_subfeature_without_gicv4_1_fails_realize);
+    qtest_add_func("/arm-gicv4-1-direct-lpi/720ae-invalidate",
+                   test_720ae_invalidate);
     return g_test_run();
 }

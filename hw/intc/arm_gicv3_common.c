@@ -556,7 +556,7 @@ static void arm_gicv3_common_realize(DeviceState *dev, Error **errp)
                 s->cpu[i].gicr_typer |= GICR_TYPER_VLPIS;
             }
             if (s->gicv4_1) {
-                if (s->direct_lpi) {
+                if (s->direct_lpi && !s->gic720ae) {
                     s->cpu[i].gicr_typer |= GICR_TYPER_DIRECTLPI;
                 }
                 if (s->rvpeid) {
