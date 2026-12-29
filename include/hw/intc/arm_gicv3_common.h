@@ -264,6 +264,7 @@ struct GICv3State {
     bool nmi_support;
     bool security_extn;
     bool multi_view;
+    bool gic720ae;
     bool gicv4_1;
     bool direct_lpi;
     bool rvpeid;

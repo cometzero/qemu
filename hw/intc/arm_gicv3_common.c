@@ -714,6 +714,7 @@ static const Property arm_gicv3_common_properties[] = {
     DEFINE_PROP_BOOL("has-lpi", GICv3State, lpi_enable, 0),
     DEFINE_PROP_BOOL("has-nmi", GICv3State, nmi_support, 0),
     DEFINE_PROP_BOOL("has-security-extensions", GICv3State, security_extn, 0),
+    DEFINE_PROP_BOOL("gic720ae", GICv3State, gic720ae, false),
     DEFINE_PROP_BOOL("has-multi-view", GICv3State, multi_view, false),
     DEFINE_PROP_BOOL("has-gicv4-1", GICv3State, gicv4_1, 0),
     DEFINE_PROP_BOOL("has-direct-lpi", GICv3State, direct_lpi, 0),

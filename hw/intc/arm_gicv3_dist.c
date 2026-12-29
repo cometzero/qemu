@@ -600,15 +600,12 @@ static bool gicd_readl(GICv3State *s, hwaddr offset,
     }
     case GICD_TYPER2:
         *data = 0;
-        if (s->gicv4_1 && s->rvpeid) {
+        if (s->gicv4_1 && s->rvpeid && !s->gic720ae) {
             *data = GICD_TYPER2_VIL | ((s->vpeid_bits - 1) & GICD_TYPER2_VID);
         }
         return true;
     case GICD_IIDR:
-        /* We claim to be an ARM r0p0 with a zero ProductID.
-         * This is the same as an r0p0 GIC-500.
-         */
-        *data = gicv3_iidr();
+        *data = gicv3_iidr(s);
         return true;
     case GICD_STATUSR:
         /* RAZ/WI for us (this is an optional register and our implementation

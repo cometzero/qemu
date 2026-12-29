@@ -791,15 +791,10 @@ void gicv3_cpuif_update(GICv3CPUState *cs);
  */
 void gicv3_cpuif_virt_irq_fiq_update(GICv3CPUState *cs);
 
-static inline uint32_t gicv3_iidr(void)
+static inline uint32_t gicv3_iidr(const GICv3State *s)
 {
-    /* Return the Implementer Identification Register value
-     * for the emulated GICv3, as reported in GICD_IIDR and GICR_IIDR.
-     *
-     * We claim to be an ARM r0p0 with a zero ProductID.
-     * This is the same as an r0p0 GIC-500.
-     */
-    return 0x43b;
+    /* Cfg2 GIC-720AE or the generic GIC-500 r0p0. */
+    return s->gic720ae ? 0x0702143b : 0x43b;
 }
 
 /* CoreSight PIDR0 values for ARM GICv3 implementations */
