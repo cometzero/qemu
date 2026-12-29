@@ -187,18 +187,23 @@ static uint32_t gicr_eppi_int_pending(GICv3CPUState *cs, int index)
     uint32_t enabled = *gic_bmp_ptr32(cs->eppi_enabled, index);
     uint32_t active = *gic_bmp_ptr32(cs->eppi_active, index);
     uint32_t grpmask = 0;
+    uint32_t ctlr = cs->gic->gicd_ctlr;
+
+    if (cs->gic->multi_view) {
+        ctlr &= ~7u | cs->gic->gicd_view_ctlr[cs->gicr_viewr];
+    }
 
     pending = (pending | (~edge & level)) & enabled & ~active;
-    if (cs->gic->gicd_ctlr & GICD_CTLR_DS) {
+    if (ctlr & GICD_CTLR_DS) {
         grpmod = 0;
     }
-    if (cs->gic->gicd_ctlr & GICD_CTLR_EN_GRP1NS) {
+    if (ctlr & GICD_CTLR_EN_GRP1NS) {
         grpmask |= group;
     }
-    if (cs->gic->gicd_ctlr & GICD_CTLR_EN_GRP1S) {
+    if (ctlr & GICD_CTLR_EN_GRP1S) {
         grpmask |= ~group & grpmod;
     }
-    if (cs->gic->gicd_ctlr & GICD_CTLR_EN_GRP0) {
+    if (ctlr & GICD_CTLR_EN_GRP0) {
         grpmask |= ~group & ~grpmod;
     }
     return pending & grpmask;
