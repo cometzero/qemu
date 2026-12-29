@@ -38,6 +38,7 @@ static void ufs_sysbus_init(Object *obj)
 static const Property ufs_sysbus_props[] = {
     DEFINE_PROP_STRING("serial", SysbusUfsState, ufs.params.serial),
     DEFINE_PROP_UINT8("boot-lun", SysbusUfsState, ufs.params.boot_lun, 0),
+    DEFINE_PROP_DRIVE("rpmb", SysbusUfsState, ufs.rpmb_blk),
     DEFINE_PROP_UINT8("nutrs", SysbusUfsState, ufs.params.nutrs, 32),
     DEFINE_PROP_UINT8("nutmrs", SysbusUfsState, ufs.params.nutmrs, 8),
     DEFINE_PROP_BOOL("mcq", SysbusUfsState, ufs.params.mcq, false),

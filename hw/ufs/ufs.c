@@ -22,6 +22,7 @@
 #include "trace.h"
 #include "ufs.h"
 #include "ufs-sysbus.h"
+#include "ufs-rpmb.h"
 
 /* The QEMU-UFS device follows spec version 4.1 */
 #define UFS_SPEC_VER 0x0410
@@ -1157,6 +1158,7 @@ static void ufs_write_reg(UfsHc *u, hwaddr offset, uint32_t data, unsigned size)
                    !FIELD_EX32(data, HCE, HCE)) {
             ufs_hce_reset(u);
             u->reg.hcs = 0;
+            ufs_rpmb_reset(u);
             u->reg.hce = FIELD_DP32(u->reg.hce, HCE, HCE, 0);
         }
         break;
@@ -2359,12 +2361,6 @@ static QueryRespCode ufs_exec_query_attr(UfsRequest *req, int op)
     return ret;
 }
 
-static const RpmbUnitDescriptor rpmb_unit_desc = {
-    .length = sizeof(RpmbUnitDescriptor),
-    .descriptor_idn = 2,
-    .unit_index = UFS_UPIU_RPMB_WLUN,
-    .lu_enable = 0,
-};
 
 static QueryRespCode ufs_read_unit_desc(UfsRequest *req)
 {
@@ -2378,7 +2374,7 @@ static QueryRespCode ufs_read_unit_desc(UfsRequest *req)
     }
 
     if (lun == UFS_UPIU_RPMB_WLUN) {
-        memcpy(&req->rsp_upiu.qr.data, &rpmb_unit_desc, rpmb_unit_desc.length);
+        ufs_rpmb_unit_desc(u, (RpmbUnitDescriptor *)req->rsp_upiu.qr.data);
     } else {
         memcpy(&req->rsp_upiu.qr.data, &u->lus[lun]->unit_desc,
                sizeof(u->lus[lun]->unit_desc));
@@ -3200,6 +3196,7 @@ static void ufs_init_hc(UfsHc *u)
     u->device_desc.device_sub_class = 0x01;
     u->device_desc.number_lu = 0x00;
     u->device_desc.number_wlu = 0x04;
+    u->device_desc.security_lu = u->rpmb != NULL;
     /* TODO: Revisit it when Power Management is implemented */
     u->device_desc.init_power_mode = 0x01; /* Active Mode */
     u->device_desc.high_priority_lun = 0x7F; /* Same Priority */
@@ -3365,7 +3362,7 @@ bool ufs_realize(UfsHc *u, DeviceState *dev, AddressSpace *dma_as, Error **errp)
     u->dev = dev;
     u->dma_as = dma_as;
 
-    if (!ufs_check_constraints(u, errp)) {
+    if (!ufs_check_constraints(u, errp) || !ufs_rpmb_realize(u, errp)) {
         return false;
     }
 
@@ -3387,6 +3384,7 @@ bool ufs_realize(UfsHc *u, DeviceState *dev, AddressSpace *dma_as, Error **errp)
 
 void ufs_unrealize(UfsHc *u)
 {
+    g_clear_pointer(&u->rpmb, g_free);
     timer_del(&u->idle_timer);
 
     qemu_bh_delete(u->doorbell_bh);
