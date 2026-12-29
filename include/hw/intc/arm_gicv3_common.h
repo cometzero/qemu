@@ -302,6 +302,7 @@ struct GICv3State {
     uint8_t gicd_ipriority[GICV3_MAXIRQ];
     uint64_t gicd_irouter[GICV3_MAXIRQ];
     uint32_t gicd_iviewr[DIV_ROUND_UP(GICV3_MAXIRQ, 16)];
+    uint32_t gicd_iviewre[GICV3_MAX_ESPI / 16];
     uint32_t gicd_view_ctlr[4];
     /* Cached information: pointer to the cpu i/f for the CPUs specified
      * in the IROUTER registers

@@ -52,6 +52,26 @@ static bool irqbetter(GICv3CPUState *cs, int irq, uint8_t prio, bool nmi)
     return false;
 }
 
+static uint32_t gicv3_filter_spi_views(GICv3State *s, const uint32_t *views,
+                                       int first, uint32_t pending,
+                                       uint32_t group, uint32_t grpmod)
+{
+    if (s->multi_view) {
+        for (uint32_t bits = pending; bits; bits &= bits - 1) {
+            unsigned bit = ctz32(bits);
+            unsigned id = first + bit;
+            unsigned view = extract32(views[id / 16], (id % 16) * 2, 2);
+            unsigned enable = (group & BIT(bit)) ? GICD_CTLR_EN_GRP1NS :
+                (grpmod & BIT(bit)) ? GICD_CTLR_EN_GRP1S : GICD_CTLR_EN_GRP0;
+
+            if (!(s->gicd_view_ctlr[view] & enable)) {
+                pending &= ~BIT(bit);
+            }
+        }
+    }
+    return pending;
+}
+
 static uint32_t gicd_int_pending(GICv3State *s, int irq)
 {
     /* Recalculate which distributor interrupts are actually pending
@@ -95,16 +115,7 @@ static uint32_t gicd_int_pending(GICv3State *s, int irq)
     }
     pend &= grpmask;
 
-    if (s->multi_view) {
-        for (unsigned bit = 0; bit < 32; ++bit) {
-            unsigned id = irq + bit;
-            unsigned view = extract32(s->gicd_iviewr[id / 16], (id % 16) * 2, 2);
-            unsigned group_enable = (group & (1u << bit)) ? GICD_CTLR_EN_GRP1NS :
-                (grpmod & (1u << bit)) ? GICD_CTLR_EN_GRP1S : GICD_CTLR_EN_GRP0;
-            if (!(s->gicd_view_ctlr[view] & group_enable)) pend &= ~(1u << bit);
-        }
-    }
-    return pend;
+    return gicv3_filter_spi_views(s, s->gicd_iviewr, irq, pend, group, grpmod);
 }
 
 static uint32_t gicr_int_pending(GICv3CPUState *cs)
@@ -174,7 +185,8 @@ static uint32_t gicv3_espi_int_pending(GICv3State *s, int index)
     if (s->gicd_ctlr & GICD_CTLR_EN_GRP0) {
         grpmask |= ~group & ~grpmod;
     }
-    return pending & grpmask;
+    return gicv3_filter_spi_views(s, s->gicd_iviewre, index, pending & grpmask,
+                                  group, grpmod);
 }
 
 static uint32_t gicr_eppi_int_pending(GICv3CPUState *cs, int index)

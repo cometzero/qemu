@@ -796,6 +796,7 @@ static MemTxResult gicr_writel(GICv3CPUState *cs, hwaddr offset,
         if (cs->gic->multi_view && attrs.secure) {
             cs->gicr_viewr = value & 3;
             gicv3_cache_all_target_cpustates(cs->gic);
+            gicv3_cache_all_espi_target_cpustates(cs->gic);
             gicv3_full_update(cs->gic);
         }
         return MEMTX_OK;

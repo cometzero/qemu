@@ -325,12 +325,14 @@ static bool gicv3_multiview_needed(void *opaque)
 
 static const VMStateDescription vmstate_gicv3_multiview = {
     .name = "arm_gicv3/multiview",
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .needed = gicv3_multiview_needed,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(gicd_iviewr, GICv3State, DIV_ROUND_UP(GICV3_MAXIRQ, 16)),
         VMSTATE_UINT32_ARRAY(gicd_view_ctlr, GICv3State, 4),
+        VMSTATE_UINT32_ARRAY_V(gicd_iviewre, GICv3State,
+                               GICV3_MAX_ESPI / 16, 2),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -695,6 +697,7 @@ static void arm_gicv3_common_reset_hold(Object *obj, ResetType type)
      * too confusing.
      */
     gicv3_cache_all_target_cpustates(s);
+    gicv3_cache_all_espi_target_cpustates(s);
 
     if (s->irq_reset_nonsecure) {
         /* If we're resetting a TZ-aware GIC as if secure firmware

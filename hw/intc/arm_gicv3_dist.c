@@ -535,6 +535,11 @@ static bool gicd_readl(GICv3State *s, hwaddr offset,
      */
 
     switch (offset) {
+    case 0xf800 ... 0xf8fc: /* GIC-720AE GICD_IVIEWR0E..63E */
+        *data = s->multi_view && attrs.secure &&
+            (offset - 0xf800) * 4 < s->num_espi ?
+            s->gicd_iviewre[(offset - 0xf800) / 4] : 0;
+        return true;
     case 0xf608 ... 0xf6f4: /* GIC-720AE GICD_IVIEWR2..61 */
         *data = s->multi_view && attrs.secure ?
             s->gicd_iviewr[(offset - 0xf600) / 4] : 0;
@@ -894,8 +899,22 @@ static bool gicd_writel(GICv3State *s, hwaddr offset,
      */
 
     switch (offset) {
+    case 0xf800 ... 0xf8fc: /* GIC-720AE GICD_IVIEWR0E..63E */
+    {
+        unsigned index = (offset - 0xf800) / 4;
+        if (s->multi_view && attrs.secure && index * 16 < s->num_espi &&
+            s->gicd_iviewre[index] != value) {
+            s->gicd_iviewre[index] = value;
+            for (unsigned i = index * 16; i < (index + 1) * 16; ++i) {
+                gicv3_cache_espi_target_cpustate(s, i);
+            }
+            gicv3_full_update(s);
+        }
+        return true;
+    }
     case 0xf608 ... 0xf6f4: /* GIC-720AE GICD_IVIEWR2..61 */
-        if (s->multi_view && attrs.secure) {
+        if (s->multi_view && attrs.secure &&
+            s->gicd_iviewr[(offset - 0xf600) / 4] != value) {
             s->gicd_iviewr[(offset - 0xf600) / 4] = value;
             gicv3_cache_all_target_cpustates(s);
             gicv3_full_update(s);

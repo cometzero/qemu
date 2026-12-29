@@ -887,38 +887,37 @@ static inline bool gicv3_lpi_target_valid(GICv3State *s, uint32_t cpu)
     return cpu < s->num_cpu && (!s->multi_view || s->cpu[cpu].gicr_viewr == 1);
 }
 
-/**
- * gicv3_cache_target_cpustate:
- *
- * Update the cached CPU state corresponding to the target for this interrupt
- * (which is kept in s->gicd_irouter_target[]).
- */
-static inline void gicv3_cache_target_cpustate(GICv3State *s, int irq)
+/* Apply the same ownership, affinity and 1-of-N rules to SPIs and ESPIs. */
+static inline GICv3CPUState *gicv3_spi_target(GICv3State *s, int irq,
+                                               uint64_t route, unsigned view)
 {
     GICv3CPUState *cs = NULL;
     int i;
-    uint32_t tgtaff = extract64(s->gicd_irouter[irq], 0, 24) |
-        extract64(s->gicd_irouter[irq], 32, 8) << 24;
+    uint32_t tgtaff = extract64(route, 0, 24) | extract64(route, 32, 8) << 24;
 
     for (i = 0; i < s->num_cpu; i++) {
-        if (s->multi_view) {
-            unsigned view = extract32(s->gicd_iviewr[irq / 16],
-                                      (irq % 16) * 2, 2);
-            if (!view || s->cpu[i].gicr_viewr != view) {
-                continue;
-            }
+        if (s->multi_view && (!view || s->cpu[i].gicr_viewr != view)) {
+            continue;
         }
         /* For IRM, choose a deterministic eligible PE in the owner view.
          * Fixed-affinity routing never falls back across views.
          */
-        if ((s->multi_view && extract64(s->gicd_irouter[irq], 31, 1)) ||
+        if ((s->multi_view && extract64(route, 31, 1)) ||
             s->cpu[i].gicr_typer >> 32 == tgtaff) {
             cs = &s->cpu[i];
             break;
         }
     }
 
-    s->gicd_irouter_target[irq] = cs;
+    return cs;
+}
+
+static inline void gicv3_cache_target_cpustate(GICv3State *s, int irq)
+{
+    unsigned view = extract32(s->gicd_iviewr[irq / 16], (irq % 16) * 2, 2);
+
+    s->gicd_irouter_target[irq] = gicv3_spi_target(s, irq, s->gicd_irouter[irq],
+                                                   view);
 }
 
 /**
@@ -938,19 +937,11 @@ static inline void gicv3_cache_all_target_cpustates(GICv3State *s)
 
 static inline void gicv3_cache_espi_target_cpustate(GICv3State *s, int irq)
 {
-    GICv3CPUState *cs = NULL;
-    int i;
-    uint32_t tgtaff = extract64(s->espi_irouter[irq], 0, 24) |
-        extract64(s->espi_irouter[irq], 32, 8) << 24;
+    unsigned view = extract32(s->gicd_iviewre[irq / 16], (irq % 16) * 2, 2);
 
-    for (i = 0; i < s->num_cpu; i++) {
-        if (s->cpu[i].gicr_typer >> 32 == tgtaff) {
-            cs = &s->cpu[i];
-            break;
-        }
-    }
-
-    s->espi_irouter_target[irq] = cs;
+    s->espi_irouter_target[irq] =
+        gicv3_spi_target(s, GICV3_ESPI_INTID_START + irq,
+                         s->espi_irouter[irq], view);
 }
 
 static inline void gicv3_cache_all_espi_target_cpustates(GICv3State *s)
