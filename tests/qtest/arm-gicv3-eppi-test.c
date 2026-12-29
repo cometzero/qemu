@@ -8,30 +8,13 @@
 #include "libqtest.h"
 #include "qemu/bitops.h"
 #include "hw/intc/arm_gicv3_common.h"
-
-MemTxResult gicv3_redist_read(void *opaque, hwaddr offset, uint64_t *data,
-                              unsigned int size, MemTxAttrs attrs);
-MemTxResult gicv3_redist_write(void *opaque, hwaddr offset, uint64_t data,
-                               unsigned int size, MemTxAttrs attrs);
-void gicv3_redist_update(GICv3CPUState *cs);
-void gicv3_cpuif_virt_irq_fiq_update(GICv3CPUState *cs);
+#include "hw/intc/gicv3_internal.h"
 
 #define GIC_PATH                 "/machine/unattached/device[5]"
 #define GICR_BASE                0x080a0000
 #define GICR_STRIDE              0x20000
-#define GICR_TYPER               0x0008
-#define GICR_SGI_OFFSET          0x10000
-#define GICR_IGROUPR0            0x0080
-#define GICR_ISENABLER0          0x0100
-#define GICR_ICENABLER0          0x0180
-#define GICR_ISPENDR0            0x0200
-#define GICR_ICPENDR0            0x0280
-#define GICR_ISACTIVER0          0x0300
-#define GICR_ICACTIVER0          0x0380
-#define GICR_IPRIORITYR0         0x0400
-#define GICR_ICFGR0              0x0c00
-#define GICR_IGRPMODR0           0x0d00
-#define GICR_NSACR0              0x0e00
+#define GICR_IPRIORITYR0         GICR_IPRIORITYR
+#define GICR_NSACR0              GICR_NSACR
 #define GICR_TYPER_PPINUM_MASK   (0x1fULL << 27)
 #define GICR_TYPER_PPINUM_SHIFT  27
 #define GICD_CTLR_DS_BIT         BIT(6)
@@ -47,6 +30,11 @@ typedef struct DirectRedistFixture {
     GICv3CPUState cpu;
     GICv3RedistRegion region;
 } DirectRedistFixture;
+
+void gicv3_full_update(GICv3State *s)
+{
+    g_assert_not_reached();
+}
 
 void gicv3_redist_update(GICv3CPUState *cs)
 {
@@ -81,7 +69,7 @@ bool memory_region_is_ram_device(const MemoryRegion *mr)
     g_assert_not_reached();
 }
 
-MemTxResult address_space_write(AddressSpace *as, hwaddr addr,
+MemTxResult address_space_write(const AddressSpace *as, hwaddr addr,
                                 MemTxAttrs attrs, const void *buf,
                                 hwaddr len)
 {
@@ -108,7 +96,7 @@ static uint64_t direct_redist_read(DirectRedistFixture *fixture,
     uint64_t value = UINT64_MAX;
 
     g_assert_cmpint(gicv3_redist_read(&fixture->region,
-                                      GICR_SGI_OFFSET + offset,
+                                      offset,
                                       &value, size, attrs), ==, MEMTX_OK);
     return value;
 }
@@ -120,18 +108,13 @@ static void direct_redist_write(DirectRedistFixture *fixture,
     MemTxAttrs attrs = { .secure = secure };
 
     g_assert_cmpint(gicv3_redist_write(&fixture->region,
-                                       GICR_SGI_OFFSET + offset,
+                                       offset,
                                        value, size, attrs), ==, MEMTX_OK);
 }
 
 static uint64_t gicr_base(unsigned int cpu)
 {
     return GICR_BASE + cpu * GICR_STRIDE;
-}
-
-static uint64_t gicr_sgi_base(unsigned int cpu)
-{
-    return gicr_base(cpu) + GICR_SGI_OFFSET;
 }
 
 static QTestState *gicv3_qtest_start(const char *extra_args)
@@ -173,7 +156,7 @@ static void test_pin_normal_ppi_layout(void)
 {
     /* Given: a legacy GIC with no extended PPIs. */
     QTestState *qts = gicv3_qtest_start(NULL);
-    uint64_t sgi = gicr_sgi_base(0);
+    uint64_t sgi = gicr_base(0);
 
     /* When: the normal PPI bank and redistributor discovery are exercised. */
     qtest_writel(qts, sgi + GICR_ISENABLER0, BIT(16));
@@ -216,8 +199,8 @@ static void test_eppi_group_priority_config(void)
     /* Given: CPU0 and CPU4 redistributors with the full EPPI range. */
     QTestState *qts = gicv3_qtest_start(
         "-global arm-gicv3.num-eppi=64");
-    uint64_t cpu0 = gicr_sgi_base(0);
-    uint64_t cpu4 = gicr_sgi_base(4);
+    uint64_t cpu0 = gicr_base(0);
+    uint64_t cpu4 = gicr_base(4);
 
     /* When: first and last EPPI group, priority, config and modifier vary. */
     qtest_writel(qts, cpu0 + GICR_IGROUPR0 + 4, BIT(0));
@@ -249,8 +232,8 @@ static void test_eppi_enable_pending_active(void)
     /* Given: reset first and last EPPI bitmap banks on separate CPUs. */
     QTestState *qts = gicv3_qtest_start(
         "-global arm-gicv3.num-eppi=64");
-    uint64_t cpu0 = gicr_sgi_base(0);
-    uint64_t cpu4 = gicr_sgi_base(4);
+    uint64_t cpu0 = gicr_base(0);
+    uint64_t cpu4 = gicr_base(4);
 
     /* When: software sets enable, pending, and active state. */
     qtest_writel(qts, cpu0 + GICR_ISENABLER0 + 4, BIT(0));
@@ -289,8 +272,8 @@ static void test_eppi_gpio_injection_is_cpu_local(void)
     /* Given: level-sensitive EPPI1056 on CPU0 and EPPI1119 on CPU4. */
     QTestState *qts = gicv3_qtest_start(
         "-global arm-gicv3.num-eppi=64");
-    uint64_t cpu0 = gicr_sgi_base(0);
-    uint64_t cpu4 = gicr_sgi_base(4);
+    uint64_t cpu0 = gicr_base(0);
+    uint64_t cpu4 = gicr_base(4);
     unsigned int cpu4_last = EPPI_GPIO_BASE + 4 * MAX_EPPI_COUNT + 63;
 
     /* When: the two CPU-major EPPI GPIO inputs are asserted. */
@@ -320,8 +303,8 @@ static void test_eppi_reset(void)
     /* Given: configured first and last EPPI state on CPU0 and CPU4. */
     QTestState *qts = gicv3_qtest_start(
         "-global arm-gicv3.num-eppi=64");
-    uint64_t cpu0 = gicr_sgi_base(0);
-    uint64_t cpu4 = gicr_sgi_base(4);
+    uint64_t cpu0 = gicr_base(0);
+    uint64_t cpu4 = gicr_base(4);
 
     qtest_writel(qts, cpu0 + GICR_IGROUPR0 + 4, BIT(0));
     qtest_writel(qts, cpu0 + GICR_ISENABLER0 + 4, BIT(0));
@@ -354,8 +337,8 @@ static void test_eppi_vmstate(void)
     QTestState *source = gicv3_qtest_start(
         "-global arm-gicv3.num-eppi=64");
     QTestState *destination;
-    uint64_t cpu0 = gicr_sgi_base(0);
-    uint64_t cpu4 = gicr_sgi_base(4);
+    uint64_t cpu0 = gicr_base(0);
+    uint64_t cpu4 = gicr_base(4);
 
     qtest_writel(source, cpu0 + GICR_IGROUPR0 + 4, BIT(0));
     qtest_writel(source, cpu0 + GICR_ISPENDR0 + 4, BIT(0));
@@ -390,7 +373,7 @@ static void test_disabled_eppi_range_is_raz_wi(void)
 {
     /* Given: PPInum=0 and therefore no EPPI GPIO or register state. */
     QTestState *qts = gicv3_qtest_start(NULL);
-    uint64_t sgi = gicr_sgi_base(0);
+    uint64_t sgi = gicr_base(0);
 
     /* When: software writes the first and last possible EPPI banks. */
     qtest_writel(qts, sgi + GICR_IGROUPR0 + 4, BIT(0));
@@ -415,7 +398,7 @@ static void test_eppi_range_limits_and_access_width(void)
     /* Given: only one architected 32-EPPI block. */
     QTestState *qts = gicv3_qtest_start(
         "-global arm-gicv3.num-eppi=32");
-    uint64_t sgi = gicr_sgi_base(0);
+    uint64_t sgi = gicr_base(0);
 
     qtest_writel(qts, sgi + GICR_ISENABLER0 + 4, BIT(0));
     qtest_writel(qts, sgi + GICR_ICFGR0 + 8, BIT(1));
@@ -444,7 +427,7 @@ static void test_eppi1087_num32_tail_boundary(void)
     /* Given: EPPI1087 is live and EPPI1088 is beyond a 32-EPPI device. */
     QTestState *qts = gicv3_qtest_start(
         "-global arm-gicv3.num-eppi=32");
-    uint64_t sgi = gicr_sgi_base(0);
+    uint64_t sgi = gicr_base(0);
 
     qtest_writel(qts, sgi + GICR_ISENABLER0, BIT(16));
     qtest_writel(qts, sgi + GICR_IGROUPR0 + 4, BIT(31));
@@ -489,7 +472,7 @@ static void test_eppi1088_num64_live_boundary(void)
     /* Given: adjacent EPPI1087/1088 banks on a 64-EPPI device. */
     QTestState *qts = gicv3_qtest_start(
         "-global arm-gicv3.num-eppi=64");
-    uint64_t sgi = gicr_sgi_base(0);
+    uint64_t sgi = gicr_base(0);
 
     /* When: both sides of the boundary receive distinct complete state. */
     qtest_writel(qts, sgi + GICR_IGROUPR0 + 4, BIT(31));
@@ -701,7 +684,7 @@ static void test_eppi_nonsecure_group0_access(void)
         "-machine virt,gic-version=3,secure=on -m 64M "
         "-nodefaults -smp %u -global arm-gicv3.num-eppi=64",
         TEST_CPU_COUNT);
-    uint64_t sgi = gicr_sgi_base(0);
+    uint64_t sgi = gicr_base(0);
 
     /* When: Non-secure qtest transactions write every Task22 state family. */
     qtest_writel(qts, sgi + GICR_IGROUPR0 + 4, BIT(0));
