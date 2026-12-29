@@ -18,6 +18,7 @@
 #include "qemu/cutils.h"
 #include "trace.h"
 #include "ufs.h"
+#include "ufs-rpmb.h"
 
 #define SCSI_COMMAND_FAIL (-1)
 
@@ -48,7 +49,9 @@ void ufs_build_scsi_response_upiu(UfsRequest *req, uint8_t *sense,
     }
 
     if (status != 0) {
-        ufs_build_upiu_sense_data(req, sense, sense_len);
+        if (sense_len) {
+            ufs_build_upiu_sense_data(req, sense, sense_len);
+        }
         response = UFS_COMMAND_RESULT_FAIL;
     }
 
@@ -326,6 +329,12 @@ static UfsReqResult ufs_emulate_scsi_cmd(UfsLu *lu, UfsRequest *req)
     uint8_t sense_buf[UFS_SENSE_SIZE];
     uint8_t scsi_status;
     int len = 0;
+
+    if (lun == UFS_UPIU_RPMB_WLUN && req->hc->rpmb &&
+        (req->req_upiu.sc.cdb[0] == SECURITY_PROTOCOL_OUT ||
+         req->req_upiu.sc.cdb[0] == SECURITY_PROTOCOL_IN)) {
+        return ufs_rpmb_scsi(req);
+    }
 
     switch (req->req_upiu.sc.cdb[0]) {
     case READ_6:

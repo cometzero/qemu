@@ -26,6 +26,7 @@
 #include "migration/vmstate.h"
 #include "qapi/error.h"
 #include "ufs.h"
+#include "ufs-rpmb.h"
 #include "scsi/constants.h"
 #include "trace.h"
 
@@ -786,6 +787,7 @@ static void ufs_write_reg(UfsHc *u, hwaddr offset, uint32_t data, unsigned size)
         } else if (FIELD_EX32(u->reg.hce, HCE, HCE) &&
                    !FIELD_EX32(data, HCE, HCE)) {
             u->reg.hcs = 0;
+            ufs_rpmb_reset(u);
             u->reg.hce = FIELD_DP32(u->reg.hce, HCE, HCE, 0);
         }
         break;
@@ -1873,12 +1875,6 @@ static QueryRespCode ufs_exec_query_attr(UfsRequest *req, int op)
     return ret;
 }
 
-static const RpmbUnitDescriptor rpmb_unit_desc = {
-    .length = sizeof(RpmbUnitDescriptor),
-    .descriptor_idn = 2,
-    .unit_index = UFS_UPIU_RPMB_WLUN,
-    .lu_enable = 0,
-};
 
 static QueryRespCode ufs_read_unit_desc(UfsRequest *req)
 {
@@ -1892,7 +1888,7 @@ static QueryRespCode ufs_read_unit_desc(UfsRequest *req)
     }
 
     if (lun == UFS_UPIU_RPMB_WLUN) {
-        memcpy(&req->rsp_upiu.qr.data, &rpmb_unit_desc, rpmb_unit_desc.length);
+        ufs_rpmb_unit_desc(u, (RpmbUnitDescriptor *)req->rsp_upiu.qr.data);
     } else {
         memcpy(&req->rsp_upiu.qr.data, &u->lus[lun]->unit_desc,
                sizeof(u->lus[lun]->unit_desc));
@@ -2711,6 +2707,7 @@ void ufs_init_hc(UfsHc *u)
     u->device_desc.device_sub_class = 0x01;
     u->device_desc.number_lu = 0x00;
     u->device_desc.number_wlu = 0x04;
+    u->device_desc.security_lu = u->rpmb != NULL;
     /* TODO: Revisit it when Power Management is implemented */
     u->device_desc.init_power_mode = 0x01; /* Active Mode */
     u->device_desc.high_priority_lun = 0x7F; /* Same Priority */
@@ -2797,7 +2794,7 @@ static void ufs_realize_sysbus(DeviceState *dev, Error **errp)
     u->irq_raise = ufs_sysbus_irq_raise;
     u->irq_lower = ufs_sysbus_irq_lower;
 
-    if (!ufs_check_constraints(u, errp)) {
+    if (!ufs_check_constraints(u, errp) || !ufs_rpmb_realize(u, errp)) {
         return;
     }
 
@@ -2815,6 +2812,7 @@ static void ufs_realize_sysbus(DeviceState *dev, Error **errp)
 
 void ufs_exit_common(UfsHc *u)
 {
+    g_clear_pointer(&u->rpmb, g_free);
     timer_del(&u->idle_timer);
     qemu_free_irq(u->irq);
 
@@ -2850,6 +2848,7 @@ static void ufs_exit_sysbus(DeviceState *dev)
 static const Property ufs_props[] = {
     DEFINE_PROP_STRING("serial", UfsHc, params.serial),
     DEFINE_PROP_UINT8("boot-lun", UfsHc, params.boot_lun, 0),
+    DEFINE_PROP_DRIVE("rpmb", UfsHc, rpmb_blk),
     DEFINE_PROP_UINT8("nutrs", UfsHc, params.nutrs, 32),
     DEFINE_PROP_UINT8("nutmrs", UfsHc, params.nutmrs, 8),
     DEFINE_PROP_BOOL("mcq", UfsHc, params.mcq, false),
