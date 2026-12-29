@@ -290,14 +290,15 @@ static QTestState *live_qtest_start(void)
     return qts;
 }
 
-static QTestState *live_qtest_start_960_spis(void)
+static QTestState *live_qtest_start_960_spis(bool gic720ae)
 {
     QTestState *qts = qtest_initf(
         "-machine virt,gic-version=3,virtualization=off,gic-num-spi=960 "
+        "-global arm-gicv3.gic720ae=%s "
         "-cpu max -m 64M -nodefaults -smp 2 -accel tcg -S "
         "-global arm-gicv3.num-espi=1024 "
         "-global arm-gicv3.num-eppi=64 "
-        "-device loader,file=%s,cpu-num=0", guest_elf);
+        "-device loader,file=%s,cpu-num=0", gic720ae ? "on" : "off", guest_elf);
 
     qtest_qmp_assert_success(qts, "{'execute':'cont'}");
     wait_for_value(qts, MAILBOX_READY(0), 1);
@@ -440,6 +441,28 @@ static void reset_irq_result(QTestState *qts, unsigned int cpu)
     qtest_writeq(qts, MAILBOX_IAR(cpu), 0);
 }
 
+static void test_live_mbi_irm(void)
+{
+    QTestState *qts = live_qtest_start_960_spis(true);
+
+    guest_command(qts, 0, 3);
+    guest_command(qts, 1, 3);
+    configure_spi(qts, 32, 0x40, 0);
+    qtest_writeq(qts, GICD_BASE + GICD_IROUTER + 32 * 8, BIT(31));
+    qtest_writel(qts, GICR_BASE + GICR_CTLR, GICR_CTLR_DPG1NS);
+    qtest_writel(qts, GICR_BASE + GICR_STRIDE + GICR_CTLR, GICR_CTLR_DPG1NS);
+    qtest_writew(qts, GICD_BASE + GICD_SETSPI_NSR, 32);
+    g_assert_cmphex(qtest_readl(qts, GICD_BASE + GICD_ISPENDR + 4), ==, 1);
+    qtest_writel(qts, GICD_BASE + GICD_CLRSPI_NSR, 32);
+    g_assert_cmphex(qtest_readl(qts, GICD_BASE + GICD_ISPENDR + 4), ==, 0);
+    qtest_writel(qts, GICD_BASE + GICD_SETSPI_NSR, 32);
+    qtest_writel(qts, GICR_BASE + GICR_STRIDE + GICR_CTLR, 0);
+    wait_for_value(qts, MAILBOX_PHASE(1), 2);
+    g_assert_cmpuint(qtest_readq(qts, MAILBOX_IAR(1)), ==, 32);
+    g_assert_cmpuint(qtest_readq(qts, MAILBOX_PHASE(0)), ==, 0);
+    qtest_quit(qts);
+}
+
 static void test_live_normal_spi_ppi(void)
 {
     QTestState *qts = live_qtest_start();
@@ -473,7 +496,7 @@ static void test_live_spi991_eoimode1_dir(void)
     static const uint32_t invalid_gic_sizes[] = {
         257, 959, 961, 992, 1024, UINT32_MAX,
     };
-    QTestState *qts = live_qtest_start_960_spis();
+    QTestState *qts = live_qtest_start_960_spis(false);
 
     for (size_t i = 0; i < ARRAY_SIZE(below_virt_minimum); i++) {
         assert_invalid_spi_count(below_virt_minimum[i], true);
@@ -742,6 +765,8 @@ int main(int argc, char **argv)
                    test_eppi_priority_competition);
     qtest_add_func("/arm-gicv3-ext-range-cpuif/group/disabled",
                    test_extended_group_disable);
+    qtest_add_func("/arm-gicv3-ext-range-cpuif/live/mbi-irm",
+                   test_live_mbi_irm);
     qtest_add_func("/arm-gicv3-ext-range-cpuif/live/normal-spi-ppi",
                    test_live_normal_spi_ppi);
     qtest_add_func("/arm-gicv3-ext-range-cpuif/live/spi991-eoimode1-dir",

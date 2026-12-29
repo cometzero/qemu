@@ -505,25 +505,53 @@ static bool gicd_writeb(GICv3State *s, hwaddr offset,
 static bool gicd_readw(GICv3State *s, hwaddr offset,
                        uint64_t *data, MemTxAttrs attrs)
 {
-    /* Only GICD_SETSPI_NSR, GICD_CLRSPI_NSR, GICD_SETSPI_SR and GICD_SETSPI_NSR
-     * support 16 bit accesses, and those registers are all part of the
-     * optional message-based SPI feature which this GIC does not currently
-     * implement (ie for us GICD_TYPER.MBIS == 0), so for us they are
-     * reserved.
-     */
+    if (s->gic720ae && offset >= GICD_SETSPI_NSR &&
+        offset <= GICD_CLRSPI_SR && !(offset & 7)) {
+        *data = 0;
+        return true;
+    }
     return false;
 }
 
 static bool gicd_writew(GICv3State *s, hwaddr offset,
                         uint64_t value, MemTxAttrs attrs)
 {
-    /* Only GICD_SETSPI_NSR, GICD_CLRSPI_NSR, GICD_SETSPI_SR and GICD_SETSPI_NSR
-     * support 16 bit accesses, and those registers are all part of the
-     * optional message-based SPI feature which this GIC does not currently
-     * implement (ie for us GICD_TYPER.MBIS == 0), so for us they are
-     * reserved.
-     */
-    return false;
+    unsigned irq = (uint16_t)value;
+    unsigned reg = (irq / 32) * 4;
+    uint32_t bit = 1u << (irq % 32);
+
+    if (!s->gic720ae || offset < GICD_SETSPI_NSR ||
+        offset > GICD_CLRSPI_SR || (offset & 7)) {
+        return false;
+    }
+    if (offset >= GICD_SETSPI_SR) {
+        if (!attrs.secure || (s->gicd_ctlr & GICD_CTLR_DS)) {
+            return true;
+        }
+    } else {
+        attrs.secure = false;
+    }
+    if (irq >= GICV3_ESPI_INTID_START &&
+        irq - GICV3_ESPI_INTID_START < s->num_espi) {
+        unsigned index = (irq - GICV3_ESPI_INTID_START) & ~31u;
+
+        if (offset == GICD_SETSPI_NSR || offset == GICD_SETSPI_SR) {
+            gicd_set_espi_bitmap_reg(s, attrs, s->espi_pending, 1, index, bit);
+        } else {
+            gicd_clear_espi_bitmap_reg(s, attrs, s->espi_pending, 2,
+                                       index, bit);
+        }
+        gicv3_full_update(s);
+        return true;
+    }
+    if (offset == GICD_SETSPI_NSR || offset == GICD_SETSPI_SR) {
+        gicd_write_set_bitmap_reg(s, attrs, s->pending, mask_nsacr_ge1,
+                                  reg, bit);
+    } else {
+        gicd_write_clear_bitmap_reg(s, attrs, s->pending, mask_nsacr_ge2,
+                                    reg, bit);
+    }
+    return true;
 }
 
 static bool gicd_readl(GICv3State *s, hwaddr offset,
@@ -535,6 +563,11 @@ static bool gicd_readl(GICv3State *s, hwaddr offset,
      */
 
     switch (offset) {
+    case GICD_SETSPI_NSR:
+    case GICD_CLRSPI_NSR:
+    case GICD_SETSPI_SR:
+    case GICD_CLRSPI_SR:
+        return gicd_readw(s, offset, data, attrs);
     case 0xf800 ... 0xf8fc: /* GIC-720AE GICD_IVIEWR0E..63E */
         *data = s->multi_view && attrs.secure &&
             (offset - 0xf800) * 4 < s->num_espi ?
@@ -575,7 +608,7 @@ static bool gicd_readl(GICv3State *s, hwaddr offset,
          * LPIS == 1 (LPIs are supported if affinity routing is enabled)
          * num_LPIs == 0b00000 (bits [15:11],Number of LPIs as indicated
          *                      by GICD_TYPER.IDbits)
-         * MBIS == 0 (message-based SPIs not supported)
+         * MBIS is set on GIC-720AE
          * SecurityExtn == 1 if security extns supported
          * NMI = 1 if Non-maskable interrupt property is supported
          * CPUNumber == 0 since for us ARE is always 1
@@ -596,7 +629,7 @@ static bool gicd_readl(GICv3State *s, hwaddr offset,
             espi = GICD_TYPER_ESPI |
                 ((s->num_espi / 32 - 1) << GICD_TYPER_ESPI_RANGE_SHIFT);
         }
-        *data = espi | (s->gic720ae ? 0 : (1u << 25)) |
+        *data = espi | (s->gic720ae ? (1u << 16) : (1u << 25)) |
             (1 << 24) | (dvis << 18) |
             (sec_extn << 10) |
             (s->nmi_support << GICD_TYPER_NMI_SHIFT) |
@@ -900,6 +933,11 @@ static bool gicd_writel(GICv3State *s, hwaddr offset,
      */
 
     switch (offset) {
+    case GICD_SETSPI_NSR:
+    case GICD_CLRSPI_NSR:
+    case GICD_SETSPI_SR:
+    case GICD_CLRSPI_SR:
+        return gicd_writew(s, offset, value, attrs);
     case 0xf800 ... 0xf8fc: /* GIC-720AE GICD_IVIEWR0E..63E */
     {
         unsigned index = (offset - 0xf800) / 4;
