@@ -27,7 +27,6 @@
 #include "scsi/constants.h"
 #include "trace.h"
 #include "ufs.h"
-#include "ufs-rpmb.h"
 
 static MemTxResult ufs_pci_dma_read(UfsHc *u, dma_addr_t addr, void *buf,
                                     dma_addr_t len)
@@ -79,7 +78,7 @@ static void ufs_realize_pci(PCIDevice *pci_dev, Error **errp)
     u->irq_raise = ufs_pci_irq_raise;
     u->irq_lower = ufs_pci_irq_lower;
 
-    if (!ufs_check_constraints(u, errp) || !ufs_rpmb_realize(u, errp)) {
+    if (!ufs_check_constraints(u, errp)) {
         return;
     }
 

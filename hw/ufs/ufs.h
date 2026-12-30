@@ -83,7 +83,6 @@ typedef UfsReqResult (*UfsScsiOp)(struct UfsLu *, UfsRequest *);
 typedef struct UfsLu {
     DeviceState qdev;
     uint8_t lun;
-    uint8_t boot_id;
     UnitDescriptor unit_desc;
     SCSIBus bus;
     SCSIDevice *scsi_dev;
@@ -93,7 +92,6 @@ typedef struct UfsLu {
 
 typedef struct UfsParams {
     char *serial;
-    uint8_t boot_lun; /* Initial bBootLunEn */
     uint8_t nutrs; /* Number of UTP Transfer Request Slots */
     uint8_t nutmrs; /* Number of UTP Task Management Request Slots */
     bool mcq; /* Multiple Command Queue support */
@@ -167,8 +165,6 @@ typedef struct UfsHc {
     UfsLu dev_wlu;
     UfsLu boot_wlu;
     UfsLu rpmb_wlu;
-    BlockBackend *rpmb_blk;
-    struct UfsRpmb *rpmb;
     DeviceDescriptor device_desc;
     GeometryDescriptor geometry_desc;
     Attributes attributes;
@@ -325,10 +321,6 @@ static inline bool is_wlun(uint8_t lun)
             lun == UFS_UPIU_RPMB_WLUN);
 }
 
-UfsLu *ufs_boot_lu(UfsHc *u, uint32_t boot_id);
-void ufs_build_scsi_response_upiu(UfsRequest *req, uint8_t *sense,
-                                  uint32_t sense_len, uint32_t transfered_len,
-                                  int16_t status);
 void ufs_build_upiu_header(UfsRequest *req, uint8_t trans_type, uint8_t flags,
                            uint8_t response, uint8_t scsi_status,
                            uint16_t data_segment_length);

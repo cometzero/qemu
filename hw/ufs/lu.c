@@ -18,7 +18,6 @@
 #include "qemu/cutils.h"
 #include "trace.h"
 #include "ufs.h"
-#include "ufs-rpmb.h"
 
 #define SCSI_COMMAND_FAIL (-1)
 
@@ -30,9 +29,10 @@ static void ufs_build_upiu_sense_data(UfsRequest *req, uint8_t *sense,
     memcpy(req->rsp_upiu.sr.sense_data, sense, sense_len);
 }
 
-void ufs_build_scsi_response_upiu(UfsRequest *req, uint8_t *sense,
-                                  uint32_t sense_len, uint32_t transfered_len,
-                                  int16_t status)
+static void ufs_build_scsi_response_upiu(UfsRequest *req, uint8_t *sense,
+                                         uint32_t sense_len,
+                                         uint32_t transfered_len,
+                                         int16_t status)
 {
     uint32_t expected_len = be32_to_cpu(req->req_upiu.sc.exp_data_transfer_len);
     uint8_t flags = 0, response = UFS_COMMAND_RESULT_SUCCESS;
@@ -49,9 +49,7 @@ void ufs_build_scsi_response_upiu(UfsRequest *req, uint8_t *sense,
     }
 
     if (status != 0) {
-        if (sense_len) {
-            ufs_build_upiu_sense_data(req, sense, sense_len);
-        }
+        ufs_build_upiu_sense_data(req, sense, sense_len);
         response = UFS_COMMAND_RESULT_FAIL;
     }
 
@@ -310,18 +308,6 @@ static int ufs_emulate_wlun_inquiry(UfsRequest *req, uint8_t *outbuf,
     return SCSI_INQUIRY_LEN;
 }
 
-UfsLu *ufs_boot_lu(UfsHc *u, uint32_t boot_id)
-{
-    if (boot_id == 1 || boot_id == 2) {
-        for (unsigned i = 0; i < UFS_MAX_LUS; i++) {
-            if (u->lus[i] && u->lus[i]->boot_id == boot_id) {
-                return u->lus[i];
-            }
-        }
-    }
-    return NULL;
-}
-
 static UfsReqResult ufs_emulate_scsi_cmd(UfsLu *lu, UfsRequest *req)
 {
     uint8_t lun = lu->lun;
@@ -330,30 +316,7 @@ static UfsReqResult ufs_emulate_scsi_cmd(UfsLu *lu, UfsRequest *req)
     uint8_t scsi_status;
     int len = 0;
 
-    if (lun == UFS_UPIU_RPMB_WLUN && req->hc->rpmb &&
-        (req->req_upiu.sc.cdb[0] == SECURITY_PROTOCOL_OUT ||
-         req->req_upiu.sc.cdb[0] == SECURITY_PROTOCOL_IN)) {
-        return ufs_rpmb_scsi(req);
-    }
-
     switch (req->req_upiu.sc.cdb[0]) {
-    case READ_6:
-    case READ_10:
-    case READ_16:
-    case TEST_UNIT_READY:
-        if (lun == UFS_UPIU_BOOT_WLUN && req->hc->device_desc.boot_enable) {
-            UfsHc *u = req->hc;
-            UfsLu *backing = ufs_boot_lu(u, u->attributes.boot_lun_en);
-
-            if (backing) {
-                return backing->scsi_op(backing, req);
-            }
-            scsi_build_sense(sense_buf, SENSE_CODE(LUN_NOT_SUPPORTED));
-        } else {
-            scsi_build_sense(sense_buf, SENSE_CODE(INVALID_OPCODE));
-        }
-        scsi_status = CHECK_CONDITION;
-        break;
     case REPORT_LUNS:
         len = ufs_emulate_report_luns(req, outbuf, sizeof(outbuf));
         if (len == SCSI_COMMAND_FAIL) {
@@ -431,7 +394,6 @@ static UfsReqResult ufs_process_scsi_cmd(UfsLu *lu, UfsRequest *req)
 static const Property ufs_lu_props[] = {
     DEFINE_PROP_DRIVE("drive", UfsLu, conf.blk),
     DEFINE_PROP_UINT8("lun", UfsLu, lun, 0),
-    DEFINE_PROP_UINT8("boot-id", UfsLu, boot_id, 0),
 };
 
 static bool ufs_add_lu(UfsHc *u, UfsLu *lu, Error **errp)
@@ -451,16 +413,6 @@ static bool ufs_add_lu(UfsHc *u, UfsLu *lu, Error **errp)
         return false;
     }
 
-    if (lu->boot_id) {
-        if (lu->boot_id > 2 || ufs_boot_lu(u, lu->boot_id)) {
-            error_setg(errp, "Invalid or duplicate UFS boot-id %u",
-                       lu->boot_id);
-            return false;
-        }
-        u->device_desc.device_sub_class = 0; /* Embedded bootable device */
-        u->device_desc.boot_enable = 1;
-        lu->unit_desc.boot_lun_id = lu->boot_id;
-    }
     u->lus[lu->lun] = lu;
     u->device_desc.number_lu++;
     raw_dev_cap += (brdv_len >> UFS_GEOMETRY_CAPACITY_SHIFT);
@@ -552,11 +504,15 @@ void ufs_lu_realize_common(UfsLu *lu, BlockBackend *blk, UfsHc *u, Error **errp)
         return;
     }
 
-    /*
-     * The child scsi-hd configures the block size and backend permissions.
-     * Acquiring write access here as well would reopen the same image twice
-     * around blk_detach_dev() and can conflict with its own file lock.
-     */
+    if (!blkconf_blocksizes(&lu->conf, errp)) {
+        return;
+    }
+
+    if (!blkconf_apply_backend_options(&lu->conf, !blk_supports_write_perm(blk),
+                                       true, errp)) {
+        return;
+    }
+
     ufs_init_lu(lu);
     if (!ufs_add_lu(u, lu, errp)) {
         return;

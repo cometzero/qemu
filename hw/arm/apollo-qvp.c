@@ -49,7 +49,6 @@ struct ApolloMachineState {
     void *fdt;
     int fdt_size;
     bool i2s_dma;
-    bool ufs;
 };
 
 static uint64_t apollo_mpidr(unsigned int cpu)
@@ -436,18 +435,6 @@ static void apollo_init(MachineState *ms)
                           0x200, virtio_spi[i]);
         qemu_fdt_setprop(s->fdt, node, "dma-coherent", NULL, 0);
     }
-    if (s->ufs) {
-        DeviceState *dev = qdev_new("ufs-sysbus");
-        const char *node = "/ufs@30070000";
-
-        qdev_prop_set_string(dev, "serial", "ApolloUFS");
-        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
-        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0x30070000);
-        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
-                           qdev_get_gpio_in(s->gic, 262));
-        apollo_fdt_device(s, node, "qemu,ufs-hci", 0x30070000, 0x10000, 262);
-        qemu_fdt_setprop(s->fdt, node, "dma-coherent", NULL, 0);
-    }
     s->bootinfo.ram_size = low_size;
     s->bootinfo.loader_start = APOLLO_RAM_BASE;
     s->bootinfo.board_id = -1;
@@ -455,16 +442,6 @@ static void apollo_init(MachineState *ms)
     s->bootinfo.modify_dtb = apollo_modify_dtb;
     s->bootinfo.psci_conduit = QEMU_PSCI_CONDUIT_SMC;
     arm_load_kernel(ARM_CPU(first_cpu), ms, &s->bootinfo);
-}
-
-static bool apollo_get_ufs(Object *obj, Error **errp)
-{
-    return APOLLO_MACHINE(obj)->ufs;
-}
-
-static void apollo_set_ufs(Object *obj, bool value, Error **errp)
-{
-    APOLLO_MACHINE(obj)->ufs = value;
 }
 
 static bool apollo_get_i2s_dma(Object *obj, Error **errp)
@@ -494,9 +471,6 @@ static void apollo_class_init(ObjectClass *oc, const void *data)
     mc->max_cpus = 16;
     mc->no_cdrom = true;
     mc->no_floppy = true;
-    object_class_property_add_bool(oc, "ufs", apollo_get_ufs, apollo_set_ufs);
-    object_class_property_set_description(oc, "ufs",
-        "Enable the Apollo UFS controller at 0x30070000");
     object_class_property_add_bool(oc, "i2s-dma", apollo_get_i2s_dma,
                                    apollo_set_i2s_dma);
     object_class_property_set_description(oc, "i2s-dma",
