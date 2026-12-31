@@ -221,6 +221,9 @@ typedef struct UfsHc {
     UfsLu dev_wlu;
     UfsLu boot_wlu;
     UfsLu rpmb_wlu;
+    BlockBackend *config_blk;
+    UfsConfigDescriptor config;
+    bool config_failed;
     BlockBackend *rpmb_blk;
     struct UfsRpmb *rpmb;
     DeviceDescriptor device_desc;
@@ -372,6 +375,10 @@ void ufs_build_scsi_response_upiu(UfsRequest *req, uint8_t *sense,
 void ufs_build_upiu_header(UfsRequest *req, uint8_t trans_type, uint8_t flags,
                            uint8_t response, uint8_t scsi_status,
                            uint16_t data_segment_length);
+bool ufs_config_load(UfsHc *u, Error **errp);
+bool ufs_config_select(UfsHc *u, uint8_t selected);
+QueryRespCode ufs_config_write(UfsRequest *req);
+void ufs_config_descriptor(UfsHc *u, unsigned index, UfsConfigDescriptor *desc);
 void ufs_build_query_response(UfsRequest *req);
 void ufs_complete_req(UfsRequest *req, UfsReqResult req_result);
 bool ufs_fit_data_buffer(UfsRequest *req, uint64_t len);

@@ -267,7 +267,7 @@ static int ufs_emulate_report_luns(UfsRequest *req, uint8_t *outbuf,
 
     if (report_lun_cmd == 0 || report_lun_cmd == 2) {
         for (uint8_t lun = 0; lun < UFS_MAX_LUS; ++lun) {
-            if (u->lus[lun] &&
+            if (u->lus[lun] && u->lus[lun]->unit_desc.lu_enable &&
                 !ufs_append_lun(outbuf, outbuf_len, &len, lun, 0)) {
                 break;
             }
@@ -523,6 +523,24 @@ static bool ufs_add_lu(UfsHc *u, UfsLu *lu, Error **errp)
         return false;
     }
 
+    if (u->config_blk) {
+        const UfsUnitConfig *slot;
+
+        if (lu->boot_id || lu->lun >= UFS_CONFIG_LUS_PER_DESC ||
+            brdv_len <= 0 || brdv_len % ufs_unit_to_byte(u, 1)) {
+            error_setg(errp, "lu-config needs aligned slots without boot-id");
+            return false;
+        }
+        slot = &u->config.units[lu->lun];
+        if (u->config.length &&
+            ufs_unit_to_byte(u, be32_to_cpu(slot->num_alloc_units)) !=
+            brdv_len) {
+            error_setg(errp, "LU%u size conflicts with lu-config", lu->lun);
+            return false;
+        }
+        lu->unit_desc.lu_enable = slot->lu_enable;
+        lu->boot_id = slot->boot_lun_id;
+    }
     if (lu->boot_id) {
         if (lu->boot_id > 2 || ufs_boot_lu(u, lu->boot_id)) {
             error_setg(errp, "Invalid or duplicate UFS boot-id %u",
@@ -534,7 +552,7 @@ static bool ufs_add_lu(UfsHc *u, UfsLu *lu, Error **errp)
         lu->unit_desc.boot_lun_id = lu->boot_id;
     }
     u->lus[lu->lun] = lu;
-    u->device_desc.number_lu++;
+    u->device_desc.number_lu += lu->unit_desc.lu_enable;
     raw_dev_cap += (brdv_len >> UFS_GEOMETRY_CAPACITY_SHIFT);
     u->geometry_desc.total_raw_device_capacity = cpu_to_be64(raw_dev_cap);
     return true;

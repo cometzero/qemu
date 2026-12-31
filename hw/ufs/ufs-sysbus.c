@@ -36,6 +36,7 @@ static void ufs_sysbus_init(Object *obj)
 }
 
 static const Property ufs_sysbus_props[] = {
+    DEFINE_PROP_DRIVE("lu-config", SysbusUfsState, ufs.config_blk),
     DEFINE_PROP_STRING("serial", SysbusUfsState, ufs.params.serial),
     DEFINE_PROP_UINT8("boot-lun", SysbusUfsState, ufs.params.boot_lun, 0),
     DEFINE_PROP_DRIVE("rpmb", SysbusUfsState, ufs.rpmb_blk),

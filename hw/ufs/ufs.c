@@ -1615,7 +1615,9 @@ static UfsReqResult ufs_exec_scsi_cmd(UfsRequest *req)
 
     trace_ufs_exec_scsi_cmd(req->slot, lun, req->req_upiu.sc.cdb[0]);
 
-    if (!is_wlun(lun) && (lun >= UFS_MAX_LUS || u->lus[lun] == NULL)) {
+    if (!is_wlun(lun) &&
+        (lun >= UFS_MAX_LUS || !u->lus[lun] ||
+         !u->lus[lun]->unit_desc.lu_enable)) {
         const uint8_t *cdb = req->req_upiu.sc.cdb;
 
         /* U-Boot probes all normal LUNs with a standard INQUIRY. */
@@ -2254,6 +2256,9 @@ static QueryRespCode ufs_write_attr_value(UfsHc *u, uint8_t idn, uint32_t value)
         if (value && !ufs_boot_lu(u, value)) {
             return UFS_QUERY_RESULT_INVALID_VALUE;
         }
+        if (!ufs_config_select(u, value)) {
+            return UFS_QUERY_RESULT_GENERAL_FAILURE;
+        }
         u->attributes.boot_lun_en = value;
         break;
     case UFS_QUERY_ATTR_IDN_ACTIVE_ICC_LVL:
@@ -2361,7 +2366,7 @@ static QueryRespCode ufs_exec_query_attr(UfsRequest *req, int op)
     return ret;
 }
 
-static void ufs_config_descriptor(UfsHc *u, unsigned index,
+void ufs_config_descriptor(UfsHc *u, unsigned index,
                                   UfsConfigDescriptor *desc)
 {
     const DeviceDescriptor *d = &u->device_desc;
@@ -2390,7 +2395,7 @@ static void ufs_config_descriptor(UfsHc *u, unsigned index,
         const UnitDescriptor *ud;
         uint64_t bytes, units;
 
-        if (!lu) {
+        if (!lu || !lu->unit_desc.lu_enable) {
             continue;
         }
         ud = &lu->unit_desc;
@@ -2416,13 +2421,22 @@ static QueryRespCode ufs_read_unit_desc(UfsRequest *req)
     uint8_t lun = req->req_upiu.qr.index;
 
     if (lun != UFS_UPIU_RPMB_WLUN &&
-        (lun >= UFS_MAX_LUS || u->lus[lun] == NULL)) {
+        (lun >= UFS_MAX_LUS || !u->lus[lun])) {
         trace_ufs_err_query_invalid_index(req->req_upiu.qr.opcode, lun);
         return UFS_QUERY_RESULT_INVALID_INDEX;
     }
 
     if (lun == UFS_UPIU_RPMB_WLUN) {
         ufs_rpmb_unit_desc(u, (RpmbUnitDescriptor *)req->rsp_upiu.qr.data);
+    } else if (!u->lus[lun]->unit_desc.lu_enable) {
+        /* Hosts discover the descriptor length before provisioning LU0. */
+        UnitDescriptor disabled = {
+            .length = sizeof(disabled),
+            .descriptor_idn = UFS_QUERY_DESC_IDN_UNIT,
+            .unit_index = lun,
+        };
+
+        memcpy(req->rsp_upiu.qr.data, &disabled, sizeof(disabled));
     } else {
         memcpy(&req->rsp_upiu.qr.data, &u->lus[lun]->unit_desc,
                sizeof(u->lus[lun]->unit_desc));
@@ -2538,7 +2552,10 @@ static QueryRespCode ufs_read_desc(UfsRequest *req)
         uint8_t index = req->req_upiu.qr.index;
         UfsConfigDescriptor config;
 
-        if (!object_dynamic_cast(OBJECT(u->dev), TYPE_SYSBUS_UFS)) {
+        if (u->config_blk && index) {
+            status = UFS_QUERY_RESULT_INVALID_INDEX;
+        } else if (!u->config_blk &&
+                   !object_dynamic_cast(OBJECT(u->dev), TYPE_SYSBUS_UFS)) {
             status = UFS_QUERY_RESULT_INVALID_IDN;
         } else if (index >= UFS_MAX_LUS / UFS_CONFIG_LUS_PER_DESC) {
             status = UFS_QUERY_RESULT_INVALID_INDEX;
@@ -2627,8 +2644,7 @@ static QueryRespCode ufs_exec_query_write(UfsRequest *req)
         status = UFS_QUERY_RESULT_SUCCESS;
         break;
     case UFS_UPIU_QUERY_OPCODE_WRITE_DESC:
-        /* write descriptor is not supported */
-        status = UFS_QUERY_RESULT_NOT_WRITEABLE;
+        status = ufs_config_write(req);
         break;
     case UFS_UPIU_QUERY_OPCODE_WRITE_ATTR:
         status = ufs_exec_query_attr(req, UFS_QUERY_ATTR_WRITE);
@@ -3311,7 +3327,7 @@ static void ufs_init_hc(UfsHc *u)
     u->attributes.max_data_in_size = 0x08;
     u->attributes.max_data_out_size = 0x08;
     u->attributes.ref_clk_freq = 0x01; /* 26 MHz */
-    /* Configuration descriptors are read-only. */
+    /* Only a blank lu-config backend permits provisioning. */
     u->attributes.config_descr_lock = 0x01;
     u->attributes.max_num_of_rtt = 0x02;
     u->attributes.device_too_high_temp_boundary = UFS_TOO_HIGH_TEMP_BOUNDARY;
@@ -3434,6 +3450,10 @@ bool ufs_realize(UfsHc *u, DeviceState *dev, AddressSpace *dma_as, Error **errp)
 
     ufs_init_state(u);
     ufs_init_hc(u);
+    if (!ufs_config_load(u, errp)) {
+        ufs_unrealize(u);
+        return false;
+    }
     memory_region_init_io(&u->iomem, OBJECT(dev), &ufs_mmio_ops, u, "ufs",
                           u->reg_size);
 
