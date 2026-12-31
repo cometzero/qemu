@@ -287,10 +287,11 @@ static int ufs_mcq_poll_cq(QUfs *ufs, UfsCqEntry *cqe, uint16_t n_cqe)
     return ix;
 }
 
-static enum UtpOcsCodes ufs_send_query(QUfs *ufs, uint8_t query_function,
+static enum UtpOcsCodes ufs_query_data(QUfs *ufs, uint8_t query_function,
                                        uint8_t query_opcode, uint8_t idn,
                                        uint8_t index, uint8_t selector,
-                                       uint32_t attr_value, UtpUpiuRsp *rsp_out)
+                                       uint32_t attr_value, UtpUpiuRsp *rsp_out,
+                                       const UfsConfigDescriptor *config)
 {
     int cmd_desc_slot = alloc_cmd_desc_slot(ufs);
     uint64_t req_upiu_addr =
@@ -302,17 +303,17 @@ static enum UtpOcsCodes ufs_send_query(QUfs *ufs, uint8_t query_function,
     req_upiu.header.trans_type = UFS_UPIU_TRANSACTION_QUERY_REQ;
     req_upiu.header.query_func = query_function;
     req_upiu.header.task_tag = cmd_desc_slot;
-    /*
-     * QEMU UFS does not currently support Write descriptor,
-     * so the value of data_segment_length is always 0.
-     */
-    req_upiu.header.data_segment_length = 0;
     req_upiu.qr.opcode = query_opcode;
     req_upiu.qr.idn = idn;
     req_upiu.qr.index = index;
     req_upiu.qr.selector = selector;
     req_upiu.qr.value = cpu_to_be32(attr_value);
-    req_upiu.qr.length = UFS_QUERY_DESC_MAX_SIZE;
+    req_upiu.qr.length = cpu_to_be16(UFS_QUERY_DESC_MAX_SIZE);
+    if (config) {
+        memcpy(req_upiu.qr.data, config, sizeof(*config));
+        req_upiu.qr.length = cpu_to_be16(sizeof(*config));
+        req_upiu.header.data_segment_length = req_upiu.qr.length;
+    }
     qtest_memwrite(ufs->dev.bus->qts, req_upiu_addr, &req_upiu,
                    sizeof(req_upiu));
 
@@ -326,6 +327,15 @@ static enum UtpOcsCodes ufs_send_query(QUfs *ufs, uint8_t query_function,
     qtest_memread(ufs->dev.bus->qts, rsp_upiu_addr, rsp_out, sizeof(*rsp_out));
     release_cmd_desc_slot(ufs, cmd_desc_slot);
     return ret;
+}
+
+static enum UtpOcsCodes ufs_send_query(QUfs *ufs, uint8_t query_function,
+                                       uint8_t query_opcode, uint8_t idn,
+                                       uint8_t index, uint8_t selector,
+                                       uint32_t attr_value, UtpUpiuRsp *rsp_out)
+{
+    return ufs_query_data(ufs, query_function, query_opcode, idn, index,
+                          selector, attr_value, rsp_out, NULL);
 }
 
 static enum UtpOcsCodes
@@ -1281,8 +1291,6 @@ static void ufstest_query_desc_request(void *obj, void *data,
     UtpUpiuRsp rsp_upiu;
     ufs_init(ufs, alloc);
 
-    /* Write Descriptor is not supported yet */
-
     /* Read Device Descriptor */
     ocs = ufs_send_query(ufs, UFS_UPIU_QUERY_FUNC_STANDARD_READ_REQUEST,
                          UFS_UPIU_QUERY_OPCODE_READ_DESC,
@@ -1293,8 +1301,6 @@ static void ufstest_query_desc_request(void *obj, void *data,
     g_assert_cmpuint(rsp_upiu.qr.idn, ==, UFS_QUERY_DESC_IDN_DEVICE);
     g_assert_cmpuint(rsp_upiu.qr.data[0], ==, sizeof(DeviceDescriptor));
     g_assert_cmpuint(rsp_upiu.qr.data[1], ==, UFS_QUERY_DESC_IDN_DEVICE);
-
-    /* Read Configuration Descriptor is not supported yet*/
 
     /* Read Unit Descriptor */
     ocs = ufs_send_query(ufs, UFS_UPIU_QUERY_FUNC_STANDARD_READ_REQUEST,
@@ -1612,6 +1618,75 @@ static char *drive_create(void)
     return t_path;
 }
 
+static void *factory_setup(GString *cmd_line, void *arg)
+{
+    char *tmp = drive_create();
+
+    g_assert_cmpint(truncate(tmp, 512), ==, 0);
+    g_string_append_printf(cmd_line,
+                           " -drive file=%s,if=none,id=cfg,format=raw "
+                           "-global ufs.lu-config=cfg ", tmp);
+    return arg;
+}
+
+static uint8_t write_config(QUfs *ufs, UfsConfigDescriptor *page)
+{
+    UtpUpiuRsp rsp;
+
+    ufs_query_data(ufs, UFS_UPIU_QUERY_FUNC_STANDARD_WRITE_REQUEST,
+                   UFS_UPIU_QUERY_OPCODE_WRITE_DESC,
+                   UFS_QUERY_DESC_IDN_CONFIGURATION, 0, 0, 0, &rsp, page);
+    return rsp.header.response;
+}
+
+static void ufstest_provision(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QUfs *ufs = obj;
+    UtpUpiuRsp rsp;
+    UfsConfigDescriptor page;
+    GeometryDescriptor geo;
+
+    ufs_init(ufs, alloc);
+    ufs_send_query(ufs, UFS_UPIU_QUERY_FUNC_STANDARD_READ_REQUEST,
+                   UFS_UPIU_QUERY_OPCODE_READ_DESC,
+                   UFS_QUERY_DESC_IDN_GEOMETRY, 0, 0, 0, &rsp);
+    memcpy(&geo, rsp.qr.data, sizeof(geo));
+    ufs_send_query(ufs, UFS_UPIU_QUERY_FUNC_STANDARD_READ_REQUEST,
+                   UFS_UPIU_QUERY_OPCODE_READ_DESC,
+                   UFS_QUERY_DESC_IDN_CONFIGURATION, 0, 0, 0, &rsp);
+    g_assert_cmpuint(rsp.header.response, ==, UFS_QUERY_RESULT_SUCCESS);
+    memcpy(&page, rsp.qr.data, sizeof(page));
+    g_assert_cmpuint(page.units[0].lu_enable, ==, 0);
+    ufs_send_query(ufs, UFS_UPIU_QUERY_FUNC_STANDARD_READ_REQUEST,
+                   UFS_UPIU_QUERY_OPCODE_READ_DESC,
+                   UFS_QUERY_DESC_IDN_UNIT, 0, 0, 0, &rsp);
+    g_assert_cmpuint(rsp.header.response, ==, UFS_QUERY_RESULT_SUCCESS);
+    g_assert_cmpuint(rsp.qr.data[0], ==, sizeof(UnitDescriptor));
+    g_assert_cmpuint(rsp.qr.data[3], ==, 0);
+    g_assert_cmpuint(ldq_be_p(rsp.qr.data + 11), ==, 0);
+    page.boot_enable = 1;
+    page.units[0].lu_enable = 1;
+    page.units[0].logical_block_size = 12;
+    page.units[0].boot_lun_id = 1;
+    g_assert_cmpuint(write_config(ufs, &page), ==,
+                     UFS_QUERY_RESULT_INVALID_VALUE);
+    page.units[0].num_alloc_units = cpu_to_be32(
+        be64_to_cpu(geo.total_raw_device_capacity) /
+        be32_to_cpu(geo.segment_size) / geo.allocation_unit_size);
+    g_assert_cmpuint(write_config(ufs, &page), ==, UFS_QUERY_RESULT_SUCCESS);
+    g_assert_cmpuint(write_config(ufs, &page), ==, UFS_QUERY_RESULT_SUCCESS);
+    page.units[0].boot_lun_id = 2;
+    g_assert_cmpuint(write_config(ufs, &page), ==,
+                     UFS_QUERY_RESULT_NOT_WRITEABLE);
+    ufs_send_query(ufs, UFS_UPIU_QUERY_FUNC_STANDARD_READ_REQUEST,
+                   UFS_UPIU_QUERY_OPCODE_READ_DESC,
+                   UFS_QUERY_DESC_IDN_UNIT, 0, 0, 0, &rsp);
+    g_assert_cmpuint(rsp.header.response, ==, UFS_QUERY_RESULT_SUCCESS);
+    g_assert_cmpuint(rsp.qr.data[3], ==, 1);
+    g_assert_cmpuint(rsp.qr.data[4], ==, 1);
+    ufs_exit(ufs, alloc);
+}
+
 static void *ufs_blk_test_setup(GString *cmd_line, void *arg)
 {
     char *tmp_path = drive_create();
@@ -1908,6 +1983,7 @@ static void ufs_register_nodes(void)
         .extra_device_opts = "addr=04.0,id=ufs0"
     };
 
+    QOSGraphTestOptions factory_opts = { .before = factory_setup };
     QOSGraphTestOptions io_test_opts = { .before = ufs_blk_test_setup,
                                          .edge.extra_device_opts =
                                              "mcq=false,nutrs=32,nutmrs=8" };
@@ -1929,6 +2005,7 @@ static void ufs_register_nodes(void)
     qos_node_consumes("ufs", "pci-bus", &edge_opts);
     qos_node_produces("ufs", "pci-device");
 
+    qos_add_test("provision", "ufs", ufstest_provision, &factory_opts);
     qos_add_test("reg-read", "ufs", ufstest_reg_read, NULL);
 
     /*
